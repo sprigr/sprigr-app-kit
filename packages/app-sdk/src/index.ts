@@ -22,6 +22,7 @@ export {
   MAX_FILE_REDIRECTS,
 } from './file';
 export type { FetchFileResult, FetchFileOptions, AllowedFileHosts, FileUrlRefusal } from './file';
+export { readBodyCapped, BodyTooLargeError } from './read-body-capped';
 export {
   resolveFileRef,
   readFileRef,
