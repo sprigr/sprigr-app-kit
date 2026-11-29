@@ -395,6 +395,36 @@ describe('fetchWithBudget', () => {
       expect(signal?.aborted).toBe(true);
     });
 
+    // sprigr-app-kit#315: cancelling the reader settles its pending read as a
+    // clean end, so a source that ignores the abort read as an empty body.
+    it('a silent body whose source ignores the abort still rejects, never reads as ""', async () => {
+      let signal: AbortSignal | undefined;
+      const fetchImpl: FetchImpl = async (_input, init) => {
+        signal = init?.signal ?? undefined;
+        return new Response(new ReadableStream<Uint8Array>({ pull: () => new Promise<void>(() => {}) }, { highWaterMark: 0 }), {
+          status: 200,
+        });
+      };
+      const response = await fetchWithBudget('https://api.example.com/silent', undefined, undefined, {
+        bodyStallMs: 1_000,
+        fetchImpl,
+      });
+      const settled = response.text().then(
+        (text) => ({ resolved: text }),
+        (err: unknown) => ({ rejected: err }),
+      );
+      await vi.advanceTimersByTimeAsync(1_000);
+      const out = await settled;
+      expect(out).not.toHaveProperty('resolved');
+      expect((out as { rejected: unknown }).rejected).toMatchObject({
+        name: 'FetchBudgetTimeoutError',
+        phase: 'attempt',
+        timeoutMs: 1_000,
+        url: 'https://api.example.com/silent',
+      });
+      expect(signal?.aborted).toBe(true);
+    });
+
     it('a consumer slower than bodyStallMs is not a stall', async () => {
       const response = await fetchWithBudget('https://api.example.com/x', undefined, undefined, {
         bodyStallMs: 1_000,
