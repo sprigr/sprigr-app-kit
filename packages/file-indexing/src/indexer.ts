@@ -95,7 +95,7 @@ export interface IndexActorFilesBudget {
   emitBudgetMs?: number;
   /** Override MAX_UNRESOLVED_HOLD_MS. */
   maxUnresolvedHoldMs?: number;
-  /** 0.2.11: override CURSOR_HEARTBEAT_MS (0 writes the row on every pass). */
+  /** 0.2.12: override CURSOR_HEARTBEAT_MS (0 writes the row on every pass). */
   cursorHeartbeatMs?: number;
   /** The content-fill drain's slice at the end of the pass (default
    *  CONTENT_FILL_BUDGET_MS; 0 turns the drain off for this pass). The pass
