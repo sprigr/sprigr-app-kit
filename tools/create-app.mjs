@@ -1086,6 +1086,7 @@ vi.mock('next/headers', () => ({
 import { GET as startRoute } from '../src/app/oauth/start/route';
 import Page from '../src/app/page';
 import { AUTHORIZE_URL } from '../src/lib/oauth';
+import { requireConnectionAdmin } from '../src/lib/viewer';
 
 const INSTALL = 'inst_test';
 const VIEWER_SECRET = 'viewer-secret-for-tests';
@@ -1213,6 +1214,58 @@ describe('GET /oauth/start is owner or admin only', () => {
     const authorize = new URL(AUTHORIZE_URL);
     expect(location.origin + location.pathname).toBe(authorize.origin + authorize.pathname);
     expect(csrfArmed()).toBe(true);
+  });
+});
+
+/**
+ * The session cookie is shared across *.sprigr.com, so a page on a tenant
+ * site or another app's install is same-site with this one: a form it
+ * auto-submits arrives with the admin's real session (sprigr-app-kit#293).
+ * Every write behind requireConnectionAdmin refuses that before the role
+ * check. Add each POST route you put behind the gate here too.
+ */
+function write(viewer: Viewer, fetchHeaders: Record<string, string>, method = 'POST') {
+  const url = 'https://' + INSTALL + '.example.com/connection';
+  return requireConnectionAdmin(new NextRequest(url, { method, headers: { ...viewer, ...fetchHeaders } }), ctx.env as never);
+}
+
+async function refusal(gate: Awaited<ReturnType<typeof write>>) {
+  expect(gate.ok).toBe(false);
+  if (gate.ok) return null;
+  return { status: gate.response.status, body: await gate.response.json() };
+}
+
+describe('a cross-origin write is refused before the role check', () => {
+  it.each([
+    ['Sec-Fetch-Site: same-site (a tenant site or another install)', { 'sec-fetch-site': 'same-site' }],
+    ['Sec-Fetch-Site: cross-site', { 'sec-fetch-site': 'cross-site' }],
+    ['a foreign Origin and no Sec-Fetch-Site', { origin: 'https://x.sites.sprigr.com' }],
+  ])('an admin POST with %s gets a 403', async (_label, fetchHeaders) => {
+    expect(await refusal(await write(signed('admin'), fetchHeaders))).toMatchObject({
+      status: 403,
+      body: { ok: false, error: 'cross_origin_forbidden' },
+    });
+  });
+
+  it('a member is refused as cross-origin, before the role check', async () => {
+    expect(await refusal(await write(signed('member'), { 'sec-fetch-site': 'same-site' }))).toMatchObject({
+      status: 403,
+      body: { ok: false, error: 'cross_origin_forbidden' },
+    });
+  });
+
+  it("the admin's own same-origin POST passes", async () => {
+    const gate = await write(signed('admin'), { 'sec-fetch-site': 'same-origin' });
+    expect(gate.ok).toBe(true);
+  });
+
+  it('a GET is never a write: a same-site link to /oauth/start still starts the flow', async () => {
+    const res = await startRoute(
+      new NextRequest('https://' + INSTALL + '.example.com/oauth/start?reconnect=1', {
+        headers: { ...signed('admin'), 'sec-fetch-site': 'same-site' },
+      }),
+    );
+    expect(res.status).toBe(307);
   });
 });
 
