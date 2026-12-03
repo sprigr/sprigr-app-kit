@@ -27,11 +27,21 @@ export interface PeriodCalendar {
   custom: NamedPeriod[];
 }
 
-/** What a view stores. In `custom`, `to` is the last day, inclusive. */
+export const RELATIVE_UNITS = ['day', 'week', 'month'] as const;
+export type RelativeUnit = (typeof RELATIVE_UNITS)[number];
+/** How far a relative period may reach either way, in its unit: about 100 years. */
+const RELATIVE_REACH: Record<RelativeUnit, number> = { day: 36_600, week: 5_220, month: 1_200 };
+
+/**
+ * What a view stores. In `custom`, `to` is the last day, inclusive. `relative` counts whole days,
+ * weeks or months from the current one (0), both ends inclusive: `{ unit: 'week', from: -1, to: -1 }`
+ * is last week.
+ */
 export type PeriodSpec =
   | { preset: PeriodPreset; grain?: PeriodGrain }
   | { custom: { from: string; to: string }; grain?: PeriodGrain }
-  | { named: string; grain?: PeriodGrain };
+  | { named: string; grain?: PeriodGrain }
+  | { relative: { unit: RelativeUnit; from: number; to: number }; grain?: PeriodGrain };
 
 export interface PeriodWindow { from: string; to: string }
 export interface PeriodBucket extends PeriodWindow { key: string; label: string; days: number }
@@ -140,6 +150,27 @@ function presetWindow(preset: PeriodPreset, cal: PeriodCalendar, today: string):
   }
 }
 
+function relativeWindow(r: { unit?: unknown; from?: unknown; to?: unknown } | undefined, cal: PeriodCalendar, today: string): PeriodWindow {
+  const unit = r?.unit;
+  if (typeof unit !== 'string' || !(RELATIVE_UNITS as readonly string[]).includes(unit)) {
+    throw new ReportingError('unknown_period', `a relative period counts "day", "week" or "month", not "${String(unit).slice(0, 20)}"`);
+  }
+  const reach = RELATIVE_REACH[unit as RelativeUnit];
+  const offset = (n: unknown, end: string): number => {
+    if (typeof n !== 'number' || !Number.isInteger(n) || Math.abs(n) > reach) {
+      throw new ReportingError('unknown_period', `a relative period's ${end} must be a whole number of ${unit}s within ${reach} of now`);
+    }
+    return n;
+  };
+  const from = offset(r?.from, 'from');
+  const to = offset(r?.to, 'to');
+  if (to < from) throw new ReportingError('period_range_inverted', `the period ends (${to}) before it starts (${from})`);
+  const step = (start: string, n: number): string =>
+    unit === 'month' ? addMonths(start, n) : addDays(start, unit === 'week' ? n * 7 : n);
+  const current = unit === 'month' ? startOfMonth(today) : unit === 'week' ? addDays(today, -daysIntoWeek(today, cal.week_start)) : today;
+  return { from: step(current, from), to: step(current, to + 1) };
+}
+
 function inclusiveWindow(from: string, to: string): PeriodWindow {
   need(from);
   need(to);
@@ -212,8 +243,10 @@ export function resolvePeriod(spec: PeriodSpec, cal: PeriodCalendar, today: stri
     const named = cal.custom.find((p) => p.key === spec.named);
     if (!named) throw new ReportingError('unknown_period', `no named period "${String(spec.named).slice(0, 60)}"`);
     window = inclusiveWindow(named.from, named.to);
+  } else if ('relative' in spec) {
+    window = relativeWindow(spec.relative, cal, today);
   } else {
-    throw new ReportingError('unknown_period', 'a period needs a preset, a custom range or a named period');
+    throw new ReportingError('unknown_period', 'a period needs a preset, a custom range, a named period or a relative range');
   }
   if (options.periodToDate) {
     const stop = addDays(today, 1);

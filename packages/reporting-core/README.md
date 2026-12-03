@@ -6,7 +6,7 @@ Pure reporting core. No IO, no clock, no tenant names. It turns a saved view int
 |---|---|
 | `model` | `validateModel(json)`: a tenant's dimensions, measures, streams and calendar, checked. `measureAvailability(model, schema)`: which measures a role can use, given the columns its build holds. |
 | `formula` | `parseFormula`, `emitFormulaSql`: formula measures over other measures. Closed function list, typed, every division guarded. |
-| `periods` | `resolvePeriod`, `splitWindow`, `comparisonWindow`, `monthsRange`: presets, custom and named periods, period columns. |
+| `periods` | `resolvePeriod`, `splitWindow`, `comparisonWindow`, `monthsRange`: presets, custom, named and relative periods, period columns. |
 | `compile` | `compileView(model, view, { today })`: the statement, the typed values it reads (`params`), the column map, the `months` range and the `tables` it reads. `compileRollupView`: the same view over a monthly rollup, for the browser. |
 | `grid` | `pivotLong(compiled, rows)`: the rows of a long result folded to one grid row per member with one cell per column. |
 
@@ -97,6 +97,7 @@ Refused with a named reason until built: an others row in stream mode; nested ro
 
 - "Last 3 months" is taken as the three whole months before this one, and "rolling 3" and "rolling 12" as ending with the current month.
 - Month presets run to the end of the current month; `period_to_date` stops them at today.
+- A relative period (`{ relative: { unit, from, to } }`) counts whole days, weeks or months from the current one, which is 0, both ends inclusive: `{ unit: 'week', from: -1, to: -1 }` is last week, starting on the calendar's `week_start`, and `{ unit: 'month', from: -3, to: 0 }` is three whole months and the current one.
 - `-2^2` is -4.
 - `AVERAGE` and `SUM` skip blanks.
 - In a variance, a blank counts as 0, and the percentage is blank when there is no previous value.
