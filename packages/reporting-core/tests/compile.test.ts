@@ -1203,7 +1203,8 @@ describe('compileView, custom mode', () => {
     [custom([{ key: 'x', point: { measure: 'sales', where: 'branch 4' } }]), 'bad_custom_column'],
     [custom([{ key: 'x', expression: 'a +', points: { a: { measure: 'sales' } } }]), 'formula_syntax'],
     [custom([{ key: 'x', point: { measure: 'nope' } }]), 'unknown_measure'],
-    [custom([{ key: 'x', point: { measure: 'ordered' } }]), 'measure_not_on_stream'],
+    [custom([{ key: 'x', point: { measure: 'ordered' } }]), 'dimension_not_on_stream'],
+    [custom([{ key: 'x', point: { measure: 'fill' } }]), 'measure_not_on_stream'],
     [custom([{ key: 'x', point: { measure: 'sales', period: { named: 'nope' } } }]), 'unknown_period'],
     [custom([{ key: 'x', point: { measure: 'sales', where: { dimension: 'customer', cmp: 'in', values: ['C1'] } } }]), 'dimension_not_on_stream'],
     [custom([now], { filters: { op: 'and', rules: [{ measure: 'sales', cmp: '>', value: 0 }] } }), 'measure_filter_unsupported'],
@@ -1225,6 +1226,100 @@ describe('compileView, custom mode', () => {
     expect(wide.ok && wide.rollups).toEqual([{ stream: 'sales', rollup: 'by_product_branch', table: 'sales_month_product_branch' }]);
     const week = roll([now, { key: 'w', point: { measure: 'sales', period: { custom: { from: '2026-11-02', to: '2026-11-08' } } } }]);
     expect(week.ok ? 'did not refuse' : week.reason).toBe('no_rollup');
+  });
+});
+
+describe('compileView, a custom view with points of another stream', () => {
+  const LAST_YEAR = { custom: { from: '2025-11-01', to: '2025-11-30' } };
+  const custom = (columns: unknown[], more: Record<string, unknown> = {}) => ({ mode: 'custom', group_by: 'product', custom_columns: columns, ...more });
+  const now = { key: 'now', point: { measure: 'sales' } };
+  const ord = { key: 'ord', point: { measure: 'ordered' } };
+  const salesNow = '"sale_date" >= DATE \'2026-11-01\' AND "sale_date" < DATE \'2026-12-01\'';
+  const ordNow = '"order_date" >= DATE \'2026-11-01\' AND "order_date" < DATE \'2026-12-01\'';
+  const ordLy = '"order_date" >= DATE \'2025-11-01\' AND "order_date" < DATE \'2025-12-01\'';
+
+  it('reads each stream in its own stage, over only the windows its points use, and folds them to one row per member', () => {
+    const out = compiled(custom([
+      now,
+      ord,
+      { key: 'ord_ly', point: { measure: 'ordered', period: LAST_YEAR } },
+      { key: 'share', expression: 'a / b', format: 'percent', points: { a: { measure: 'sales' }, b: { measure: 'ordered' } } },
+    ], { properties: ['name'], options: { total_row: true } }));
+    const stage = (points: string) => 'SELECT f."product_code" AS "code", CASE WHEN GROUPING(f."product_code") = 0 THEN any_value("d_product"."name") END AS "prop__name", '
+      + `${points}, CAST(GROUPING(f."product_code") AS INTEGER) AS "__total"`;
+    expect(out.sql).toBe([
+      'WITH s1 AS (',
+      stage('CAST(SUM(f."amount") FILTER (WHERE f."__w1") AS DOUBLE) AS "p1"'),
+      `FROM (SELECT *, (${salesNow}) AS "__w1" FROM "sales_lines" WHERE (${salesNow})) AS f`,
+      'LEFT JOIN "products" AS "d_product" ON "d_product"."code" = f."product_code"',
+      'GROUP BY GROUPING SETS ((f."product_code"), ())',
+      '), s2 AS (',
+      stage('CAST(SUM(f."amount") FILTER (WHERE f."__w1") AS DOUBLE) AS "p2", CAST(SUM(f."amount") FILTER (WHERE f."__w2") AS DOUBLE) AS "p3"'),
+      `FROM (SELECT *, (${ordNow}) AS "__w1", (${ordLy}) AS "__w2" FROM "order_lines" WHERE (${ordNow}) OR (${ordLy})) AS f`,
+      'LEFT JOIN "products" AS "d_product" ON "d_product"."code" = f."product_code"',
+      'GROUP BY GROUPING SETS ((f."product_code"), ())',
+      '), g AS (',
+      'SELECT "code", any_value("prop__name") AS "prop__name", any_value("p1") AS "p1", any_value("p2") AS "p2", any_value("p3") AS "p3", "__total"',
+      'FROM (SELECT * FROM s1 UNION ALL BY NAME SELECT * FROM s2) AS u',
+      'GROUP BY "code", "__total"',
+      '), v AS (',
+      'SELECT g.*, CAST("p1" AS DOUBLE) AS "c__now", CAST("p2" AS DOUBLE) AS "c__ord", CAST("p3" AS DOUBLE) AS "c__ord_ly", '
+        + 'CAST((("p1") / NULLIF(("p2"), 0)) AS DOUBLE) AS "c__share"',
+      'FROM g',
+      '), r AS (',
+      'SELECT v.*, row_number() OVER (PARTITION BY "__total" ORDER BY "c__now" DESC NULLS LAST, "code" ASC) AS "__rn",',
+      'CAST(sum(CASE WHEN "__total" = 0 THEN 1 ELSE 0 END) OVER () AS INTEGER) AS "__rows"',
+      'FROM v',
+      ')',
+      'SELECT * EXCLUDE ("__rn", "p1", "p2", "p3") FROM r',
+      'WHERE "__total" = 1 OR ("__rn" > 0 AND "__rn" <= 200)',
+      'ORDER BY "__total" DESC, "__rn" ASC',
+    ].join('\n'));
+    expect(out.columns.map((c) => c.name)).toEqual(['code', 'prop__name', 'c__now', 'c__ord', 'c__ord_ly', 'c__share', '__total', '__rows']);
+    expect(out.columns[3]).toMatchObject({ kind: 'measure', custom: 'ord', label: 'Ordered', measure: 'ordered' });
+    expect(out.streams).toEqual(['sales', 'orders']);
+    expect(out.windows).toEqual([{ from: '2026-11-01', to: '2026-12-01' }, { from: '2025-11-01', to: '2025-12-01' }]);
+    expect(out.window).toEqual({ from: '2025-11-01', to: '2026-12-01' });
+    expect(out.tables).toEqual(['sales_lines', 'products', 'order_lines']);
+  });
+
+  it('always reads the view\'s own stream, so its members are listed even when no point reads it', () => {
+    const out = compiled(custom([ord]));
+    expect(out.sql).toContain(`WITH s1 AS (\nSELECT f."product_code" AS "code", 0 AS "__total"\nFROM (SELECT * FROM "sales_lines" WHERE ${salesNow}) AS f\nGROUP BY f."product_code"\n), s2 AS (`);
+    expect(out.sql).toContain('FROM (SELECT * FROM s1 UNION ALL BY NAME SELECT * FROM s2) AS u');
+    expect(out.streams).toEqual(['sales', 'orders']);
+  });
+
+  it('applies the drill path to every stream, and a point\'s rule to its own stream', () => {
+    const { sql } = compiled(custom([now, { key: 'p2o', point: { measure: 'ordered', where: { dimension: 'product', cmp: 'in', values: ['P2'] } } }], {
+      path: [{ dimension: 'product', selected: ['P1'] }],
+    }));
+    expect(sql.split('WHERE CAST(f."product_code" AS VARCHAR) IN (\'P1\')\nGROUP BY f."product_code"')).toHaveLength(3);
+    expect(sql).toContain('CAST(SUM(f."amount") FILTER (WHERE f."__w1" AND CAST(f."product_code" AS VARCHAR) IN (\'P2\')) AS DOUBLE) AS "p2"');
+  });
+
+  it('leaves a custom view of one stream with no stage per stream', () => {
+    const { sql, streams } = compiled(custom([now]));
+    expect(sql.startsWith('WITH g AS (\n')).toBe(true);
+    expect(sql).not.toContain('UNION ALL BY NAME');
+    expect(streams).toBeUndefined();
+  });
+
+  it('is answered from a rollup of each stream', () => {
+    const out = compileRollupView(fixtureModel(), { ...base, ...custom([now, ord]) } as ViewState, { today: TODAY });
+    expect(out.ok && out.rollups).toEqual([
+      { stream: 'sales', rollup: 'by_product_branch', table: 'sales_month_product_branch' },
+      { stream: 'orders', rollup: 'by_product', table: 'orders_month_product' },
+    ]);
+  });
+
+  it.each([
+    [custom([now, ord], { levels: ['department'] }), 'option_unsupported'],
+    [custom([now, ord], { group_by: 'branch' }), 'dimension_not_on_stream'],
+    [custom([now, { key: 'o', point: { measure: 'ordered', where: { dimension: 'branch', cmp: 'in', values: ['4'] } } }]), 'dimension_not_on_stream'],
+    [custom([now, { key: 'f', point: { measure: 'fill' } }]), 'measure_not_on_stream'],
+  ])('refuses %j with %s', (change, reason) => {
+    expect(refusal(change as Record<string, unknown>)).toBe(reason);
   });
 });
 
