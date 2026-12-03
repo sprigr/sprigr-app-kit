@@ -24,7 +24,7 @@
  * each stream in its own stage and folds the stages into one row per member.
  * Matrix mode groups by two dimensions and returns one row per cell.
  */
-import { emitFormulaSql, parseFormula, type FormulaNode } from './formula';
+import { emitFormulaSql, formulaRefs, parseFormula, type FormulaNode } from './formula';
 import { MEASURE_FORMATS, isFormulaMeasure, type MeasureFormat, type ModelBaseMeasure, type ModelDimension, type ModelMeasure, type ModelRollup, type ModelStream, type ReportingModel } from './model';
 import { addDays, comparisonWindow, daysBetween, monthsRange, resolvePeriod, splitWindow, type PeriodBucket, type PeriodSpec, type PeriodWindow } from './periods';
 import { ReportingError, refusalOf, type Refusal, type ReportingReason } from './reasons';
@@ -1236,20 +1236,40 @@ function compileCustom(model: ReportingModel, view: ViewState, ctx: CompileConte
   // Data points. Two columns that read the same measure, dates and rule share one aggregate.
   const uses = new Set<'snapshot'>();
   const reads: MeasureSource = { stream, measureByKey, parsed: new Map(), countAll: 'COUNT(*)', days: daysBetween(own.from, own.to), uses };
-  const points: string[] = [];
+  // A point of another stream is read in that stream's own stage, under the same path and filters, over the windows its points use.
+  const reading = new Map<string, { scope: Scope; reads: MeasureSource; windows: Set<number> }>([[stream.key, { scope, reads, windows: new Set() }]]);
+  const readsOf = (key: string): { scope: Scope; reads: MeasureSource; windows: Set<number> } => {
+    let found = reading.get(key);
+    if (!found) {
+      const other = scopeOf(model, { ...view, stream: key }, ctx);
+      found = { scope: other, reads: { ...reads, stream: other.stream, parsed: new Map(), uses: new Set() }, windows: new Set() };
+      reading.set(key, found);
+    }
+    return found;
+  };
+  // A formula is read on the stream of the first measure it names; one that names two streams refuses there.
+  const streamOf = (measure: ModelMeasure, depth = 0): string => {
+    if (!isFormulaMeasure(measure)) return measure.stream;
+    const first = depth > 20 ? undefined : formulaRefs(parseFormula(measure.formula)).map((ref) => measureByKey.get(ref)).find((m) => m !== undefined);
+    return first === undefined ? stream.key : streamOf(first, depth + 1);
+  };
+  const points: Array<{ stream: string; sql: string }> = [];
   const pointOf = (point: ViewDataPoint | undefined, what: string): { name: string; measure: ModelMeasure; bucket: PeriodBucket } => {
     if (typeof point !== 'object' || point === null) fail('bad_custom_column', `${what} has no data point`);
     const measure = measureByKey.get(point.measure) ?? fail('unknown_measure', `no measure "${String(point.measure)}"`);
     const { window, number } = windowOf(point.period);
     if (point.where !== undefined && (typeof point.where !== 'object' || point.where === null || 'measure' in point.where)) fail('bad_custom_column', `the rule of ${what} is not a dimension rule`);
-    const rule = point.where === undefined ? '' : ` AND ${scope.dimensionRule(point.where)}`;
+    const src = readsOf(streamOf(measure));
+    src.windows.add(number);
+    const rule = point.where === undefined ? '' : ` AND ${src.scope.dimensionRule(point.where)}`;
     const bucket: PeriodBucket = {
       key: `w${number}`, label: `${window.from} to ${addDays(window.to, -1)}`, from: window.from, to: window.to, days: daysBetween(window.from, window.to),
     };
     const slice: Slice = { bucket, filter: `${FACT}.${q(`__w${number}`)}${rule}`, last: `${FACT}.${q(`__l${number}`)}${rule}` };
-    const sql = `CAST(${measureOver(reads, measure.key, slice)} AS DOUBLE)`;
-    const at = points.indexOf(sql);
-    return { name: `p${at >= 0 ? at + 1 : points.push(sql)}`, measure, bucket };
+    const sql = `CAST(${measureOver(src.reads, measure.key, slice)} AS DOUBLE)`;
+    const key = src.scope.stream.key;
+    const at = points.findIndex((p) => p.stream === key && p.sql === sql);
+    return { name: `p${at >= 0 ? at + 1 : points.push({ stream: key, sql })}`, measure, bucket };
   };
 
   // The select list and the column map, in display order.
@@ -1315,7 +1335,9 @@ function compileCustom(model: ReportingModel, view: ViewState, ctx: CompileConte
   const measured = columns.filter((c) => c.kind === 'measure').map((c) => c.name);
   if (measured.length === 0) fail('bad_custom_column', 'every column of the view is hidden');
   if (points.length === 0) fail('bad_custom_column', 'no column of the view reads a data point');
-  points.forEach((sql, i) => {
+  const multi = reading.size > 1;
+  if (multi && nest) fail('option_unsupported', 'nested rows are not compiled for a custom view of more than one stream yet');
+  points.forEach(({ sql }, i) => {
     select.push(`${sql} AS ${q(`p${i + 1}`)}`);
     left.push(`p${i + 1}`);
   });
@@ -1345,13 +1367,42 @@ function compileCustom(model: ReportingModel, view: ViewState, ctx: CompileConte
     ? withLatestDayOfEach(q(stream.table), date, flags, anyWindow, windows.map((w, i) => ({ where: inWindow(w), flag: `__l${i + 1}` })))
     : `(SELECT *${flags} FROM ${q(stream.table)} WHERE ${anyWindow}) AS ${FACT}`;
 
+  // Points of several streams: each stream grouped in its own stage, the view's own first, then folded by member.
+  const streamKeys = [stream.key, ...model.streams.map((s) => s.key).filter((key) => key !== stream.key && reading.has(key))];
+  const stages = !multi ? [] : streamKeys.map((key): StreamStage => {
+    const { scope: s, reads: r, windows: used } = readsOf(key);
+    const grouped = `GROUPING(${s.codeExpr})`;
+    const parts = [`${s.codeExpr} AS "code"`];
+    shownProperties(view).forEach((property) => {
+      const expr = `any_value(${s.propertyOf(groupDim.key, property)})`;
+      parts.push(`${totalRow ? `CASE WHEN ${grouped} = 0 THEN ${expr} END` : expr} AS ${q(`prop__${property}`)}`);
+    });
+    points.forEach((p, i) => { if (p.stream === key) parts.push(`${p.sql} AS ${q(`p${i + 1}`)}`); });
+    parts.push(`${totalRow ? `CAST(${grouped} AS INTEGER)` : '0'} AS "__total"`);
+    // A stream reads only the windows its own points use; the view's own stream with none reads the view's period.
+    const mine = [...used].sort((a, b) => a - b);
+    const sDate = q(s.stream.date);
+    const sIn = (w: PeriodWindow): string => `${sDate} >= ${sqlDate(w.from)} AND ${sDate} < ${sqlDate(w.to)}`;
+    const sFlags = mine.map((n) => `(${sIn(windows[n - 1] as PeriodWindow)}) AS ${q(`__w${n}`)}`).join(', ');
+    const sAny = mine.map((n) => `(${sIn(windows[n - 1] as PeriodWindow)})`).join(' OR ');
+    const from = mine.length === 0 ? factOver(s.stream, own, false)
+      : r.uses.has('snapshot')
+        ? withLatestDayOfEach(q(s.stream.table), sDate, `, ${sFlags}`, sAny, mine.map((n) => ({ where: sIn(windows[n - 1] as PeriodWindow), flag: `__l${n}` })))
+        : `(SELECT *, ${sFlags} FROM ${q(s.stream.table)} WHERE ${sAny}) AS ${FACT}`;
+    return { select: parts, from, joins: [...s.joins.values()], where: s.where, groupBy: totalRow ? `GROUP BY GROUPING SETS ((${s.codeExpr}), ())` : `GROUP BY ${s.codeExpr}` };
+  });
+  const fold = ['"code"', ...shownProperties(view).map((property) => `any_value(${q(`prop__${property}`)}) AS ${q(`prop__${property}`)}`),
+    ...points.map((_, i) => `any_value(${q(`p${i + 1}`)}) AS ${q(`p${i + 1}`)}`), '"__total"'];
+
   const sql = [
-    'WITH g AS (',
-    `SELECT ${select.join(', ')}`,
-    `FROM ${fact}`,
-    ...joins.values(),
-    ...(where.length > 0 ? [`WHERE ${where.join(' AND ')}`] : []),
-    nest ? nest.groupBy(totalRow) : totalRow ? `GROUP BY GROUPING SETS ((${codeExpr}), ())` : `GROUP BY ${codeExpr}`,
+    ...(multi ? foldStreams(stages, fold) : [
+      'WITH g AS (',
+      `SELECT ${select.join(', ')}`,
+      `FROM ${fact}`,
+      ...joins.values(),
+      ...(where.length > 0 ? [`WHERE ${where.join(' AND ')}`] : []),
+      nest ? nest.groupBy(totalRow) : totalRow ? `GROUP BY GROUPING SETS ((${codeExpr}), ())` : `GROUP BY ${codeExpr}`,
+    ]),
     '), v AS (',
     `SELECT g.*, ${derived.join(', ')}`,
     'FROM g',
@@ -1366,7 +1417,7 @@ function compileCustom(model: ReportingModel, view: ViewState, ctx: CompileConte
     from: windows.reduce((min, w) => (w.from < min ? w.from : min), windows[0]?.from ?? own.from),
     to: windows.reduce((max, w) => (w.to > max ? w.to : max), windows[0]?.to ?? own.to),
   };
-  return { ok: true, sql, columns, window: hull, windows, buckets: [], months: monthsRange(hull) };
+  return { ok: true, sql, columns, window: hull, windows, buckets: [], months: monthsRange(hull), ...(multi ? { streams: streamKeys } : {}) };
 }
 
 /** Transaction mode: the fact rows themselves, newest first, one page at a time. */
@@ -1462,6 +1513,36 @@ function compileTransactions(model: ReportingModel, view: ViewState, ctx: Compil
   return { ok: true, sql, columns, window: period.window, buckets: [], months: monthsRange(period.window) };
 }
 
+/** One stream of a view that reads several, grouped on its own: the columns it gives, its fact rows, joins, conditions and grouping. */
+interface StreamStage {
+  select: string[];
+  from: string;
+  joins: string[];
+  where: string[];
+  groupBy: string;
+}
+
+/**
+ * Stages s1, s2, ... each grouping one stream, then stage g, which stacks them by column name and folds them
+ * to one row per member (and one total row). A member one stream lacks gets blanks in that stream's columns.
+ */
+function foldStreams(stages: StreamStage[], fold: string[]): string[] {
+  return [
+    ...stages.flatMap((stage, i) => [
+      `${i === 0 ? 'WITH' : '),'} s${i + 1} AS (`,
+      `SELECT ${stage.select.join(', ')}`,
+      `FROM ${stage.from}`,
+      ...stage.joins,
+      ...(stage.where.length > 0 ? [`WHERE ${stage.where.join(' AND ')}`] : []),
+      stage.groupBy,
+    ]),
+    '), g AS (',
+    `SELECT ${fold.join(', ')}`,
+    `FROM (${stages.map((_, i) => `SELECT * FROM s${i + 1}`).join(' UNION ALL BY NAME ')}) AS u`,
+    'GROUP BY "code", "__total"',
+  ];
+}
+
 /**
  * Stream mode: measures from more than one stream, side by side, over the whole period.
  *
@@ -1535,7 +1616,7 @@ function compileStreams(model: ReportingModel, view: ViewState, ctx: CompileCont
 
   // One stage per stream: the view's own first, then the others its measures read, in the model's order.
   const streamKeys = [lead.stream.key, ...model.streams.map((s) => s.key).filter((key) => key !== lead.stream.key && needed.has(key))];
-  const stages = streamKeys.flatMap((key, i) => {
+  const stages = streamKeys.map((key, i): StreamStage => {
     // A stream that lacks a dimension the view uses refuses here, by name.
     const scope = i === 0 ? lead : scopeOf(model, { ...view, stream: key }, ctx);
     const { stream, codeExpr } = scope;
@@ -1551,24 +1632,18 @@ function compileStreams(model: ReportingModel, view: ViewState, ctx: CompileCont
       part.push(`${measure.snapshot ? `${call} FILTER (WHERE ${FACT}."__lastw")` : call} AS ${q(`a__${measure.key}`)}`);
     });
     part.push(`${totalRow ? `CAST(${grouping} AS INTEGER)` : '0'} AS "__total"`);
-    return [
-      `${i === 0 ? 'WITH' : '),'} s${i + 1} AS (`,
-      `SELECT ${part.join(', ')}`,
+    return {
+      select: part,
       // A snapshot measure reads its own stream's latest day in the period.
-      `FROM ${factOver(stream, range, mine.some((measure) => measure.snapshot))}`,
-      ...scope.joins.values(),
-      ...(scope.where.length > 0 ? [`WHERE ${scope.where.join(' AND ')}`] : []),
-      totalRow ? `GROUP BY GROUPING SETS ((${codeExpr}), ())` : `GROUP BY ${codeExpr}`,
-    ];
+      from: factOver(stream, range, mine.some((measure) => measure.snapshot)),
+      joins: [...scope.joins.values()],
+      where: scope.where,
+      groupBy: totalRow ? `GROUP BY GROUPING SETS ((${codeExpr}), ())` : `GROUP BY ${codeExpr}`,
+    };
   });
 
   const sql = [
-    ...stages,
-    '), g AS (',
-    `SELECT ${select.join(', ')}`,
-    // By name: each stage has its own sum columns, and a member one stream lacks gets blanks there.
-    `FROM (${streamKeys.map((_, i) => `SELECT * FROM s${i + 1}`).join(' UNION ALL BY NAME ')}) AS u`,
-    'GROUP BY "code", "__total"',
+    ...foldStreams(stages, select),
     ...rankAndPage('g', sortName, sort, keepRows(lead.having, options, shown.map((m) => `m__${m.key}`)), left, offset, limit,
       { others: false, average: averageRow ? measured : [], sum: sumRow ? measured : [] }),
   ].join('\n');
