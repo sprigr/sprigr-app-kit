@@ -108,11 +108,14 @@ export {
 } from './tick-budget';
 export { ADAPTER_CALLS, callsForRow, newCallTiming, timeAdapter, withCallTiming, withD1Timing } from './tick-timing';
 export type { CallStat, CallTiming } from './tick-timing';
+export { lateTimingFields, watchLate } from './tick-late';
+export type { LateTimers, LateWatch, WatchLateOptions } from './tick-late';
 
 export {
   MAX_WALK_PAGES,
   IDENTITY_LINK_BACKOFF_MS,
   MAX_UNRESOLVED_HOLD_MS,
+  CURSOR_HEARTBEAT_MS,
   PURGE_DELETE_CHUNK,
   MIN_PURGE_LEG_MS,
   EMPTY_WALKS_BEFORE_PURGE,

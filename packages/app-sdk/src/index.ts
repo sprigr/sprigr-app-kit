@@ -22,6 +22,7 @@ export {
   MAX_FILE_REDIRECTS,
 } from './file';
 export type { FetchFileResult, FetchFileOptions, AllowedFileHosts, FileUrlRefusal } from './file';
+export { readBodyCapped, BodyTooLargeError } from './read-body-capped';
 export {
   resolveFileRef,
   readFileRef,
@@ -149,7 +150,7 @@ export {
   isNotConnectedError,
 } from './tool-wrappers';
 export type { ToolResult, ToolWrapperOptions } from './tool-wrappers';
-export { isConnectionLostError, reportConnectionLost } from './connection-lost';
+export { isConnectionLostError, reportConnectionLost, reportConnectionRestored } from './connection-lost';
 export type { SprigrConnectApi } from './connection-lost';
 export {
   actorRetiredHook,
@@ -1009,8 +1010,8 @@ export type {
   PurgeResult,
 } from './data-purge';
 
-export { getCompanyTimezone } from './company';
-export type { CompanyTimezoneEnv } from './company';
+export { getCompanyTimezone, localDate, startOfLocalDay, addDays, companyToday } from './company';
+export type { CompanyTimezoneEnv, CompanyToday, DayZoneSource } from './company';
 
 export { emailBodyHtml, hasHtmlMarkup } from './email-body';
 
