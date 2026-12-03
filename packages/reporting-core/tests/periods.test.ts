@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { addMonths, comparisonWindow, monthsRange, resolvePeriod, type PeriodCalendar } from '../src';
+import { addMonths, comparisonWindow, monthsRange, resolvePeriod, type PeriodCalendar, type PeriodSpec } from '../src';
 import { reasonOf } from './fixture';
 
 const cal: PeriodCalendar = {
@@ -73,6 +73,34 @@ describe('resolvePeriod custom and named periods', () => {
     [{ preset: 'rolling_12' as const }, '2026-02-30', 'bad_date'],
   ])('refuses %j', (spec, today, reason) => {
     expect(reasonOf(() => resolvePeriod(spec, cal, today))).toBe(reason);
+  });
+});
+
+describe('resolvePeriod relative periods', () => {
+  // 2026-11-21 is a Saturday; its Monday week starts 2026-11-16.
+  it('counts days, weeks or months back from the current one, both ends inclusive', () => {
+    const at = (unit: 'day' | 'week' | 'month', from: number, to: number, c: PeriodCalendar = cal) =>
+      resolvePeriod({ relative: { unit, from, to } } as unknown as PeriodSpec, c, '2026-11-21').window;
+    expect(at('day', -1, -1)).toEqual({ from: '2026-11-20', to: '2026-11-21' });
+    expect(at('day', -365, -365)).toEqual({ from: '2025-11-21', to: '2025-11-22' });
+    expect(at('week', -1, -1)).toEqual({ from: '2026-11-09', to: '2026-11-16' });
+    expect(at('week', -1, -1, { ...cal, week_start: 'sunday' })).toEqual({ from: '2026-11-08', to: '2026-11-15' });
+    expect(at('month', -3, 0)).toEqual({ from: '2026-08-01', to: '2026-12-01' });
+    expect(at('month', -13, -1)).toEqual({ from: '2025-10-01', to: '2026-11-01' });
+  });
+
+  it('cuts a relative period into the grain asked for', () => {
+    const p = resolvePeriod({ relative: { unit: 'month', from: -1, to: 0 }, grain: 'month' } as unknown as PeriodSpec, cal, '2026-11-21');
+    expect(p.buckets.map((b) => [b.label, b.from, b.to])).toEqual([['Oct 2026', '2026-10-01', '2026-11-01'], ['Nov 2026', '2026-11-01', '2026-12-01']]);
+  });
+
+  it.each([
+    [{ relative: { unit: 'month', from: 0, to: -1 } }, 'period_range_inverted'],
+    [{ relative: { unit: 'year', from: -1, to: -1 } }, 'unknown_period'],
+    [{ relative: { unit: 'day', from: -1.5, to: 0 } }, 'unknown_period'],
+    [{ relative: { unit: 'month', from: -100000, to: 0 } }, 'unknown_period'],
+  ])('refuses %j', (spec, reason) => {
+    expect(reasonOf(() => resolvePeriod(spec as unknown as PeriodSpec, cal, '2026-11-21'))).toBe(reason);
   });
 });
 
