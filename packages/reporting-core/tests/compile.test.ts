@@ -899,6 +899,63 @@ describe('compileView, matrix mode', () => {
   });
 });
 
+describe('compileView, a matrix with a measure of another stream', () => {
+  const mx = { mode: 'matrix', group_by: 'product', across: { dimension: 'department' }, measures: ['sales', 'ordered'] };
+  const SETS = 'GROUP BY GROUPING SETS ((f."product_code", "d_product"."dept"), (f."product_code"), ("d_product"."dept"), ())';
+  const stage = (sum: string) => 'SELECT f."product_code" AS "code", "d_product"."dept" AS "across", '
+    + 'CASE WHEN GROUPING("d_product"."dept") = 0 THEN any_value("d_department"."name") END AS "across__name", '
+    + `SUM(f."amount") AS "${sum}", CAST(GROUPING(f."product_code") AS INTEGER) AS "__total", CAST(GROUPING("d_product"."dept") AS INTEGER) AS "__across_total"`;
+
+  it('groups each stream four ways in its own stage, folds them by cell, and ranks and pages as a matrix of one stream', () => {
+    const out = compiled(mx);
+    expect(out.sql).toContain(`WITH s1 AS (\n${stage('a__sales')}\nFROM (SELECT * FROM "sales_lines"`);
+    expect(out.sql).toContain(`), s2 AS (\n${stage('a__ordered')}\nFROM (SELECT * FROM "order_lines"`);
+    expect(out.sql.split(SETS)).toHaveLength(3);
+    expect(out.sql).toContain([
+      '), g AS (',
+      'SELECT "code", "across", any_value("across__name") AS "across__name", CAST(any_value("a__sales") AS DOUBLE) AS "m__sales", '
+        + 'CAST(any_value("a__ordered") AS DOUBLE) AS "m__ordered", "__total", "__across_total"',
+      'FROM (SELECT * FROM s1 UNION ALL BY NAME SELECT * FROM s2) AS u',
+      'GROUP BY "code", "across", "__total", "__across_total"',
+      '), rw AS (',
+      'SELECT "code", row_number() OVER (ORDER BY "m__sales" DESC NULLS LAST, "code" ASC) AS "__row"',
+    ].join('\n'));
+    // From stage rw on, the statement is the one a matrix of one stream has.
+    const one = compiled({ ...mx, measures: ['sales'] });
+    expect(out.sql.slice(out.sql.indexOf('), rw AS ('))).toBe(one.sql.slice(one.sql.indexOf('), rw AS (')));
+    expect(out.columns.map((c) => c.name)).toEqual(['code', 'across', 'across__name', 'm__sales', 'm__ordered', '__total', '__across_total', '__row', '__col', '__rows', '__cols']);
+    expect(out.streams).toEqual(['sales', 'orders']);
+    expect(out.across).toEqual({ dimension: 'department', limit: 12 });
+  });
+
+  it('works a formula of two streams out from the folded sums, in every cell and total', () => {
+    const { sql } = compiled({ ...mx, measures: ['fill'] });
+    expect(sql).toContain('CAST(((any_value("a__sales")) / NULLIF((any_value("a__ordered")), 0)) AS DOUBLE) AS "m__fill", "__total", "__across_total"');
+  });
+
+  it('filters rows on a measure of another stream without showing it', () => {
+    const out = compiled({ ...mx, measures: ['sales'], filters: { op: 'and', rules: [{ measure: 'ordered', cmp: '>', value: 0 }] } });
+    expect(out.sql).toContain('WHERE "__total" = 0 AND "__across_total" = 1 AND ("m__ordered" > 0)\n), cl AS (');
+    expect(out.sql).toContain('SELECT g.* EXCLUDE ("m__ordered"), COALESCE(rw."__row", 0) AS "__row"');
+    expect(out.columns.map((c) => c.name)).not.toContain('m__ordered');
+  });
+
+  it('shows row properties from each stream\'s own joins', () => {
+    const { sql } = compiled({ ...mx, properties: ['name'] });
+    expect(sql).toContain('SELECT "code", any_value("prop__name") AS "prop__name", "across",');
+    expect(sql.split('CASE WHEN GROUPING(f."product_code") = 0 THEN any_value("d_product"."name") END AS "prop__name"')).toHaveLength(3);
+  });
+
+  it.each([
+    [{ across: { dimension: 'branch' } }, 'dimension_not_on_stream'],
+    [{ group_by: 'branch', across: { dimension: 'department' } }, 'dimension_not_on_stream'],
+    [{ options: { others_row: true } }, 'option_unsupported'],
+    [{ levels: ['department'], across: { dimension: 'branch' } }, 'option_unsupported'],
+  ])('refuses %j with %s', (change, reason) => {
+    expect(refusal({ ...mx, ...change })).toBe(reason);
+  });
+});
+
 describe('compileView, the long shape of a period view', () => {
   const view = { mode: 'period', period: { preset: 'rolling_3' } };
   const long = { periodShape: 'long' as const };
@@ -1263,6 +1320,7 @@ describe('the tables a statement reads', () => {
       {}, { options: { average_row: true, sum_row: true } }, { mode: 'variance' },
       { mode: 'period', period: { preset: 'rolling_3' }, options: { average_column: true } },
       { mode: 'stream', group_by: 'product', measures: ['sales', 'ordered'] }, { mode: 'matrix', across: { dimension: 'product' } },
+      { mode: 'matrix', group_by: 'product', across: { dimension: 'department' }, measures: ['sales', 'ordered'] },
     ];
     const names = views.flatMap((view) => [...compiled(view).sql.matchAll(/(?:WITH|\),) (\w+) AS \(/g)].map((m) => m[1] ?? ''));
     expect(names).toEqual(expect.arrayContaining(['g', 'r', 'a', 'sm', 's1', 's2']));
