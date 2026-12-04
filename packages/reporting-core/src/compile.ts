@@ -298,12 +298,14 @@ function compileMode(model: ReportingModel, view: ViewState, ctx: CompileContext
   if (view.mode === 'stream') return compileStreams(model, view, ctx);
   if (view.mode === 'matrix') return compileMatrix(model, view, ctx);
   if (view.mode === 'custom') return compileCustom(model, view, ctx);
-  if (view.mode !== 'period' && view.mode !== 'variance') return compileGrouped(model, view, ctx);
+  if (view.mode === 'period_variance') return compileGrouped(model, view, ctx);
+  // A total view never takes the long shape, so it falls back whatever the shape.
+  const total = view.mode === 'total';
   try {
-    return compileOneStream(model, view, ctx);
+    return total ? compileGrouped(model, view, ctx) : compileOneStream(model, view, ctx);
   } catch (err) {
     // A measure of another stream: the streams are grouped apart and set side by side, as in stream mode.
-    if (!(err instanceof ReportingError) || err.reason !== 'measure_not_on_stream' || ctx.periodShape === 'long') throw err;
+    if (!(err instanceof ReportingError) || err.reason !== 'measure_not_on_stream' || (!total && ctx.periodShape === 'long')) throw err;
     return compileStreams(model, view, ctx);
   }
 }
@@ -1602,7 +1604,7 @@ function foldStreams(stages: StreamStage[], fold: string[]): string[] {
  */
 function compileStreams(model: ReportingModel, view: ViewState, ctx: CompileContext): Compiled {
   const options: ViewOptions = view.options ?? {};
-  // A period or variance view comes here too, when one of its measures belongs to another stream.
+  // A total, period or variance view comes here too, when one of its measures belongs to another stream.
   const what = view.mode === 'stream' ? 'stream mode' : 'a view of more than one stream';
   if (view.levels !== undefined) fail('option_unsupported', `nested rows are not compiled for ${what} yet`);
   if ((options.activity ?? 'with') !== 'with') fail('option_unsupported', `the activity option is not compiled for ${what} yet`);
