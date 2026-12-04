@@ -155,10 +155,10 @@ describe('number formats', () => {
   });
 
   it('formats one period column of a period view', () => {
-    const out = run({ mode: 'period', period: { preset: 'rolling_3' }, formats: { m__sales__p1: { format: 'integer' } } }, fixtureModel(), { periodShape: 'wide' });
+    const out = run({ mode: 'period', period: { preset: 'rolling_3' }, formats: { b1__sales: { format: 'integer' } } }, fixtureModel(), { periodShape: 'wide' });
     const formats = out.columns.filter((c) => c.measure === 'sales').map((c) => [c.name, c.format]);
-    expect(formats).toContainEqual(['m__sales__p1', 'integer']);
-    expect(formats).toContainEqual(['m__sales__p2', 'currency']);
+    expect(formats).toContainEqual(['b1__sales', 'integer']);
+    expect(formats).toContainEqual(['b2__sales', 'currency']);
   });
 
   it.each([
