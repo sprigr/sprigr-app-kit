@@ -1473,7 +1473,7 @@ describe('compileView, custom mode', () => {
     [custom([{ key: 'x', expression: 'a +', points: { a: { measure: 'sales' } } }]), 'formula_syntax'],
     [custom([{ key: 'x', point: { measure: 'nope' } }]), 'unknown_measure'],
     [custom([{ key: 'x', point: { measure: 'ordered' } }]), 'dimension_not_on_stream'],
-    [custom([{ key: 'x', point: { measure: 'fill' } }]), 'measure_not_on_stream'],
+    [custom([{ key: 'x', point: { measure: 'fill' } }]), 'dimension_not_on_stream'],
     [custom([{ key: 'x', point: { measure: 'sales', period: { named: 'nope' } } }]), 'unknown_period'],
     [custom([{ key: 'x', point: { measure: 'sales', where: { dimension: 'customer', cmp: 'in', values: ['C1'] } } }]), 'dimension_not_on_stream'],
     [custom([now], { filters: { op: 'and', rules: [{ measure: 'sales', cmp: '>', value: 0 }] } }), 'measure_filter_unsupported'],
@@ -1582,11 +1582,59 @@ describe('compileView, a custom view with points of another stream', () => {
     ]);
   });
 
+  it('reads a formula point that mixes streams as one point per stream, and works the formula out from them', () => {
+    const out = compiled(custom([now, { key: 'f', point: { measure: 'fill' } }]));
+    // The formula's sales is the same data point as the "now" column, so it is read once.
+    expect(out.sql).toContain('CAST(SUM(f."amount") FILTER (WHERE f."__w1") AS DOUBLE) AS "p1", 0 AS "__total"\nFROM (SELECT *, ("sale_date"');
+    expect(out.sql).toContain('CAST(SUM(f."amount") FILTER (WHERE f."__w1") AS DOUBLE) AS "p2", 0 AS "__total"\nFROM (SELECT *, ("order_date"');
+    expect(out.sql).toContain('SELECT g.*, CAST("p1" AS DOUBLE) AS "c__now", CAST((("p1") / NULLIF(("p2"), 0)) AS DOUBLE) AS "c__f"');
+    expect(out.columns[2]).toMatchObject({ name: 'c__f', kind: 'measure', custom: 'f', label: 'Fill rate', measure: 'fill', format: 'percent' });
+    expect(out.streams).toEqual(['sales', 'orders']);
+  });
+
+  it('compares a formula that mixes streams across two periods, each period from its own points', () => {
+    const { sql } = compiled(custom([{ key: 'fd', point: { measure: 'fill' }, against: { measure: 'fill', period: LAST_YEAR } }]));
+    expect(sql).toContain('CAST(COALESCE((("p1") / NULLIF(("p2"), 0)), 0) - COALESCE((("p3") / NULLIF(("p4"), 0)), 0) AS DOUBLE) AS "c__fd"');
+    expect(sql).toContain(`FROM (SELECT *, (${ordNow}) AS "__w1", (${ordLy}) AS "__w2" FROM "order_lines" WHERE (${ordNow}) OR (${ordLy})) AS f`);
+  });
+
+  it('puts the rule of a formula point that mixes streams on each stream\'s point', () => {
+    const { sql } = compiled(custom([{ key: 'f', point: { measure: 'fill', where: { dimension: 'product', cmp: 'in', values: ['P2'] } } }]));
+    expect(sql.split('CAST(SUM(f."amount") FILTER (WHERE f."__w1" AND CAST(f."product_code" AS VARCHAR) IN (\'P2\')) AS DOUBLE)')).toHaveLength(3);
+  });
+
+  it('nests a custom view of two streams, each level grouped in each stream\'s stage', () => {
+    const out = compiled(custom([now, ord], { levels: ['department'], options: { total_row: true } }));
+    const head = (point: string) => 'SELECT "d_product"."dept" AS "lv1", '
+      + 'CASE WHEN GROUPING("d_product"."dept") = 0 THEN any_value("d_department"."name") END AS "lvn1", f."product_code" AS "code", '
+      + `CAST(SUM(f."amount") FILTER (WHERE f."__w1") AS DOUBLE) AS "${point}", CAST(GROUPING("d_product"."dept") AS INTEGER) AS "__total", `
+      + 'CAST(2 - (GROUPING("d_product"."dept") + GROUPING(f."product_code")) AS INTEGER) AS "__level"';
+    expect(out.sql).toContain(`WITH s1 AS (\n${head('p1')}\nFROM (SELECT *, (${salesNow})`);
+    expect(out.sql).toContain(`), s2 AS (\n${head('p2')}\nFROM (SELECT *, (${ordNow})`);
+    expect(out.sql.split('GROUP BY GROUPING SETS (("d_product"."dept"), ("d_product"."dept", f."product_code"), ())')).toHaveLength(3);
+    expect(out.sql).toContain([
+      '), g AS (',
+      'SELECT "lv1", any_value("lvn1") AS "lvn1", "code", any_value("p1") AS "p1", any_value("p2") AS "p2", "__total", "__level"',
+      'FROM (SELECT * FROM s1 UNION ALL BY NAME SELECT * FROM s2) AS u',
+      'GROUP BY "lv1", "code", "__total", "__level"',
+    ].join('\n'));
+    expect(out.sql).toContain('FROM (SELECT v.*, max(CASE WHEN "__level" = 1 THEN "c__now" END) OVER (PARTITION BY "lv1") AS "__k1" FROM v) AS k');
+    expect(out.columns.map((c) => c.name)).toEqual(['lv1', 'lvn1', 'code', 'c__now', 'c__ord', '__total', '__level', '__rows']);
+    expect(out.streams).toEqual(['sales', 'orders']);
+  });
+
+  it('blanks a property on a level\'s row of a nested custom view of two streams, with no total row', () => {
+    const { sql } = compiled(custom([now, ord], { levels: ['department'], properties: ['name'] }));
+    expect(sql.split('CASE WHEN GROUPING(f."product_code") = 0 THEN any_value("d_product"."name") END AS "prop__name"')).toHaveLength(3);
+    expect(sql).toContain('0 AS "__total", CAST(2 - ');
+  });
+
   it.each([
-    [custom([now, ord], { levels: ['department'] }), 'option_unsupported'],
+    [custom([now, ord], { levels: ['branch'] }), 'dimension_not_on_stream'],
+    [custom([now, ord], { levels: ['department'], options: { sum_row: true } }), 'option_unsupported'],
     [custom([now, ord], { group_by: 'branch' }), 'dimension_not_on_stream'],
     [custom([now, { key: 'o', point: { measure: 'ordered', where: { dimension: 'branch', cmp: 'in', values: ['4'] } } }]), 'dimension_not_on_stream'],
-    [custom([now, { key: 'f', point: { measure: 'fill' } }]), 'measure_not_on_stream'],
+    [custom([now, { key: 'f', point: { measure: 'fill', where: { dimension: 'branch', cmp: 'in', values: ['4'] } } }]), 'dimension_not_on_stream'],
   ])('refuses %j with %s', (change, reason) => {
     expect(refusal(change as Record<string, unknown>)).toBe(reason);
   });
