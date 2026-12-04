@@ -781,8 +781,70 @@ describe('compileView, a period or variance view with a measure of another strea
     expect(sql).toContain('SUM(f."qty") FILTER (WHERE f."__pb" = 2 AND f."__plast") AS "p2__soh"');
   });
 
-  it('still refuses the long shape that reads another stream', () => {
-    expect(refusal(periods, { periodShape: 'long' })).toBe('measure_not_on_stream');
+  it('takes the long shape: each stream groups by member and period in its own stage, folded by cell', () => {
+    const long = { periodShape: 'long' as const };
+    const out = compiled(periods, long);
+    const stage = (code: string, sum: string) => `SELECT ${code} AS "code", f."__b" AS "across", ${sum}, `
+      + `CAST(GROUPING(${code}) AS INTEGER) AS "__total", CAST(GROUPING(f."__b") AS INTEGER) AS "__across_total"`;
+    expect(out.sql).toContain(`WITH s1 AS (\n${stage('f."product_code"', 'SUM(f."amount") AS "a__sales"')}\n`
+      + `FROM (SELECT *, ${BUCKET('sale_date')} AS "__b" FROM "sales_lines" WHERE ${QUARTER('sale_date')}) AS f`);
+    expect(out.sql).toContain(`), s2 AS (\n${stage('f."product_code"', 'SUM(f."amount") AS "a__ordered"')}\n`
+      + `FROM (SELECT *, ${BUCKET('order_date')} AS "__b" FROM "order_lines" WHERE ${QUARTER('order_date')}) AS f`);
+    expect(out.sql.split('GROUP BY GROUPING SETS ((f."product_code", f."__b"), (f."product_code"), (f."__b"), ())')).toHaveLength(3);
+    expect(out.sql).toContain([
+      '), g AS (',
+      'SELECT "code", "across", CAST(any_value("a__sales") AS DOUBLE) AS "m__sales", CAST(any_value("a__ordered") AS DOUBLE) AS "m__ordered", "__total", "__across_total"',
+      'FROM (SELECT * FROM s1 UNION ALL BY NAME SELECT * FROM s2) AS u',
+      'GROUP BY "code", "across", "__total", "__across_total"',
+      '), rw AS (',
+    ].join('\n'));
+    // From stage rw on, the statement is the one the long shape of one stream has.
+    const one = compiled({ ...periods, measures: ['sales'] }, long);
+    expect(out.sql.slice(out.sql.indexOf('), rw AS ('))).toBe(one.sql.slice(one.sql.indexOf('), rw AS (')));
+    expect(out.columns.map((c) => c.name)).toEqual(['code', 'across', 'm__sales', 'm__ordered', '__total', '__across_total', '__row', '__col', '__rows', '__cols']);
+    expect(out.shape).toBe('long');
+    expect(out.streams).toEqual(['sales', 'orders']);
+    expect(out.buckets.map((b) => b.label)).toEqual(['Sep 2026', 'Oct 2026', 'Nov 2026']);
+    expect(out.across).toBeUndefined();
+  });
+
+  it('goes long by itself when one column per period is too long, and reports that first refusal when long is too long too', () => {
+    const wide = { ...periods, period: { preset: 'rolling_12' }, measures: ['sales', 'cost', 'qty', 'ordered'] };
+    const longLength = compiled(wide, { periodShape: 'long' }).sql.length;
+    expect(compiled(wide, { periodShape: 'wide' }).sql.length).toBeGreaterThan(longLength);
+    const out = compiled(wide, { maxSqlChars: longLength });
+    expect(out.shape).toBe('long');
+    expect(out.streams).toEqual(['sales', 'orders']);
+    expect(refusal(wide, { maxSqlChars: longLength, periodShape: 'wide' })).toBe('sql_too_long');
+    expect(refusal(wide, { maxSqlChars: longLength - 1 })).toBe('sql_too_long');
+  });
+
+  it('works a formula of two streams out from the folded sums on every cell and total of the long shape', () => {
+    const { sql } = compiled({ ...periods, measures: ['fill'] }, { periodShape: 'long' });
+    expect(sql).toContain('CAST(((any_value("a__sales")) / NULLIF((any_value("a__ordered")), 0)) AS DOUBLE) AS "m__fill", "__total", "__across_total"');
+  });
+
+  it('reads a snapshot measure in the long shape on the latest day of the period on a cell, and of the window on a total', () => {
+    const { sql } = compiled({ ...periods, measures: ['soh', 'ordered'] }, { periodShape: 'long' });
+    expect(sql).toContain('CASE WHEN GROUPING(f."__b") = 0 THEN SUM(f."qty") FILTER (WHERE f."__last") ELSE SUM(f."qty") FILTER (WHERE f."__lastw") END AS "a__soh"');
+    expect(sql).toContain(`FROM (SELECT *, ${BUCKET('sale_date')} AS "__b", ("sale_date" IN (`);
+    expect(sql).toContain('SUM(f."amount") AS "a__ordered"');
+  });
+
+  it('sorts the long shape of two streams by one period of a measure of the other stream', () => {
+    const { sql } = compiled({ ...periods, sort: { by: 'period.2.ordered', dir: 'asc' } }, { periodShape: 'long' });
+    expect(sql).toContain('SUM(f."amount") AS "a__ordered", SUM(f."amount") FILTER (WHERE f."__b" = 2) AS "a2__ordered", CAST(GROUPING(');
+    expect(sql).toContain('CAST(any_value("a2__ordered") AS DOUBLE) AS "__sort", "__total", "__across_total"');
+    expect(sql).toContain('ORDER BY "__sort" ASC NULLS LAST, "code" ASC) AS "__row"');
+    expect(sql).toContain('SELECT g.* EXCLUDE ("__sort"), COALESCE(rw."__row", 0) AS "__row"');
+  });
+
+  it.each([
+    [{ group_by: 'branch' }, 'dimension_not_on_stream'],
+    [{ options: { average_column: true } }, 'option_unsupported'],
+    [{ levels: ['department'] }, 'option_unsupported'],
+  ])('refuses the long shape of %j with %s', (change, reason) => {
+    expect(refusal({ ...periods, ...change }, { periodShape: 'long' })).toBe(reason);
   });
 
   it('leaves a period or variance view of one stream as it was', () => {
