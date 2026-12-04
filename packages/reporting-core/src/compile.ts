@@ -1313,29 +1313,49 @@ function compileCustom(model: ReportingModel, view: ViewState, ctx: CompileConte
     }
     return found;
   };
-  // A formula is read on the stream of the first measure it names; one that names two streams refuses there.
-  const streamOf = (measure: ModelMeasure, depth = 0): string => {
-    if (!isFormulaMeasure(measure)) return measure.stream;
-    const first = depth > 20 ? undefined : formulaRefs(parseFormula(measure.formula)).map((ref) => measureByKey.get(ref)).find((m) => m !== undefined);
-    return first === undefined ? stream.key : streamOf(first, depth + 1);
+  // The streams a measure reads: its own, or those of every measure a formula names.
+  const streamsOf = (measure: ModelMeasure, depth = 0): Set<string> => {
+    if (!isFormulaMeasure(measure)) return new Set([measure.stream]);
+    const found = new Set<string>();
+    if (depth <= 20) {
+      formulaRefs(parseFormula(measure.formula)).forEach((ref) => {
+        const named = measureByKey.get(ref);
+        if (named) streamsOf(named, depth + 1).forEach((key) => found.add(key));
+      });
+    }
+    return found.size > 0 ? found : new Set([stream.key]);
   };
   const points: Array<{ stream: string; sql: string }> = [];
-  const pointOf = (point: ViewDataPoint | undefined, what: string): { name: string; measure: ModelMeasure; bucket: PeriodBucket } => {
+  /** A data point as SQL over the point columns: one column, or a formula over one point per stream it reads. */
+  const pointOf = (point: ViewDataPoint | undefined, what: string): { ref: string; measure: ModelMeasure; bucket: PeriodBucket } => {
     if (typeof point !== 'object' || point === null) fail('bad_custom_column', `${what} has no data point`);
     const measure = measureByKey.get(point.measure) ?? fail('unknown_measure', `no measure "${String(point.measure)}"`);
     const { window, number } = windowOf(point.period);
-    if (point.where !== undefined && (typeof point.where !== 'object' || point.where === null || 'measure' in point.where)) fail('bad_custom_column', `the rule of ${what} is not a dimension rule`);
-    const src = readsOf(streamOf(measure));
-    src.windows.add(number);
-    const rule = point.where === undefined ? '' : ` AND ${src.scope.dimensionRule(point.where)}`;
+    const where = point.where;
+    if (where !== undefined && (typeof where !== 'object' || where === null || 'measure' in where)) fail('bad_custom_column', `the rule of ${what} is not a dimension rule`);
     const bucket: PeriodBucket = {
       key: `w${number}`, label: `${window.from} to ${addDays(window.to, -1)}`, from: window.from, to: window.to, days: daysBetween(window.from, window.to),
     };
-    const slice: Slice = { bucket, filter: `${FACT}.${q(`__w${number}`)}${rule}`, last: `${FACT}.${q(`__l${number}`)}${rule}` };
-    const sql = `CAST(${measureOver(src.reads, measure.key, slice)} AS DOUBLE)`;
-    const key = src.scope.stream.key;
-    const at = points.findIndex((p) => p.stream === key && p.sql === sql);
-    return { name: `p${at >= 0 ? at + 1 : points.push({ stream: key, sql })}`, measure, bucket };
+    const read = (m: ModelMeasure, depth: number): string => {
+      const streams = streamsOf(m);
+      // A formula over two streams: each measure it names is a point of its own stream, under the same dates and rule.
+      if (streams.size > 1 && isFormulaMeasure(m)) {
+        if (depth > 20) fail('formula_cycle', `"${m.key}" refers back to itself`);
+        return emitFormulaSql(parseFormula(m.formula), {
+          measure: (ref) => read(measureByKey.get(ref) ?? fail('formula_unknown_measure', `"${ref}" is not a measure`), depth + 1),
+          days: bucket.days,
+        });
+      }
+      const src = readsOf([...streams][0] ?? stream.key);
+      src.windows.add(number);
+      const rule = where === undefined ? '' : ` AND ${src.scope.dimensionRule(where)}`;
+      const slice: Slice = { bucket, filter: `${FACT}.${q(`__w${number}`)}${rule}`, last: `${FACT}.${q(`__l${number}`)}${rule}` };
+      const sql = `CAST(${measureOver(src.reads, m.key, slice)} AS DOUBLE)`;
+      const key = src.scope.stream.key;
+      const at = points.findIndex((p) => p.stream === key && p.sql === sql);
+      return q(`p${at >= 0 ? at + 1 : points.push({ stream: key, sql })}`);
+    };
+    return { ref: read(measure, 0), measure, bucket };
   };
 
   // The select list and the column map, in display order.
@@ -1363,7 +1383,7 @@ function compileCustom(model: ReportingModel, view: ViewState, ctx: CompileConte
       const cur = pointOf(column.point, `"${key}"`);
       if (column.against === undefined) {
         if (column.show !== undefined) fail('bad_custom_column', `"${key}" has "show" and no second point to compare against`);
-        expr = q(cur.name);
+        expr = cur.ref;
         about = { label: column.label ?? cur.measure.label, measure: cur.measure.key, format: cur.measure.format, period: cur.bucket };
       } else {
         const prev = pointOf(column.against, `"${key}"`);
@@ -1371,8 +1391,8 @@ function compileCustom(model: ReportingModel, view: ViewState, ctx: CompileConte
         if (show !== 'difference' && show !== 'percent') fail('bad_custom_column', `"${String(show)}" is not a way to show a comparison`);
         // As in variance mode: a blank counts as 0, and the percentage is blank when there is nothing to compare against.
         expr = show === 'difference'
-          ? `COALESCE(${q(cur.name)}, 0) - COALESCE(${q(prev.name)}, 0)`
-          : `(COALESCE(${q(cur.name)}, 0) - ${q(prev.name)}) / NULLIF(abs(${q(prev.name)}), 0)`;
+          ? `COALESCE(${cur.ref}, 0) - COALESCE(${prev.ref}, 0)`
+          : `(COALESCE(${cur.ref}, 0) - ${prev.ref}) / NULLIF(abs(${prev.ref}), 0)`;
         about = {
           label: column.label ?? `${cur.measure.label} ${show === 'difference' ? 'Variance' : 'Variance %'}`,
           measure: cur.measure.key,
@@ -1387,7 +1407,7 @@ function compileCustom(model: ReportingModel, view: ViewState, ctx: CompileConte
       expr = emitFormulaSql(parseFormula(String(column.expression)), {
         measure: (ref) => {
           if (!Object.prototype.hasOwnProperty.call(named, ref)) fail('bad_custom_column', `"${key}" reads "${ref}", which is not one of its points`);
-          return q(pointOf(named[ref], `point "${ref}" of "${key}"`).name);
+          return pointOf(named[ref], `point "${ref}" of "${key}"`).ref;
         },
         days: reads.days,
       });
@@ -1402,7 +1422,6 @@ function compileCustom(model: ReportingModel, view: ViewState, ctx: CompileConte
   if (measured.length === 0) fail('bad_custom_column', 'every column of the view is hidden');
   if (points.length === 0) fail('bad_custom_column', 'no column of the view reads a data point');
   const multi = reading.size > 1;
-  if (multi && nest) fail('option_unsupported', 'nested rows are not compiled for a custom view of more than one stream yet');
   points.forEach(({ sql }, i) => {
     select.push(`${sql} AS ${q(`p${i + 1}`)}`);
     left.push(`p${i + 1}`);
@@ -1438,13 +1457,16 @@ function compileCustom(model: ReportingModel, view: ViewState, ctx: CompileConte
   const stages = !multi ? [] : streamKeys.map((key): StreamStage => {
     const { scope: s, reads: r, windows: used } = readsOf(key);
     const grouped = `GROUPING(${s.codeExpr})`;
-    const parts = [`${s.codeExpr} AS "code"`];
+    // The levels as this stream reaches them; a level it lacks refuses here, by name.
+    const levels = nest ? nestOf(view, s) : null;
+    const parts = [...(levels?.select ?? []), `${s.codeExpr} AS "code"`];
     shownProperties(view).forEach((property) => {
       const expr = `any_value(${s.propertyOf(groupDim.key, property)})`;
-      parts.push(`${totalRow ? `CASE WHEN ${grouped} = 0 THEN ${expr} END` : expr} AS ${q(`prop__${property}`)}`);
+      parts.push(`${totalRow || levels ? `CASE WHEN ${grouped} = 0 THEN ${expr} END` : expr} AS ${q(`prop__${property}`)}`);
     });
     points.forEach((p, i) => { if (p.stream === key) parts.push(`${p.sql} AS ${q(`p${i + 1}`)}`); });
-    parts.push(`${totalRow ? `CAST(${grouped} AS INTEGER)` : '0'} AS "__total"`);
+    parts.push(`${totalRow ? `CAST(${levels ? levels.total : grouped} AS INTEGER)` : '0'} AS "__total"`);
+    if (levels) parts.push(levels.level);
     // A stream reads only the windows its own points use; the view's own stream with none reads the view's period.
     const mine = [...used].sort((a, b) => a - b);
     const sDate = q(s.stream.date);
@@ -1455,13 +1477,20 @@ function compileCustom(model: ReportingModel, view: ViewState, ctx: CompileConte
       : r.uses.has('snapshot')
         ? withLatestDayOfEach(q(s.stream.table), sDate, `, ${sFlags}`, sAny, mine.map((n) => ({ where: sIn(windows[n - 1] as PeriodWindow), flag: `__l${n}` })))
         : `(SELECT *, ${sFlags} FROM ${q(s.stream.table)} WHERE ${sAny}) AS ${FACT}`;
-    return { select: parts, from, joins: [...s.joins.values()], where: s.where, groupBy: totalRow ? `GROUP BY GROUPING SETS ((${s.codeExpr}), ())` : `GROUP BY ${s.codeExpr}` };
+    const groupBy = levels ? levels.groupBy(totalRow) : totalRow ? `GROUP BY GROUPING SETS ((${s.codeExpr}), ())` : `GROUP BY ${s.codeExpr}`;
+    return { select: parts, from, joins: [...s.joins.values()], where: s.where, groupBy };
   });
-  const fold = ['"code"', ...shownProperties(view).map((property) => `any_value(${q(`prop__${property}`)}) AS ${q(`prop__${property}`)}`),
-    ...points.map((_, i) => `any_value(${q(`p${i + 1}`)}) AS ${q(`p${i + 1}`)}`), '"__total"'];
+  const anyOf = (name: string): string => `any_value(${q(name)}) AS ${q(name)}`;
+  const fold = [
+    ...(nest?.columns ?? []).map((c) => (c.property === 'name' ? anyOf(c.name) : q(c.name))),
+    '"code"', ...shownProperties(view).map((property) => anyOf(`prop__${property}`)),
+    ...points.map((_, i) => anyOf(`p${i + 1}`)), '"__total"', ...(nest ? ['"__level"'] : []),
+  ];
+  // Nested: each level's row folds apart from the members beneath it, by its level columns.
+  const foldKeys = [...(nest ? Array.from({ length: nest.count }, (_, i) => q(`lv${i + 1}`)) : []), '"code"', '"__total"', ...(nest ? ['"__level"'] : [])];
 
   const sql = [
-    ...(multi ? foldStreams(stages, fold, ['"code"', '"__total"']) : [
+    ...(multi ? foldStreams(stages, fold, foldKeys) : [
       'WITH g AS (',
       `SELECT ${select.join(', ')}`,
       `FROM ${fact}`,
