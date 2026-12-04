@@ -755,8 +755,34 @@ describe('compileView, a period or variance view with a measure of another strea
     expect(refusal({ ...variance, sort: { by: 'period.1.sales', dir: 'asc' } })).toBe('bad_sort');
   });
 
-  it('still refuses a period variance and the long shape that read another stream', () => {
-    expect(refusal({ ...periods, mode: 'period_variance' })).toBe('measure_not_on_stream');
+  it('sets each period of each stream beside the same period of the comparison window', () => {
+    const out = compiled({ ...periods, mode: 'period_variance' });
+    const one = compiled({ ...periods, mode: 'period_variance', measures: ['sales'] });
+    // The same columns, names and labels as a period variance of one stream, for every measure.
+    expect(out.columns.filter((c) => c.measure !== 'ordered')).toEqual(one.columns);
+    expect(out.columns.map((c) => c.name).filter((n) => n.endsWith('__ordered'))).toEqual([
+      'b1__ordered', 'pb1__ordered', 'bv1__ordered', 'bvp1__ordered',
+      'b2__ordered', 'pb2__ordered', 'bv2__ordered', 'bvp2__ordered',
+      'b3__ordered', 'pb3__ordered', 'bv3__ordered', 'bvp3__ordered',
+      'm__ordered', 'prev__ordered', 'var__ordered', 'varp__ordered',
+    ]);
+    expect(out.streams).toEqual(['sales', 'orders']);
+    expect(out.comparison).toEqual({ from: '2025-09-01', to: '2025-12-01' });
+    // Each stream numbers its own rows, by its own date column, in each window.
+    expect(out.sql).toContain(`CASE WHEN ${QUARTER('order_date')} THEN CASE WHEN "order_date" < DATE '2026-10-01' THEN 1`);
+    expect(out.sql).toContain(`CASE WHEN "order_date" >= DATE '2025-09-01' AND "order_date" < DATE '2025-12-01' THEN CASE WHEN "order_date" < DATE '2025-10-01' THEN 1`);
+    expect(out.sql).toContain('SUM(f."amount") FILTER (WHERE f."__b" = 2) AS "a2__ordered", SUM(f."amount") FILTER (WHERE f."__pb" = 2) AS "p2__ordered"');
+    expect(out.sql).toContain('CAST(any_value("p2__ordered") AS DOUBLE) AS "pb2__ordered"');
+    expect(out.sql).toContain('COALESCE("b3__ordered", 0) - COALESCE("pb3__ordered", 0) AS "bv3__ordered"');
+  });
+
+  it('reads a snapshot measure on the latest day of each period of each window in a period variance', () => {
+    const { sql } = compiled({ ...periods, mode: 'period_variance', measures: ['soh', 'ordered'] });
+    expect(sql).toContain('SUM(f."qty") FILTER (WHERE f."__b" = 2 AND f."__last") AS "a2__soh"');
+    expect(sql).toContain('SUM(f."qty") FILTER (WHERE f."__pb" = 2 AND f."__plast") AS "p2__soh"');
+  });
+
+  it('still refuses the long shape that reads another stream', () => {
     expect(refusal(periods, { periodShape: 'long' })).toBe('measure_not_on_stream');
   });
 
