@@ -309,7 +309,15 @@ function compileMode(model: ReportingModel, view: ViewState, ctx: CompileContext
   if (!(VIEW_MODES as readonly string[]).includes(view.mode)) fail('mode_unsupported', `mode "${String(view.mode)}" is not compiled yet`);
   if (view.mode === 'transaction') return compileTransactions(model, view, ctx);
   if (view.mode === 'stream') return compileStreams(model, view, ctx);
-  if (view.mode === 'matrix') return compileMatrix(model, view, ctx);
+  if (view.mode === 'matrix') {
+    try {
+      return compileMatrix(model, view, ctx);
+    } catch (err) {
+      // A measure of another stream: each stream fills the grid from its own stage.
+      if (!(err instanceof ReportingError) || err.reason !== 'measure_not_on_stream') throw err;
+      return compileMatrix(model, view, ctx, false, true);
+    }
+  }
   if (view.mode === 'custom') return compileCustom(model, view, ctx);
   // A total or period variance view never takes the long shape, so it falls back whatever the shape.
   const direct = view.mode === 'total' || view.mode === 'period_variance';
@@ -317,8 +325,25 @@ function compileMode(model: ReportingModel, view: ViewState, ctx: CompileContext
     return direct ? compileGrouped(model, view, ctx) : compileOneStream(model, view, ctx);
   } catch (err) {
     // A measure of another stream: the streams are grouped apart and set side by side, as in stream mode.
-    if (!(err instanceof ReportingError) || err.reason !== 'measure_not_on_stream' || (!direct && ctx.periodShape === 'long')) throw err;
-    return compileStreams(model, view, ctx);
+    if (!(err instanceof ReportingError) || err.reason !== 'measure_not_on_stream') throw err;
+    if (direct || view.mode !== 'period' || ctx.periodShape === 'wide') {
+      if (!direct && ctx.periodShape === 'long') throw err;
+      return compileStreams(model, view, ctx);
+    }
+    // A period view: one column per period while that fits, else one row per member and period, as with one stream.
+    if (ctx.periodShape === 'long') return compileMatrix(model, view, ctx, true, true);
+    try {
+      return compileStreams(model, view, ctx);
+    } catch (tooLong) {
+      if (!(tooLong instanceof ReportingError) || tooLong.reason !== 'sql_too_long') throw tooLong;
+      try {
+        return compileMatrix(model, view, ctx, true, true);
+      } catch (longErr) {
+        // The long shape cannot take this view either, so the first refusal is the one to report.
+        if (longErr instanceof ReportingError) throw tooLong;
+        throw longErr;
+      }
+    }
   }
 }
 
@@ -913,7 +938,16 @@ function comparedWith(model: ReportingModel, view: ViewState, ctx: CompileContex
  * each stream's stage, the days it covers, and the conditions that pick its rows and its latest day.
  * `filter` is null when the stage holds no other rows.
  */
-interface StreamPart { prefix: string; days: number; filter: string | null; last: string }
+interface StreamPart {
+  prefix: string;
+  days: number;
+  filter: string | null;
+  last: string;
+  /** The long shape only: SQL for the days a folded row covers, a period on a cell and the window on a total. */
+  daysSql?: string;
+  /** The long shape only: a cell reads a snapshot on its period's latest day, a total on the window's. */
+  cellWhen?: string;
+}
 
 /**
  * A stream's fact rows for a view of several streams, aliased f: one window, a window cut into period
@@ -1318,29 +1352,49 @@ function compileCustom(model: ReportingModel, view: ViewState, ctx: CompileConte
     }
     return found;
   };
-  // A formula is read on the stream of the first measure it names; one that names two streams refuses there.
-  const streamOf = (measure: ModelMeasure, depth = 0): string => {
-    if (!isFormulaMeasure(measure)) return measure.stream;
-    const first = depth > 20 ? undefined : formulaRefs(parseFormula(measure.formula)).map((ref) => measureByKey.get(ref)).find((m) => m !== undefined);
-    return first === undefined ? stream.key : streamOf(first, depth + 1);
+  // The streams a measure reads: its own, or those of every measure a formula names.
+  const streamsOf = (measure: ModelMeasure, depth = 0): Set<string> => {
+    if (!isFormulaMeasure(measure)) return new Set([measure.stream]);
+    const found = new Set<string>();
+    if (depth <= 20) {
+      formulaRefs(parseFormula(measure.formula)).forEach((ref) => {
+        const named = measureByKey.get(ref);
+        if (named) streamsOf(named, depth + 1).forEach((key) => found.add(key));
+      });
+    }
+    return found.size > 0 ? found : new Set([stream.key]);
   };
   const points: Array<{ stream: string; sql: string }> = [];
-  const pointOf = (point: ViewDataPoint | undefined, what: string): { name: string; measure: ModelMeasure; bucket: PeriodBucket } => {
+  /** A data point as SQL over the point columns: one column, or a formula over one point per stream it reads. */
+  const pointOf = (point: ViewDataPoint | undefined, what: string): { ref: string; measure: ModelMeasure; bucket: PeriodBucket } => {
     if (typeof point !== 'object' || point === null) fail('bad_custom_column', `${what} has no data point`);
     const measure = measureByKey.get(point.measure) ?? fail('unknown_measure', `no measure "${String(point.measure)}"`);
     const { window, number } = windowOf(point.period);
-    if (point.where !== undefined && (typeof point.where !== 'object' || point.where === null || 'measure' in point.where)) fail('bad_custom_column', `the rule of ${what} is not a dimension rule`);
-    const src = readsOf(streamOf(measure));
-    src.windows.add(number);
-    const rule = point.where === undefined ? '' : ` AND ${src.scope.dimensionRule(point.where)}`;
+    const where = point.where;
+    if (where !== undefined && (typeof where !== 'object' || where === null || 'measure' in where)) fail('bad_custom_column', `the rule of ${what} is not a dimension rule`);
     const bucket: PeriodBucket = {
       key: `w${number}`, label: `${window.from} to ${addDays(window.to, -1)}`, from: window.from, to: window.to, days: daysBetween(window.from, window.to),
     };
-    const slice: Slice = { bucket, filter: `${FACT}.${q(`__w${number}`)}${rule}`, last: `${FACT}.${q(`__l${number}`)}${rule}` };
-    const sql = `CAST(${measureOver(src.reads, measure.key, slice)} AS DOUBLE)`;
-    const key = src.scope.stream.key;
-    const at = points.findIndex((p) => p.stream === key && p.sql === sql);
-    return { name: `p${at >= 0 ? at + 1 : points.push({ stream: key, sql })}`, measure, bucket };
+    const read = (m: ModelMeasure, depth: number): string => {
+      const streams = streamsOf(m);
+      // A formula over two streams: each measure it names is a point of its own stream, under the same dates and rule.
+      if (streams.size > 1 && isFormulaMeasure(m)) {
+        if (depth > 20) fail('formula_cycle', `"${m.key}" refers back to itself`);
+        return emitFormulaSql(parseFormula(m.formula), {
+          measure: (ref) => read(measureByKey.get(ref) ?? fail('formula_unknown_measure', `"${ref}" is not a measure`), depth + 1),
+          days: bucket.days,
+        });
+      }
+      const src = readsOf([...streams][0] ?? stream.key);
+      src.windows.add(number);
+      const rule = where === undefined ? '' : ` AND ${src.scope.dimensionRule(where)}`;
+      const slice: Slice = { bucket, filter: `${FACT}.${q(`__w${number}`)}${rule}`, last: `${FACT}.${q(`__l${number}`)}${rule}` };
+      const sql = `CAST(${measureOver(src.reads, m.key, slice)} AS DOUBLE)`;
+      const key = src.scope.stream.key;
+      const at = points.findIndex((p) => p.stream === key && p.sql === sql);
+      return q(`p${at >= 0 ? at + 1 : points.push({ stream: key, sql })}`);
+    };
+    return { ref: read(measure, 0), measure, bucket };
   };
 
   // The select list and the column map, in display order.
@@ -1368,7 +1422,7 @@ function compileCustom(model: ReportingModel, view: ViewState, ctx: CompileConte
       const cur = pointOf(column.point, `"${key}"`);
       if (column.against === undefined) {
         if (column.show !== undefined) fail('bad_custom_column', `"${key}" has "show" and no second point to compare against`);
-        expr = q(cur.name);
+        expr = cur.ref;
         about = { label: column.label ?? cur.measure.label, measure: cur.measure.key, format: cur.measure.format, period: cur.bucket };
       } else {
         const prev = pointOf(column.against, `"${key}"`);
@@ -1376,8 +1430,8 @@ function compileCustom(model: ReportingModel, view: ViewState, ctx: CompileConte
         if (show !== 'difference' && show !== 'percent') fail('bad_custom_column', `"${String(show)}" is not a way to show a comparison`);
         // As in variance mode: a blank counts as 0, and the percentage is blank when there is nothing to compare against.
         expr = show === 'difference'
-          ? `COALESCE(${q(cur.name)}, 0) - COALESCE(${q(prev.name)}, 0)`
-          : `(COALESCE(${q(cur.name)}, 0) - ${q(prev.name)}) / NULLIF(abs(${q(prev.name)}), 0)`;
+          ? `COALESCE(${cur.ref}, 0) - COALESCE(${prev.ref}, 0)`
+          : `(COALESCE(${cur.ref}, 0) - ${prev.ref}) / NULLIF(abs(${prev.ref}), 0)`;
         about = {
           label: column.label ?? `${cur.measure.label} ${show === 'difference' ? 'Variance' : 'Variance %'}`,
           measure: cur.measure.key,
@@ -1392,7 +1446,7 @@ function compileCustom(model: ReportingModel, view: ViewState, ctx: CompileConte
       expr = emitFormulaSql(parseFormula(String(column.expression)), {
         measure: (ref) => {
           if (!Object.prototype.hasOwnProperty.call(named, ref)) fail('bad_custom_column', `"${key}" reads "${ref}", which is not one of its points`);
-          return q(pointOf(named[ref], `point "${ref}" of "${key}"`).name);
+          return pointOf(named[ref], `point "${ref}" of "${key}"`).ref;
         },
         days: reads.days,
       });
@@ -1407,7 +1461,6 @@ function compileCustom(model: ReportingModel, view: ViewState, ctx: CompileConte
   if (measured.length === 0) fail('bad_custom_column', 'every column of the view is hidden');
   if (points.length === 0) fail('bad_custom_column', 'no column of the view reads a data point');
   const multi = reading.size > 1;
-  if (multi && nest) fail('option_unsupported', 'nested rows are not compiled for a custom view of more than one stream yet');
   points.forEach(({ sql }, i) => {
     select.push(`${sql} AS ${q(`p${i + 1}`)}`);
     left.push(`p${i + 1}`);
@@ -1443,13 +1496,16 @@ function compileCustom(model: ReportingModel, view: ViewState, ctx: CompileConte
   const stages = !multi ? [] : streamKeys.map((key): StreamStage => {
     const { scope: s, reads: r, windows: used } = readsOf(key);
     const grouped = `GROUPING(${s.codeExpr})`;
-    const parts = [`${s.codeExpr} AS "code"`];
+    // The levels as this stream reaches them; a level it lacks refuses here, by name.
+    const levels = nest ? nestOf(view, s) : null;
+    const parts = [...(levels?.select ?? []), `${s.codeExpr} AS "code"`];
     shownProperties(view).forEach((property) => {
       const expr = `any_value(${s.propertyOf(groupDim.key, property)})`;
-      parts.push(`${totalRow ? `CASE WHEN ${grouped} = 0 THEN ${expr} END` : expr} AS ${q(`prop__${property}`)}`);
+      parts.push(`${totalRow || levels ? `CASE WHEN ${grouped} = 0 THEN ${expr} END` : expr} AS ${q(`prop__${property}`)}`);
     });
     points.forEach((p, i) => { if (p.stream === key) parts.push(`${p.sql} AS ${q(`p${i + 1}`)}`); });
-    parts.push(`${totalRow ? `CAST(${grouped} AS INTEGER)` : '0'} AS "__total"`);
+    parts.push(`${totalRow ? `CAST(${levels ? levels.total : grouped} AS INTEGER)` : '0'} AS "__total"`);
+    if (levels) parts.push(levels.level);
     // A stream reads only the windows its own points use; the view's own stream with none reads the view's period.
     const mine = [...used].sort((a, b) => a - b);
     const sDate = q(s.stream.date);
@@ -1460,13 +1516,20 @@ function compileCustom(model: ReportingModel, view: ViewState, ctx: CompileConte
       : r.uses.has('snapshot')
         ? withLatestDayOfEach(q(s.stream.table), sDate, `, ${sFlags}`, sAny, mine.map((n) => ({ where: sIn(windows[n - 1] as PeriodWindow), flag: `__l${n}` })))
         : `(SELECT *, ${sFlags} FROM ${q(s.stream.table)} WHERE ${sAny}) AS ${FACT}`;
-    return { select: parts, from, joins: [...s.joins.values()], where: s.where, groupBy: totalRow ? `GROUP BY GROUPING SETS ((${s.codeExpr}), ())` : `GROUP BY ${s.codeExpr}` };
+    const groupBy = levels ? levels.groupBy(totalRow) : totalRow ? `GROUP BY GROUPING SETS ((${s.codeExpr}), ())` : `GROUP BY ${s.codeExpr}`;
+    return { select: parts, from, joins: [...s.joins.values()], where: s.where, groupBy };
   });
-  const fold = ['"code"', ...shownProperties(view).map((property) => `any_value(${q(`prop__${property}`)}) AS ${q(`prop__${property}`)}`),
-    ...points.map((_, i) => `any_value(${q(`p${i + 1}`)}) AS ${q(`p${i + 1}`)}`), '"__total"'];
+  const anyOf = (name: string): string => `any_value(${q(name)}) AS ${q(name)}`;
+  const fold = [
+    ...(nest?.columns ?? []).map((c) => (c.property === 'name' ? anyOf(c.name) : q(c.name))),
+    '"code"', ...shownProperties(view).map((property) => anyOf(`prop__${property}`)),
+    ...points.map((_, i) => anyOf(`p${i + 1}`)), '"__total"', ...(nest ? ['"__level"'] : []),
+  ];
+  // Nested: each level's row folds apart from the members beneath it, by its level columns.
+  const foldKeys = [...(nest ? Array.from({ length: nest.count }, (_, i) => q(`lv${i + 1}`)) : []), '"code"', '"__total"', ...(nest ? ['"__level"'] : [])];
 
   const sql = [
-    ...(multi ? foldStreams(stages, fold) : [
+    ...(multi ? foldStreams(stages, fold, foldKeys) : [
       'WITH g AS (',
       `SELECT ${select.join(', ')}`,
       `FROM ${fact}`,
@@ -1596,9 +1659,9 @@ interface StreamStage {
 /**
  * Stages s1, s2, ... each grouping one stream, then stage g, which stacks them by column name and folds them
  * to one row per member (and one total row). A member one stream lacks gets blanks in that stream's columns.
- * `levels`: the level columns of a nested view, so each level's row folds apart from the members beneath it.
+ * `keys`: the columns a folded row is one of, such as the code and the total flag.
  */
-function foldStreams(stages: StreamStage[], fold: string[], levels: string[] = []): string[] {
+function foldStreams(stages: StreamStage[], fold: string[], keys: string[]): string[] {
   return [
     ...stages.flatMap((stage, i) => [
       `${i === 0 ? 'WITH' : '),'} s${i + 1} AS (`,
@@ -1612,8 +1675,48 @@ function foldStreams(stages: StreamStage[], fold: string[], levels: string[] = [
     `SELECT ${fold.join(', ')}`,
     // By name: each stage has its own sum columns, and a member one stream lacks gets blanks there.
     `FROM (${stages.map((_, i) => `SELECT * FROM s${i + 1}`).join(' UNION ALL BY NAME ')}) AS u`,
-    `GROUP BY ${[...levels.map(q), '"code"', '"__total"', ...(levels.length > 0 ? ['"__level"'] : [])].join(', ')}`,
+    `GROUP BY ${keys.join(', ')}`,
   ];
+}
+
+/**
+ * Each measure as an expression over sums folded from several streams. `needed` collects the sums each stream
+ * must supply, by stream, and `exprOf` names them `<prefix>__<measure>`.
+ */
+function foldedMeasures(measureByKey: Map<string, ModelMeasure>, periodCount: number) {
+  const needed = new Map<string, Array<{ measure: ModelBaseMeasure; part: StreamPart }>>();
+  const parsed = new Map<string, FormulaNode>();
+  const exprOf = (key: string, part: StreamPart, depth: number): string => {
+    if (depth > 20) fail('formula_cycle', `"${key}" refers back to itself`);
+    const measure = measureByKey.get(key) ?? fail('formula_unknown_measure', `"${key}" is not a measure`);
+    if (isFormulaMeasure(measure)) {
+      let node = parsed.get(key);
+      if (!node) { node = parseFormula(measure.formula); parsed.set(key, node); }
+      return emitFormulaSql(node, {
+        measure: (ref) => exprOf(ref, part, depth + 1),
+        ...(part.daysSql !== undefined ? { daysSql: part.daysSql } : { days: part.days }),
+        ...(periodCount > 0 ? { periodCount } : {}),
+      });
+    }
+    const list = needed.get(measure.stream) ?? [];
+    if (!list.some((n) => n.measure.key === measure.key && n.part === part)) list.push({ measure, part });
+    needed.set(measure.stream, list);
+    return `any_value(${q(`${part.prefix}__${measure.key}`)})`;
+  };
+  return { needed, exprOf };
+}
+
+/** One stream stage's sum of a measure over the dates of one part, named for the fold. */
+function streamSum(measure: ModelBaseMeasure, over: StreamPart): string {
+  const call = aggregateOf(measure, 'COUNT(*)');
+  const sum = measure.snapshot && over.cellWhen !== undefined
+    ? `CASE WHEN ${over.cellWhen} THEN ${call} FILTER (WHERE ${FACT}."__last") ELSE ${call} FILTER (WHERE ${over.last}) END`
+    : measure.snapshot ? `${call} FILTER (WHERE ${over.last})`
+    : over.filter === null ? call
+      // A count of no rows is 0, where a sum of no rows is blank; a count read from a rollup stays a count.
+      : measure.agg === 'count' && measure.rolled ? `COALESCE(${call} FILTER (WHERE ${over.filter}), 0)`
+        : `${call} FILTER (WHERE ${over.filter})`;
+  return `${sum} AS ${q(`${over.prefix}__${measure.key}`)}`;
 }
 
 /**
@@ -1676,26 +1779,7 @@ function compileStreams(model: ReportingModel, view: ViewState, ctx: CompileCont
     };
   });
 
-  // Each measure as an expression over the folded sums; `needed` collects the sums each stream must supply.
-  const needed = new Map<string, Array<{ measure: ModelBaseMeasure; part: StreamPart }>>();
-  const parsed = new Map<string, FormulaNode>();
-  const exprOf = (key: string, part: StreamPart, depth: number): string => {
-    if (depth > 20) fail('formula_cycle', `"${key}" refers back to itself`);
-    const measure = measureByKey.get(key) ?? fail('formula_unknown_measure', `"${key}" is not a measure`);
-    if (isFormulaMeasure(measure)) {
-      let node = parsed.get(key);
-      if (!node) { node = parseFormula(measure.formula); parsed.set(key, node); }
-      return emitFormulaSql(node, {
-        measure: (ref) => exprOf(ref, part, depth + 1),
-        days: part.days,
-        ...(buckets.length > 0 ? { periodCount: buckets.length } : {}),
-      });
-    }
-    const list = needed.get(measure.stream) ?? [];
-    if (!list.some((n) => n.measure.key === measure.key && n.part === part)) list.push({ measure, part });
-    needed.set(measure.stream, list);
-    return `any_value(${q(`${part.prefix}__${measure.key}`)})`;
-  };
+  const { needed, exprOf } = foldedMeasures(measureByKey, buckets.length);
 
   const properties = shownProperties(view);
   const columns: CompiledColumn[] = [...(nest?.columns ?? []), { name: 'code', kind: 'code', label: groupDim.label }];
@@ -1792,15 +1876,7 @@ function compileStreams(model: ReportingModel, view: ViewState, ctx: CompileCont
       const expr = `any_value(${scope.propertyOf(groupDim.key, property)})`;
       part.push(`${totalRow || levels ? `CASE WHEN ${grouping} = 0 THEN ${expr} END` : expr} AS ${q(`prop__${property}`)}`);
     });
-    mine.forEach(({ measure, part: over }) => {
-      const call = aggregateOf(measure, 'COUNT(*)');
-      const sum = measure.snapshot ? `${call} FILTER (WHERE ${over.last})`
-        : over.filter === null ? call
-          // A count of no rows is 0, where a sum of no rows is blank; a count read from a rollup stays a count.
-          : measure.agg === 'count' && measure.rolled ? `COALESCE(${call} FILTER (WHERE ${over.filter}), 0)`
-            : `${call} FILTER (WHERE ${over.filter})`;
-      part.push(`${sum} AS ${q(`${over.prefix}__${measure.key}`)}`);
-    });
+    mine.forEach(({ measure, part: over }) => part.push(streamSum(measure, over)));
     part.push(`${totalRow ? `CAST(${levels ? levels.total : grouping} AS INTEGER)` : '0'} AS "__total"`);
     if (levels) part.push(levels.level);
     return {
@@ -1814,7 +1890,10 @@ function compileStreams(model: ReportingModel, view: ViewState, ctx: CompileCont
   });
 
   const sql = [
-    ...foldStreams(stages, select, nest ? Array.from({ length: nest.count }, (_, i) => `lv${i + 1}`) : []),
+    // Nested: each level's row folds apart from the members beneath it, by its level columns.
+    ...foldStreams(stages, select, [
+      ...(nest ? Array.from({ length: nest.count }, (_, i) => q(`lv${i + 1}`)) : []), '"code"', '"__total"', ...(nest ? ['"__level"'] : []),
+    ]),
     ...(source === 'v' ? ['), v AS (', `SELECT g.*, ${derived.join(', ')}`, 'FROM g'] : []),
     ...rankAndPage(source, sortName, sort, keepRows(lead.having, options, figures), left, offset, limit, {
       others: false, average: averageRow ? measured : [], sum: sumRow ? measured : [],
@@ -1841,8 +1920,11 @@ function compileStreams(model: ReportingModel, view: ViewState, ctx: CompileCont
  * total, so a formula is worked out at every level from that level's own sums. Stage rw ranks the rows
  * by their totals, stage cl numbers the columns, and the result keeps the cells of one page of rows and
  * the columns kept. The grid pivots it: `__row` and `__col` say where a cell goes, 0 meaning a total.
+ *
+ * `streams`: a matrix or a long period view with a measure of another stream. Each stream groups the same four
+ * ways in its own stage, and stage g folds them by cell and works the formulas out from the folded sums.
  */
-function compileMatrix(model: ReportingModel, view: ViewState, ctx: CompileContext, byPeriod = false): Compiled {
+function compileMatrix(model: ReportingModel, view: ViewState, ctx: CompileContext, byPeriod = false, streams = false): Compiled {
   const options: ViewOptions = view.options ?? {};
   const what = byPeriod ? 'the long shape of a period view' : 'matrix mode';
   if (view.levels !== undefined) fail('option_unsupported', `nested rows are not compiled for ${what} yet`);
@@ -1866,6 +1948,13 @@ function compileMatrix(model: ReportingModel, view: ViewState, ctx: CompileConte
   // The column axis: what a fact row's column is, how many are kept, and how they are numbered.
   const uses = new Set<'snapshot'>();
   const reads: MeasureSource = { stream, measureByKey, parsed: new Map(), countAll: 'COUNT(*)', days, uses };
+  // Across streams every stage sums over the whole window, and g reads the sums by name.
+  const folded = streams ? foldedMeasures(measureByKey, buckets.length) : null;
+  const whole: StreamPart = byPeriod ? {
+    prefix: 'a', days, filter: null, last: `${FACT}."__lastw"`, cellWhen: `GROUPING(${FACT}."__b") = 0`,
+    // A folded row is a cell when it has a period number, and a total over the whole window when it has none.
+    daysSql: `CASE ${buckets.map((b, i) => `WHEN "across" = ${i + 1} THEN ${sqlNumber(b.days)}`).join(' ')} ELSE ${sqlNumber(days)} END`,
+  } : { prefix: 'a', days, filter: null, last: `${FACT}."__lastw"` };
   const rowCode = scope.codeExpr;
   let colCode = `${FACT}."__b"`;
   let keep = buckets.length;
@@ -1910,24 +1999,26 @@ function compileMatrix(model: ReportingModel, view: ViewState, ctx: CompileConte
   if (!Number.isInteger(offset) || offset < 0) fail('bad_paging', 'offset must be a whole number, 0 or more');
   const limit = Math.min(asked, room);
 
-  // The select list and the column map.
+  // The select list and the column map. Across streams, g only folds what each stream's stage selected.
   const columns: CompiledColumn[] = [{ name: 'code', kind: 'code', label: groupDim.label }];
-  const select: string[] = [`${rowCode} AS "code"`];
-  shownProperties(view).forEach((property) => {
+  const properties = shownProperties(view);
+  const anyOf = (name: string): string => `any_value(${q(name)}) AS ${q(name)}`;
+  const select: string[] = [folded ? '"code"' : `${rowCode} AS "code"`];
+  properties.forEach((property) => {
     const name = `prop__${property}`;
-    select.push(`CASE WHEN GROUPING(${rowCode}) = 0 THEN any_value(${scope.propertyOf(groupDim.key, property)}) END AS ${q(name)}`);
+    select.push(folded ? anyOf(name) : `CASE WHEN GROUPING(${rowCode}) = 0 THEN any_value(${scope.propertyOf(groupDim.key, property)}) END AS ${q(name)}`);
     columns.push({ name, kind: 'property', label: propertyLabel(groupDim, property), property });
   });
-  select.push(`${colCode} AS "across"`);
+  select.push(folded ? '"across"' : `${colCode} AS "across"`);
   columns.push(acrossColumn);
   if (acrossName && acrossColumn.dimension !== undefined) {
-    select.push(`CASE WHEN GROUPING(${colCode}) = 0 THEN any_value(${scope.propertyOf(acrossColumn.dimension, 'name')}) END AS "across__name"`);
+    select.push(folded ? anyOf('across__name') : `CASE WHEN GROUPING(${colCode}) = 0 THEN any_value(${scope.propertyOf(acrossColumn.dimension, 'name')}) END AS "across__name"`);
     columns.push(acrossName);
   }
   const hidden: string[] = [];
   const addMeasure = (measure: ModelMeasure, seen: boolean): void => {
     const name = `m__${measure.key}`;
-    select.push(`CAST(${measureOver(reads, measure.key, null)} AS DOUBLE) AS ${q(name)}`);
+    select.push(`CAST(${folded ? folded.exprOf(measure.key, whole, 0) : measureOver(reads, measure.key, null)} AS DOUBLE) AS ${q(name)}`);
     if (seen) columns.push({ name, kind: 'measure', label: measure.label, measure: measure.key, format: measure.format, period: null });
     else hidden.push(name);
   };
@@ -1943,13 +2034,15 @@ function compileMatrix(model: ReportingModel, view: ViewState, ctx: CompileConte
   if (bucket && shown.some((measure) => measure.key === byOne[2])) {
     const n = buckets.indexOf(bucket) + 1;
     const slice: Slice = { bucket, filter: `${FACT}."__b" = ${n}`, last: `${FACT}."__b" = ${n} AND ${FACT}."__last"` };
-    select.push(`CAST(${measureOver(reads, String(byOne[2]), slice)} AS DOUBLE) AS "__sort"`);
+    const part: StreamPart = { prefix: `a${n}`, days: bucket.days, filter: slice.filter, last: slice.last };
+    select.push(`CAST(${folded ? folded.exprOf(String(byOne[2]), part, 0) : measureOver(reads, String(byOne[2]), slice)} AS DOUBLE) AS "__sort"`);
     hidden.push('__sort');
     sortName = '__sort';
   } else if (!columns.some((c) => c.name === sortName && c.kind !== 'across')) {
     fail('bad_sort', `"${String(sort.by)}" is not a column of this view`);
   }
-  select.push(`CAST(GROUPING(${rowCode}) AS INTEGER) AS "__total"`, `CAST(GROUPING(${colCode}) AS INTEGER) AS "__across_total"`);
+  const flags = (row: string, col: string): string[] => [`CAST(GROUPING(${row}) AS INTEGER) AS "__total"`, `CAST(GROUPING(${col}) AS INTEGER) AS "__across_total"`];
+  select.push(...(folded ? ['"__total"', '"__across_total"'] : flags(rowCode, colCode)));
   columns.push(
     { name: '__total', kind: 'meta', label: 'Total row' },
     { name: '__across_total', kind: 'meta', label: 'Row total' },
@@ -1975,14 +2068,46 @@ function compileMatrix(model: ReportingModel, view: ViewState, ctx: CompileConte
   // The rows returned beside the page: the whole total row, or just the column totals, or none.
   const beside = totalRow ? 'g."__total" = 1' : columnTotals ? '(g."__total" = 1 AND g."__across_total" = 0)' : null;
   const kept = keepRows(scope.having, options, shown.map((m) => `m__${m.key}`));
+  const sets = (row: string, col: string): string => `GROUP BY GROUPING SETS ((${row}, ${col}), (${row}), (${col}), ())`;
+
+  // Across streams: the view's own stream first, then the others its measures read, in the model's order.
+  const streamKeys = folded ? [stream.key, ...model.streams.map((s) => s.key).filter((key) => key !== stream.key && folded.needed.has(key))] : [];
+  const stages = streamKeys.map((key, i): StreamStage => {
+    // A stream that lacks either dimension refuses here, by name.
+    const own = i === 0 ? scope : scopeOf(model, { ...view, stream: key }, ctx);
+    const row = own.codeExpr;
+    // By period, every stream numbers its own rows by its own date column.
+    const col = byPeriod ? `${FACT}."__b"` : own.propertyOf(own.dimension(acrossColumn.dimension ?? '').key, 'code');
+    const mine = folded?.needed.get(key) ?? [];
+    const part: string[] = [`${row} AS "code"`];
+    properties.forEach((property) => {
+      part.push(`CASE WHEN GROUPING(${row}) = 0 THEN any_value(${own.propertyOf(groupDim.key, property)}) END AS ${q(`prop__${property}`)}`);
+    });
+    part.push(`${col} AS "across"`);
+    if (acrossName && acrossColumn.dimension !== undefined) {
+      part.push(`CASE WHEN GROUPING(${col}) = 0 THEN any_value(${own.propertyOf(acrossColumn.dimension, 'name')}) END AS "across__name"`);
+    }
+    mine.forEach(({ measure, part: over }) => part.push(streamSum(measure, over)));
+    part.push(...flags(row, col));
+    return {
+      select: part,
+      from: factAcross(own.stream, range, buckets, null, mine.some(({ measure }) => measure.snapshot)),
+      joins: [...own.joins.values()],
+      where: own.where,
+      groupBy: sets(row, col),
+    };
+  });
+
   const sql = [
     // Every stage opens as `name AS (`. The route takes any other opening, such as AS MATERIALIZED, for a table it does not hold.
-    'WITH g AS (',
-    `SELECT ${select.join(', ')}`,
-    `FROM ${fact}`,
-    ...scope.joins.values(),
-    ...(scope.where.length > 0 ? [`WHERE ${scope.where.join(' AND ')}`] : []),
-    `GROUP BY GROUPING SETS ((${rowCode}, ${colCode}), (${rowCode}), (${colCode}), ())`,
+    ...(folded ? foldStreams(stages, select, ['"code"', '"across"', '"__total"', '"__across_total"']) : [
+      'WITH g AS (',
+      `SELECT ${select.join(', ')}`,
+      `FROM ${fact}`,
+      ...scope.joins.values(),
+      ...(scope.where.length > 0 ? [`WHERE ${scope.where.join(' AND ')}`] : []),
+      sets(rowCode, colCode),
+    ]),
     // Rows are ranked, and filtered on a measure, by their totals across every column.
     '), rw AS (',
     `SELECT "code", row_number() OVER (ORDER BY ${q(sortName)} ${sort.dir === 'asc' ? 'ASC' : 'DESC'} NULLS LAST, "code" ASC) AS "__row"`,
@@ -2015,5 +2140,6 @@ function compileMatrix(model: ReportingModel, view: ViewState, ctx: CompileConte
     ...(byPeriod && options.reverse_periods ? { reversed: true as const } : {}),
     limit,
     ...(acrossColumn.dimension !== undefined ? { across: { dimension: acrossColumn.dimension, limit: keep } } : {}),
+    ...(folded ? { streams: streamKeys } : {}),
   };
 }
