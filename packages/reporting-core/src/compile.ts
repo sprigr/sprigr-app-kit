@@ -298,14 +298,13 @@ function compileMode(model: ReportingModel, view: ViewState, ctx: CompileContext
   if (view.mode === 'stream') return compileStreams(model, view, ctx);
   if (view.mode === 'matrix') return compileMatrix(model, view, ctx);
   if (view.mode === 'custom') return compileCustom(model, view, ctx);
-  if (view.mode === 'period_variance') return compileGrouped(model, view, ctx);
-  // A total view never takes the long shape, so it falls back whatever the shape.
-  const total = view.mode === 'total';
+  // A total or period variance view never takes the long shape, so it falls back whatever the shape.
+  const direct = view.mode === 'total' || view.mode === 'period_variance';
   try {
-    return total ? compileGrouped(model, view, ctx) : compileOneStream(model, view, ctx);
+    return direct ? compileGrouped(model, view, ctx) : compileOneStream(model, view, ctx);
   } catch (err) {
     // A measure of another stream: the streams are grouped apart and set side by side, as in stream mode.
-    if (!(err instanceof ReportingError) || err.reason !== 'measure_not_on_stream' || (!total && ctx.periodShape === 'long')) throw err;
+    if (!(err instanceof ReportingError) || err.reason !== 'measure_not_on_stream' || (!direct && ctx.periodShape === 'long')) throw err;
     return compileStreams(model, view, ctx);
   }
 }
@@ -905,9 +904,9 @@ interface StreamPart { prefix: string; days: number; filter: string | null; last
 
 /**
  * A stream's fact rows for a view of several streams, aliased f: one window, a window cut into period
- * columns, or a variance's two windows. Each stream reads the dates off its own date column.
+ * columns, a variance's two windows, or both cut into period columns. Each stream reads the dates off its own date column.
  */
-function factAcross(stream: ModelStream, range: PeriodWindow, buckets: PeriodBucket[], comparison: PeriodWindow | null, latest: boolean): string {
+function factAcross(stream: ModelStream, range: PeriodWindow, buckets: PeriodBucket[], comparison: PeriodWindow | null, latest: boolean, earlier: PeriodBucket[] = []): string {
   if (buckets.length === 0 && !comparison) return factOver(stream, range, latest);
   const table = q(stream.table);
   const date = q(stream.date);
@@ -917,11 +916,19 @@ function factAcross(stream: ModelStream, range: PeriodWindow, buckets: PeriodBuc
     const columns = `, ${numbered} AS "__b"`;
     return latest ? withLatestDays(table, date, numbered, columns, inWindow(range)) : `(SELECT *${columns} FROM ${table} WHERE ${inWindow(range)}) AS ${FACT}`;
   }
+  // A period variance: a row gets a period number in each window it falls in, as in a view of one stream.
+  const byPeriod = earlier.length > 0;
+  const numbered = (w: PeriodWindow, parts: PeriodBucket[]): string => `CASE WHEN ${inWindow(w)} THEN ${perBucket(date, parts, (_, i) => i + 1)} END`;
+  const periods = byPeriod ? `, ${numbered(range, buckets)} AS "__b", ${numbered(comparison, earlier)} AS "__pb"` : '';
   // Two flags, not one number: the two windows may overlap.
-  const columns = `, (${inWindow(range)}) AS "__cur", (${inWindow(comparison)}) AS "__prev"`;
+  const columns = `${periods}, (${inWindow(range)}) AS "__cur", (${inWindow(comparison)}) AS "__prev"`;
   const where = `(${inWindow(range)}) OR (${inWindow(comparison)})`;
+  const periodOf = (parts: PeriodBucket[]): string => perBucket(date, parts, (_, i) => i + 1);
   return latest
-    ? withLatestDayOfEach(table, date, columns, where, [{ where: inWindow(range), flag: '__lastc' }, { where: inWindow(comparison), flag: '__lastp' }])
+    ? withLatestDayOfEach(table, date, columns, where, [
+      { where: inWindow(range), flag: '__lastc', ...(byPeriod ? { periods: { by: periodOf(buckets), flag: '__last' } } : {}) },
+      { where: inWindow(comparison), flag: '__lastp', ...(byPeriod ? { periods: { by: periodOf(earlier), flag: '__plast' } } : {}) },
+    ])
     : `(SELECT *${columns} FROM ${table} WHERE ${where}) AS ${FACT}`;
 }
 
@@ -1604,7 +1611,7 @@ function foldStreams(stages: StreamStage[], fold: string[]): string[] {
  */
 function compileStreams(model: ReportingModel, view: ViewState, ctx: CompileContext): Compiled {
   const options: ViewOptions = view.options ?? {};
-  // A total, period or variance view comes here too, when one of its measures belongs to another stream.
+  // A total, period, variance or period variance view comes here too, when one of its measures belongs to another stream.
   const what = view.mode === 'stream' ? 'stream mode' : 'a view of more than one stream';
   if (view.levels !== undefined) fail('option_unsupported', `nested rows are not compiled for ${what} yet`);
   if ((options.activity ?? 'with') !== 'with') fail('option_unsupported', `the activity option is not compiled for ${what} yet`);
@@ -1623,19 +1630,29 @@ function compileStreams(model: ReportingModel, view: ViewState, ctx: CompileCont
     .map((key) => measureByKey.get(key) ?? fail('unknown_measure', `no measure "${key}"`));
   const period = resolvePeriod(view.period, model.periods, ctx.today, { periodToDate: options.period_to_date === true });
   const range = period.window;
-  const buckets = view.mode === 'period' ? period.buckets : [];
-  const two = view.mode === 'variance' ? comparedWith(model, view, ctx, range) : null;
+  const periodVariance = view.mode === 'period_variance';
+  const buckets = view.mode === 'period' || periodVariance ? period.buckets : [];
+  const two = view.mode === 'variance' || periodVariance ? comparedWith(model, view, ctx, range) : null;
+  // Period variance: each period sits beside the period at the same place in the comparison window.
+  const earlierBuckets = periodVariance && two ? splitWindow(two.comparison, period.grain, model.periods) : [];
+  if (periodVariance && earlierBuckets.length !== buckets.length) {
+    fail('option_unsupported', `the period splits into ${buckets.length} columns and the comparison into ${earlierBuckets.length}, so they cannot be set side by side`);
+  }
 
   // The dates a figure covers: the whole period, one period column of it, or the window a variance compares with.
   const whole: StreamPart = two
     ? { prefix: 'a', days: two.current.days, filter: `${FACT}."__cur"`, last: `${FACT}."__lastc"` }
     : { prefix: 'a', days: daysBetween(range.from, range.to), filter: null, last: `${FACT}."__lastw"` };
   const earlier: StreamPart | null = two ? { prefix: 'ap', days: two.previous.days, filter: `${FACT}."__prev"`, last: `${FACT}."__lastp"` } : null;
-  const perPeriod = buckets.map((bucket, i): { bucket: PeriodBucket; part: StreamPart; index: number } => ({
-    bucket,
-    part: { prefix: `a${i + 1}`, days: bucket.days, filter: `${FACT}."__b" = ${i + 1}`, last: `${FACT}."__b" = ${i + 1} AND ${FACT}."__last"` },
-    index: i + 1,
-  }));
+  const perPeriod = buckets.map((bucket, i): { bucket: PeriodBucket; part: StreamPart; index: number; before: { bucket: PeriodBucket; part: StreamPart } | null } => {
+    const back = earlierBuckets[i];
+    return {
+      bucket,
+      part: { prefix: `a${i + 1}`, days: bucket.days, filter: `${FACT}."__b" = ${i + 1}`, last: `${FACT}."__b" = ${i + 1} AND ${FACT}."__last"` },
+      index: i + 1,
+      before: back ? { bucket: back, part: { prefix: `p${i + 1}`, days: back.days, filter: `${FACT}."__pb" = ${i + 1}`, last: `${FACT}."__pb" = ${i + 1} AND ${FACT}."__plast"` } } : null,
+    };
+  });
 
   // Each measure as an expression over the folded sums; `needed` collects the sums each stream must supply.
   const needed = new Map<string, Array<{ measure: ModelBaseMeasure; part: StreamPart }>>();
@@ -1681,8 +1698,20 @@ function compileStreams(model: ReportingModel, view: ViewState, ctx: CompileCont
   const addMeasure = (measure: ModelMeasure, seen: boolean): void => {
     const about = { measure: measure.key, format: measure.format };
     if (seen) {
-      display.forEach(({ bucket, part, index }) => {
-        put(select, `b${index}__${measure.key}`, figure(measure.key, part), true, { ...about, label: `${measure.label} ${bucket.label}`, period: bucket });
+      display.forEach(({ bucket, part, index, before }) => {
+        const name = `b${index}__${measure.key}`;
+        put(select, name, figure(measure.key, part), true,
+          { ...about, label: `${measure.label} ${bucket.label}`, period: bucket, ...(before ? { part: 'current' as const, bucket: index } : {}) });
+        if (!before) return;
+        // Period variance: the same four columns a variance has, for this one period.
+        const earlierName = `pb${index}__${measure.key}`;
+        const group = { ...about, bucket: index };
+        put(select, earlierName, figure(measure.key, before.part), true,
+          { ...group, label: `${measure.label} ${before.bucket.label}`, period: before.bucket, part: 'previous' });
+        put(derived, `bv${index}__${measure.key}`, `COALESCE(${q(name)}, 0) - COALESCE(${q(earlierName)}, 0)`, true,
+          { ...group, label: `${measure.label} ${bucket.label} Variance`, period: bucket, part: 'variance' });
+        put(derived, `bvp${index}__${measure.key}`, `(COALESCE(${q(name)}, 0) - ${q(earlierName)}) / NULLIF(abs(${q(earlierName)}), 0)`, true,
+          { ...group, format: 'percent', label: `${measure.label} ${bucket.label} Variance %`, period: bucket, part: 'variance_pct' });
       });
     }
     const wholeName = `m__${measure.key}`;
@@ -1744,7 +1773,7 @@ function compileStreams(model: ReportingModel, view: ViewState, ctx: CompileCont
     return {
       select: part,
       // A snapshot measure reads its own stream's latest day in each set of dates.
-      from: factAcross(stream, range, buckets, two ? two.comparison : null, mine.some(({ measure }) => measure.snapshot)),
+      from: factAcross(stream, range, buckets, two ? two.comparison : null, mine.some(({ measure }) => measure.snapshot), earlierBuckets),
       joins: [...scope.joins.values()],
       where: scope.where,
       groupBy: totalRow ? `GROUP BY GROUPING SETS ((${codeExpr}), ())` : `GROUP BY ${codeExpr}`,
