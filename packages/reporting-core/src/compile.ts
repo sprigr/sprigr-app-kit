@@ -312,8 +312,25 @@ function compileMode(model: ReportingModel, view: ViewState, ctx: CompileContext
     return direct ? compileGrouped(model, view, ctx) : compileOneStream(model, view, ctx);
   } catch (err) {
     // A measure of another stream: the streams are grouped apart and set side by side, as in stream mode.
-    if (!(err instanceof ReportingError) || err.reason !== 'measure_not_on_stream' || (!direct && ctx.periodShape === 'long')) throw err;
-    return compileStreams(model, view, ctx);
+    if (!(err instanceof ReportingError) || err.reason !== 'measure_not_on_stream') throw err;
+    if (direct || view.mode !== 'period' || ctx.periodShape === 'wide') {
+      if (!direct && ctx.periodShape === 'long') throw err;
+      return compileStreams(model, view, ctx);
+    }
+    // A period view: one column per period while that fits, else one row per member and period, as with one stream.
+    if (ctx.periodShape === 'long') return compileMatrix(model, view, ctx, true, true);
+    try {
+      return compileStreams(model, view, ctx);
+    } catch (tooLong) {
+      if (!(tooLong instanceof ReportingError) || tooLong.reason !== 'sql_too_long') throw tooLong;
+      try {
+        return compileMatrix(model, view, ctx, true, true);
+      } catch (longErr) {
+        // The long shape cannot take this view either, so the first refusal is the one to report.
+        if (longErr instanceof ReportingError) throw tooLong;
+        throw longErr;
+      }
+    }
   }
 }
 
@@ -908,7 +925,16 @@ function comparedWith(model: ReportingModel, view: ViewState, ctx: CompileContex
  * each stream's stage, the days it covers, and the conditions that pick its rows and its latest day.
  * `filter` is null when the stage holds no other rows.
  */
-interface StreamPart { prefix: string; days: number; filter: string | null; last: string }
+interface StreamPart {
+  prefix: string;
+  days: number;
+  filter: string | null;
+  last: string;
+  /** The long shape only: SQL for the days a folded row covers, a period on a cell and the window on a total. */
+  daysSql?: string;
+  /** The long shape only: a cell reads a snapshot on its period's latest day, a total on the window's. */
+  cellWhen?: string;
+}
 
 /**
  * A stream's fact rows for a view of several streams, aliased f: one window, a window cut into period
@@ -1655,7 +1681,7 @@ function foldedMeasures(measureByKey: Map<string, ModelMeasure>, periodCount: nu
       if (!node) { node = parseFormula(measure.formula); parsed.set(key, node); }
       return emitFormulaSql(node, {
         measure: (ref) => exprOf(ref, part, depth + 1),
-        days: part.days,
+        ...(part.daysSql !== undefined ? { daysSql: part.daysSql } : { days: part.days }),
         ...(periodCount > 0 ? { periodCount } : {}),
       });
     }
@@ -1670,7 +1696,9 @@ function foldedMeasures(measureByKey: Map<string, ModelMeasure>, periodCount: nu
 /** One stream stage's sum of a measure over the dates of one part, named for the fold. */
 function streamSum(measure: ModelBaseMeasure, over: StreamPart): string {
   const call = aggregateOf(measure, 'COUNT(*)');
-  const sum = measure.snapshot ? `${call} FILTER (WHERE ${over.last})`
+  const sum = measure.snapshot && over.cellWhen !== undefined
+    ? `CASE WHEN ${over.cellWhen} THEN ${call} FILTER (WHERE ${FACT}."__last") ELSE ${call} FILTER (WHERE ${over.last}) END`
+    : measure.snapshot ? `${call} FILTER (WHERE ${over.last})`
     : over.filter === null ? call
       // A count of no rows is 0, where a sum of no rows is blank; a count read from a rollup stays a count.
       : measure.agg === 'count' && measure.rolled ? `COALESCE(${call} FILTER (WHERE ${over.filter}), 0)`
@@ -1880,8 +1908,8 @@ function compileStreams(model: ReportingModel, view: ViewState, ctx: CompileCont
  * by their totals, stage cl numbers the columns, and the result keeps the cells of one page of rows and
  * the columns kept. The grid pivots it: `__row` and `__col` say where a cell goes, 0 meaning a total.
  *
- * `streams`: a matrix with a measure of another stream. Each stream groups the same four ways in its own
- * stage, and stage g folds them by cell and works the formulas out from the folded sums, as in stream mode.
+ * `streams`: a matrix or a long period view with a measure of another stream. Each stream groups the same four
+ * ways in its own stage, and stage g folds them by cell and works the formulas out from the folded sums.
  */
 function compileMatrix(model: ReportingModel, view: ViewState, ctx: CompileContext, byPeriod = false, streams = false): Compiled {
   const options: ViewOptions = view.options ?? {};
@@ -1908,8 +1936,12 @@ function compileMatrix(model: ReportingModel, view: ViewState, ctx: CompileConte
   const uses = new Set<'snapshot'>();
   const reads: MeasureSource = { stream, measureByKey, parsed: new Map(), countAll: 'COUNT(*)', days, uses };
   // Across streams every stage sums over the whole window, and g reads the sums by name.
-  const folded = streams ? foldedMeasures(measureByKey, 0) : null;
-  const whole: StreamPart = { prefix: 'a', days, filter: null, last: `${FACT}."__lastw"` };
+  const folded = streams ? foldedMeasures(measureByKey, buckets.length) : null;
+  const whole: StreamPart = byPeriod ? {
+    prefix: 'a', days, filter: null, last: `${FACT}."__lastw"`, cellWhen: `GROUPING(${FACT}."__b") = 0`,
+    // A folded row is a cell when it has a period number, and a total over the whole window when it has none.
+    daysSql: `CASE ${buckets.map((b, i) => `WHEN "across" = ${i + 1} THEN ${sqlNumber(b.days)}`).join(' ')} ELSE ${sqlNumber(days)} END`,
+  } : { prefix: 'a', days, filter: null, last: `${FACT}."__lastw"` };
   const rowCode = scope.codeExpr;
   let colCode = `${FACT}."__b"`;
   let keep = buckets.length;
@@ -1989,7 +2021,8 @@ function compileMatrix(model: ReportingModel, view: ViewState, ctx: CompileConte
   if (bucket && shown.some((measure) => measure.key === byOne[2])) {
     const n = buckets.indexOf(bucket) + 1;
     const slice: Slice = { bucket, filter: `${FACT}."__b" = ${n}`, last: `${FACT}."__b" = ${n} AND ${FACT}."__last"` };
-    select.push(`CAST(${measureOver(reads, String(byOne[2]), slice)} AS DOUBLE) AS "__sort"`);
+    const part: StreamPart = { prefix: `a${n}`, days: bucket.days, filter: slice.filter, last: slice.last };
+    select.push(`CAST(${folded ? folded.exprOf(String(byOne[2]), part, 0) : measureOver(reads, String(byOne[2]), slice)} AS DOUBLE) AS "__sort"`);
     hidden.push('__sort');
     sortName = '__sort';
   } else if (!columns.some((c) => c.name === sortName && c.kind !== 'across')) {
@@ -2030,7 +2063,8 @@ function compileMatrix(model: ReportingModel, view: ViewState, ctx: CompileConte
     // A stream that lacks either dimension refuses here, by name.
     const own = i === 0 ? scope : scopeOf(model, { ...view, stream: key }, ctx);
     const row = own.codeExpr;
-    const col = own.propertyOf(own.dimension(acrossColumn.dimension ?? '').key, 'code');
+    // By period, every stream numbers its own rows by its own date column.
+    const col = byPeriod ? `${FACT}."__b"` : own.propertyOf(own.dimension(acrossColumn.dimension ?? '').key, 'code');
     const mine = folded?.needed.get(key) ?? [];
     const part: string[] = [`${row} AS "code"`];
     properties.forEach((property) => {
@@ -2044,7 +2078,7 @@ function compileMatrix(model: ReportingModel, view: ViewState, ctx: CompileConte
     part.push(...flags(row, col));
     return {
       select: part,
-      from: factAcross(own.stream, range, [], null, mine.some(({ measure }) => measure.snapshot)),
+      from: factAcross(own.stream, range, buckets, null, mine.some(({ measure }) => measure.snapshot)),
       joins: [...own.joins.values()],
       where: own.where,
       groupBy: sets(row, col),
