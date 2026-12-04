@@ -458,7 +458,7 @@ Tool / event / webhook handlers also get an injected `env.SPRIGR` host object. E
 | `emit(name, payload, opts?)` | Emit a marketplace event (subscribers / cross-tenant fan-out) |
 | `collections.{define,ingest,ingestFromTable,query,reconcile,describe,history}` | Typed + faceted data store (see below) |
 | `data.{import,partialUpdate,search,get,delete,listIds,exists}` | Raw private discovery index (`<companyId>-app-<slug>`) for search-then-fetch-live; `partialUpdate` merges fields without a read; `delete`/`listIds`/`exists` maintain a mirror (see below) |
-| `schedules.create(args)` | Self-provision an agent-side scheduled task; `taskType: 'app_tool'` with `tool` and `args` runs one of your tools on each fire as the signed-in person who created it (types: `SprigrSchedulesApi`) |
+| `schedules.{create,list,delete}` | Self-provision an agent-side scheduled task; `taskType: 'app_tool'` with `tool` and `args` runs one of your tools on each fire as the signed-in person who created it. `list()` and `delete({ id })` see only the schedules your install created at runtime (types: `SprigrSchedulesApi`) |
 | `integrations.invoke(req)` / `invoke(tool, args)` | Call a built-in integration / cross-tenant tool |
 | `run_workflow(id, opts)` | Synchronously run a tenant workflow (Decision Points) |
 | `inbox.append(args)` / `registerChannel(...)` / `usage.report(...)` | Inbox mirror, shared-channel routing, usage metering |
