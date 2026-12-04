@@ -1596,8 +1596,9 @@ interface StreamStage {
 /**
  * Stages s1, s2, ... each grouping one stream, then stage g, which stacks them by column name and folds them
  * to one row per member (and one total row). A member one stream lacks gets blanks in that stream's columns.
+ * `levels`: the level columns of a nested view, so each level's row folds apart from the members beneath it.
  */
-function foldStreams(stages: StreamStage[], fold: string[]): string[] {
+function foldStreams(stages: StreamStage[], fold: string[], levels: string[] = []): string[] {
   return [
     ...stages.flatMap((stage, i) => [
       `${i === 0 ? 'WITH' : '),'} s${i + 1} AS (`,
@@ -1611,7 +1612,7 @@ function foldStreams(stages: StreamStage[], fold: string[]): string[] {
     `SELECT ${fold.join(', ')}`,
     // By name: each stage has its own sum columns, and a member one stream lacks gets blanks there.
     `FROM (${stages.map((_, i) => `SELECT * FROM s${i + 1}`).join(' UNION ALL BY NAME ')}) AS u`,
-    'GROUP BY "code", "__total"',
+    `GROUP BY ${[...levels.map(q), '"code"', '"__total"', ...(levels.length > 0 ? ['"__level"'] : [])].join(', ')}`,
   ];
 }
 
@@ -1626,7 +1627,6 @@ function compileStreams(model: ReportingModel, view: ViewState, ctx: CompileCont
   const options: ViewOptions = view.options ?? {};
   // A total, period, variance or period variance view comes here too, when one of its measures belongs to another stream.
   const what = view.mode === 'stream' ? 'stream mode' : 'a view of more than one stream';
-  if (view.levels !== undefined) fail('option_unsupported', `nested rows are not compiled for ${what} yet`);
   if ((options.activity ?? 'with') !== 'with') fail('option_unsupported', `the activity option is not compiled for ${what} yet`);
   if (options.others_row) fail('option_unsupported', `an others row is not compiled for ${what} yet`);
   if (options.average_column && view.mode === 'period') fail('option_unsupported', `an average column is not compiled for ${what} yet`);
@@ -1637,6 +1637,15 @@ function compileStreams(model: ReportingModel, view: ViewState, ctx: CompileCont
   // The view's own stream is always read. It also settles the measure filters, which are the same for every stream.
   const lead = scopeOf(model, view, ctx);
   const { measureByKey, groupDim } = lead;
+  // Nested rows: every stream groups each level itself, and the fold keeps a level's rows apart by their level columns.
+  const nest = nestOf(view, lead);
+  if (nest) {
+    // As in a view of one stream: each of these drops or adds rows one at a time, which would leave rows with nothing above them.
+    if (averageRow || sumRow || options.hide_zero_rows) {
+      fail('option_unsupported', 'an average or sum row and hiding zero rows are not compiled with nested rows yet');
+    }
+    if (lead.having !== null) fail('measure_filter_unsupported', 'a filter on a measure with nested rows is not compiled yet');
+  }
   const shown = shownMeasures(view, measureByKey);
   const unseen = lead.filterMeasures
     .filter((key) => !view.measures.includes(key))
@@ -1689,8 +1698,11 @@ function compileStreams(model: ReportingModel, view: ViewState, ctx: CompileCont
   };
 
   const properties = shownProperties(view);
-  const columns: CompiledColumn[] = [{ name: 'code', kind: 'code', label: groupDim.label }];
-  const select: string[] = ['"code"'];
+  const columns: CompiledColumn[] = [...(nest?.columns ?? []), { name: 'code', kind: 'code', label: groupDim.label }];
+  const select: string[] = [
+    ...(nest?.columns ?? []).map((c) => (c.property === 'name' ? `any_value(${q(c.name)}) AS ${q(c.name)}` : q(c.name))),
+    '"code"',
+  ];
   properties.forEach((property) => {
     const name = `prop__${property}`;
     select.push(`any_value(${q(name)}) AS ${q(name)}`);
@@ -1748,7 +1760,12 @@ function compileStreams(model: ReportingModel, view: ViewState, ctx: CompileCont
   shown.forEach((measure) => addMeasure(measure, true));
   unseen.forEach((measure) => addMeasure(measure, false));
   select.push('"__total"');
-  columns.push({ name: '__total', kind: 'meta', label: 'Total row' }, { name: '__rows', kind: 'meta', label: 'Row count' });
+  columns.push({ name: '__total', kind: 'meta', label: 'Total row' });
+  if (nest) {
+    select.push('"__level"');
+    columns.push({ name: '__level', kind: 'meta', label: 'Level' });
+  }
+  columns.push({ name: '__rows', kind: 'meta', label: 'Row count' });
 
   const sort: ViewSort = view.sort ?? { by: `total.${shown[0]?.key ?? ''}`, dir: 'desc' };
   if (sort.dir !== 'asc' && sort.dir !== 'desc') fail('bad_sort', 'sort.dir must be asc or desc');
@@ -1768,10 +1785,12 @@ function compileStreams(model: ReportingModel, view: ViewState, ctx: CompileCont
     const { stream, codeExpr } = scope;
     const mine = needed.get(key) ?? [];
     const grouping = `GROUPING(${codeExpr})`;
-    const part: string[] = [`${codeExpr} AS "code"`];
+    // The levels as this stream reaches them; a level it lacks refuses here, by name.
+    const levels = nest ? nestOf(view, scope) : null;
+    const part: string[] = [...(levels?.select ?? []), `${codeExpr} AS "code"`];
     properties.forEach((property) => {
       const expr = `any_value(${scope.propertyOf(groupDim.key, property)})`;
-      part.push(`${totalRow ? `CASE WHEN ${grouping} = 0 THEN ${expr} END` : expr} AS ${q(`prop__${property}`)}`);
+      part.push(`${totalRow || levels ? `CASE WHEN ${grouping} = 0 THEN ${expr} END` : expr} AS ${q(`prop__${property}`)}`);
     });
     mine.forEach(({ measure, part: over }) => {
       const call = aggregateOf(measure, 'COUNT(*)');
@@ -1782,22 +1801,25 @@ function compileStreams(model: ReportingModel, view: ViewState, ctx: CompileCont
             : `${call} FILTER (WHERE ${over.filter})`;
       part.push(`${sum} AS ${q(`${over.prefix}__${measure.key}`)}`);
     });
-    part.push(`${totalRow ? `CAST(${grouping} AS INTEGER)` : '0'} AS "__total"`);
+    part.push(`${totalRow ? `CAST(${levels ? levels.total : grouping} AS INTEGER)` : '0'} AS "__total"`);
+    if (levels) part.push(levels.level);
     return {
       select: part,
       // A snapshot measure reads its own stream's latest day in each set of dates.
       from: factAcross(stream, range, buckets, two ? two.comparison : null, mine.some(({ measure }) => measure.snapshot), earlierBuckets),
       joins: [...scope.joins.values()],
       where: scope.where,
-      groupBy: totalRow ? `GROUP BY GROUPING SETS ((${codeExpr}), ())` : `GROUP BY ${codeExpr}`,
+      groupBy: levels ? levels.groupBy(totalRow) : totalRow ? `GROUP BY GROUPING SETS ((${codeExpr}), ())` : `GROUP BY ${codeExpr}`,
     };
   });
 
   const sql = [
-    ...foldStreams(stages, select),
+    ...foldStreams(stages, select, nest ? Array.from({ length: nest.count }, (_, i) => `lv${i + 1}`) : []),
     ...(source === 'v' ? ['), v AS (', `SELECT g.*, ${derived.join(', ')}`, 'FROM g'] : []),
-    ...rankAndPage(source, sortName, sort, keepRows(lead.having, options, figures), left, offset, limit,
-      { others: false, average: averageRow ? measured : [], sum: sumRow ? measured : [] }),
+    ...rankAndPage(source, sortName, sort, keepRows(lead.having, options, figures), left, offset, limit, {
+      others: false, average: averageRow ? measured : [], sum: sumRow ? measured : [],
+      ...(nest ? { nest: { levels: nest.count, byMeasure: columns.find((c) => c.name === sortName)?.kind === 'measure' } } : {}),
+    }),
   ].join('\n');
   checkLength(sql, ctx);
 
