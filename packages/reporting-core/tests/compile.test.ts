@@ -2113,6 +2113,19 @@ describe('compileView, member rules', () => {
     expect(sql).toContain('WHERE COALESCE("__r"."__v", 0) <= 2)');
   });
 
+  it('lists the members of a dimension with no table of its own from the table of the dimension it hangs off', () => {
+    const json = structuredClone(MODEL_JSON);
+    const checked = validateModel({ ...json, dimensions: [...json.dimensions, { key: 'brand', label: 'Brand', via: { dimension: 'product', column: 'brand' } }] });
+    if (!checked.ok) throw new Error(JSON.stringify(checked.problems));
+    const out = compileView(checked.model, { ...base, ...only({ ...sold, dimension: 'brand', cmp: '<', value: 100 }) } as ViewState, { today: TODAY });
+    if (!out.ok) throw new Error(`refused: ${out.reason}: ${out.detail}`);
+    expect(out.sql).toContain(
+      'CAST("d_product"."brand" AS VARCHAR) IN (SELECT CAST("__mb"."brand" AS VARCHAR) FROM "products" AS "__mb" '
+        + 'LEFT JOIN (SELECT CAST("d_product"."brand" AS VARCHAR) AS "__m", SUM(f."amount") AS "__v" ',
+    );
+    expect(out.sql).toContain('GROUP BY "d_product"."brand") AS "__r" ON "__r"."__m" = CAST("__mb"."brand" AS VARCHAR) WHERE COALESCE("__r"."__v", 0) < 100)');
+  });
+
   it('refuses a rule 0 passes on a dimension with no table to list its members from', () => {
     expect(refusal(only({ ...sold, dimension: 'branch', cmp: '<', value: 100 }))).toBe('dimension_has_no_table');
     // A rule 0 fails needs no list, so it compiles as before.
