@@ -238,7 +238,8 @@ describe('compileView refusals', () => {
     [{ mode: 'stream', measures: ['sales', 'ordered'] }, 'dimension_not_on_stream'],
     [{ mode: 'stream', group_by: 'product', options: { activity: 'all' } }, 'option_unsupported'],
     [{ mode: 'stream', group_by: 'product', sort: { by: 'period.1.sales', dir: 'asc' } }, 'bad_sort'],
-    [{ measures: ['fill'] }, 'measure_not_on_stream'],
+    // A measure of the orders stream is read there, and orders has no branch to group by.
+    [{ measures: ['fill'] }, 'dimension_not_on_stream'],
     [{ mode: 'variance', compare: 'last_decade' }, 'option_unsupported'],
     [{ sort: { by: 'variance.sales', dir: 'asc' } }, 'bad_sort'],
     [{ stream: 'nope' }, 'unknown_stream'],
@@ -246,7 +247,7 @@ describe('compileView refusals', () => {
     [{ measures: ['sales', 'sales'] }, 'duplicate_measure'],
     [{ measures: ['nope'] }, 'unknown_measure'],
     [{ mode: 'transaction', measures: ['soh'] }, 'snapshot_measure_unsupported'],
-    [{ measures: ['ordered'] }, 'measure_not_on_stream'],
+    [{ measures: ['ordered'] }, 'dimension_not_on_stream'],
     [{ group_by: 'customer' }, 'dimension_not_on_stream'],
     [{ group_by: 'nope' }, 'unknown_dimension'],
     [{ properties: ['colour'] }, 'unknown_property'],
@@ -258,7 +259,7 @@ describe('compileView refusals', () => {
     [{ filters: { op: 'and', rules: [{ measure: 'sales', of: 'variance', cmp: '<', value: 1 }] } }, 'measure_filter_unsupported'],
     [{ filters: { op: 'and', rules: [{ measure: 'sales', cmp: '<', value: Number.NaN }] } }, 'bad_number'],
     [{ filters: { op: 'and', rules: [{ measure: 'nope', cmp: '<', value: 1 }] } }, 'unknown_measure'],
-    [{ filters: { op: 'and', rules: [{ measure: 'ordered', cmp: '<', value: 1 }] } }, 'measure_not_on_stream'],
+    [{ filters: { op: 'and', rules: [{ measure: 'ordered', cmp: '<', value: 1 }] } }, 'dimension_not_on_stream'],
     [{ filters: { op: 'and', rules: [{ op: 'and', rules: [{ op: 'and', rules: [{ op: 'and', rules: [{ op: 'and', rules: [{ dimension: 'branch', cmp: 'in', values: ['1'] }] }] }] }] }] } }, 'filter_too_deep'],
     [{ mode: 'transaction', options: { total_row: true } }, 'option_unsupported'],
     [{ mode: 'transaction', columns: ['nope'] }, 'unknown_column'],
@@ -754,8 +755,7 @@ describe('compileView, a period or variance view with a measure of another strea
     expect(refusal({ ...variance, sort: { by: 'period.1.sales', dir: 'asc' } })).toBe('bad_sort');
   });
 
-  it('still refuses a total, a period variance and the long shape that read another stream', () => {
-    expect(refusal({ group_by: 'product', measures: ['sales', 'ordered'] })).toBe('measure_not_on_stream');
+  it('still refuses a period variance and the long shape that read another stream', () => {
     expect(refusal({ ...periods, mode: 'period_variance' })).toBe('measure_not_on_stream');
     expect(refusal(periods, { periodShape: 'long' })).toBe('measure_not_on_stream');
   });
@@ -765,6 +765,35 @@ describe('compileView, a period or variance view with a measure of another strea
     expect(one.sql.startsWith('WITH g AS (')).toBe(true);
     expect(one.streams).toBeUndefined();
     expect(compiled({ ...variance, measures: ['sales'] }).streams).toBeUndefined();
+  });
+});
+
+describe('compileView, a total view with a measure of another stream', () => {
+  const total = { group_by: 'product', measures: ['sales', 'ordered'], properties: ['name'], options: { total_row: true } };
+
+  it('groups each stream in its own stage and folds them to one row per member, as stream mode does', () => {
+    const out = compiled(total);
+    const streamMode = compiled({ ...total, mode: 'stream' });
+    expect(out.sql).toBe(streamMode.sql);
+    expect(out.columns).toEqual(streamMode.columns);
+    expect(out.streams).toEqual(['sales', 'orders']);
+  });
+
+  it('filters on a measure of another stream without showing it', () => {
+    const out = compiled({ group_by: 'product', filters: { op: 'and', rules: [{ measure: 'ordered', cmp: '>', value: 0 }] } });
+    expect(out.sql).toContain('), s2 AS (');
+    expect(out.sql).toContain('FROM g\nWHERE "__total" = 1 OR ("m__ordered" > 0)\n)');
+    expect(out.columns.map((c) => c.name)).toEqual(['code', 'm__sales', '__total', '__rows']);
+  });
+
+  it('refuses nested rows by what is missing, not by the stream', () => {
+    expect(refusal({ ...total, levels: ['branch'] })).toBe('option_unsupported');
+  });
+
+  it('leaves a total view of one stream as it was', () => {
+    const one = compiled({ group_by: 'product' });
+    expect(one.sql.startsWith('WITH g AS (')).toBe(true);
+    expect(one.streams).toBeUndefined();
   });
 });
 
