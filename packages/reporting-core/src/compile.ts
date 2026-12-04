@@ -461,6 +461,19 @@ function memberRuleStream(model: ReportingModel, key: string, fallback: string):
   return streams[0] ?? fallback;
 }
 
+/** True when a figure of 0 passes the comparison. */
+function zeroPasses(cmp: string, value: number): boolean {
+  switch (cmp) {
+    case '=': return value === 0;
+    case '<>': return value !== 0;
+    case '<': return 0 < value;
+    case '<=': return 0 <= value;
+    case '>': return 0 > value;
+    case '>=': return 0 >= value;
+    default: return false;
+  }
+}
+
 /** The streams the view's member rules read, in the order the rules are written. */
 function memberRuleStreams(model: ReportingModel, view: ViewState): string[] {
   const found: string[] = [];
@@ -607,6 +620,14 @@ function scopeOf(model: ReportingModel, view: ViewState, ctx: CompileContext, wi
   // A member rule: the members that pass are found in a pass of their own over the stream of the rule's
   // measure, and a fact row is kept when its member is one of them. Inside that pass f is its own rows and
   // the joins are its own, so the view's stream and the measure's stream never meet row by row.
+  // The table a member rule lists a dimension's members from: its own, else that of the dimension it hangs off,
+  // so a member exists only when some row of that table carries it.
+  const memberSource = (dim: ModelDimension): { table: string; column: string } => {
+    if (dim.table && dim.code) return { table: dim.table, column: dim.code };
+    const parent = dim.via ? dimension(dim.via.dimension) : undefined;
+    if (dim.via && parent?.table) return { table: parent.table, column: dim.via.column };
+    return fail('dimension_has_no_table', `"${dim.key}" has no table to list its members from`);
+  };
   const memberLeaf = (rule: ViewMemberRule, outer: string): string => {
     if (!(MEASURE_CMPS as readonly string[]).includes(rule.cmp)) fail('measure_filter_unsupported', `"${String(rule.cmp)}" is not a comparison`);
     if (!measureByKey.has(rule.measure)) fail('unknown_measure', `no measure "${String(rule.measure)}"`);
@@ -617,12 +638,19 @@ function scopeOf(model: ReportingModel, view: ViewState, ctx: CompileContext, wi
     const uses = new Set<'snapshot'>();
     const reads: MeasureSource = { stream: on, measureByKey, parsed: new Map(), countAll: 'COUNT(*)', days: daysBetween(window.from, window.to), uses };
     const figure = measureOver(reads, rule.measure, null);
-    const passing = [
-      `SELECT CAST(${member} AS VARCHAR) FROM ${factOver(on, window, uses.has('snapshot'))}`,
-      ...own.values(),
-      `GROUP BY ${member} HAVING ${figure} ${rule.cmp} ${sqlNumber(rule.value)}`,
-    ].join(' ');
-    return `CAST(${outer} AS VARCHAR) IN (${passing})`;
+    const value = sqlNumber(rule.value);
+    const from = [`FROM ${factOver(on, window, uses.has('snapshot'))}`, ...own.values()].join(' ');
+    const measure = measureByKey.get(rule.measure);
+    // A sum or count over no rows reads as 0, as Phocas reads it, so when 0 passes, so does a member with no
+    // rows. The fact rows cannot name those members, so they are listed from a table.
+    const blankIsZero = measure !== undefined && !isFormulaMeasure(measure) && !measure.snapshot
+      && (measure.agg === 'sum' || measure.agg === 'count') && zeroPasses(rule.cmp, rule.value);
+    if (!blankIsZero) return `CAST(${outer} AS VARCHAR) IN (SELECT CAST(${member} AS VARCHAR) ${from} GROUP BY ${member} HAVING ${figure} ${rule.cmp} ${value})`;
+    const source = memberSource(dimension(rule.dimension));
+    const listed = `"__mb".${q(source.column)}`;
+    const figures = `SELECT CAST(${member} AS VARCHAR) AS "__m", ${figure} AS "__v" ${from} GROUP BY ${member}`;
+    return `CAST(${outer} AS VARCHAR) IN (SELECT CAST(${listed} AS VARCHAR) FROM ${q(source.table)} AS "__mb" `
+      + `LEFT JOIN (${figures}) AS "__r" ON "__r"."__m" = CAST(${listed} AS VARCHAR) WHERE COALESCE("__r"."__v", 0) ${rule.cmp} ${value})`;
   };
   const dimensionLeafWith = (resolve: (dimKey: string, property: string) => string) => (rule: LeafRule): string => {
     if (isMemberRule(rule)) return memberLeaf(rule, resolve(rule.dimension, 'code'));
