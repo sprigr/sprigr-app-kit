@@ -2075,6 +2075,50 @@ describe('compileView, member rules', () => {
     expect(sql.split('GROUP BY f."product_code" HAVING SUM(f."amount") > 100)').length).toBeGreaterThanOrEqual(3);
   });
 
+  // A member with no rows for a sum or count has a figure of 0, as Phocas reads it.
+  const FY_SALES = 'FROM (SELECT * FROM "sales_lines" WHERE "sale_date" >= DATE \'2025-07-01\' AND "sale_date" < DATE \'2026-07-01\') AS f';
+  const zeroPasses = (cmp: string, value: number, from: string) =>
+    `CAST(f."product_code" AS VARCHAR) IN (SELECT CAST("__mb"."code" AS VARCHAR) FROM "products" AS "__mb" `
+    + `LEFT JOIN (SELECT CAST(f."product_code" AS VARCHAR) AS "__m", SUM(f."amount") AS "__v" ${from} GROUP BY f."product_code") AS "__r" `
+    + `ON "__r"."__m" = CAST("__mb"."code" AS VARCHAR) WHERE COALESCE("__r"."__v", 0) ${cmp} ${value})`;
+
+  it('counts a member with no rows as 0 when 0 passes, listing the members from the dimension\'s table', () => {
+    const out = compiled(only({ ...sold, cmp: '<', value: 100 }));
+    expect(out.sql).toContain(`WHERE (${zeroPasses('<', 100, FY_SALES)})`);
+    expect(out.tables).toEqual(['sales_lines', 'products']);
+  });
+
+  it('keeps products with stock and no sales: stock over 0 and sales of 0', () => {
+    const { sql } = compiled({
+      stream: 'orders', measures: ['ordered'], group_by: 'product',
+      filters: { op: 'and', rules: [
+        { dimension: 'product', measure: 'soh', cmp: '>', value: 0 },
+        { ...sold, cmp: '=', value: 0 },
+      ] },
+    });
+    expect(sql).toContain(zeroPasses('=', 0, FY_SALES));
+    // 0 does not pass "over 0", so the stock rule still needs rows on the latest day.
+    expect(sql).toContain('GROUP BY f."product_code" HAVING SUM(f."qty") FILTER (WHERE f."__lastw") > 0)');
+  });
+
+  it('leaves a blank snapshot figure blank, so it passes nothing', () => {
+    const { sql } = compiled(only({ dimension: 'product', measure: 'soh', cmp: '<', value: 5 }));
+    expect(sql).toContain('GROUP BY f."product_code" HAVING SUM(f."qty") FILTER (WHERE f."__lastw") < 5)');
+    expect(sql).not.toContain('"__mb"');
+  });
+
+  it('counts a member with no rows as a count of 0', () => {
+    const { sql } = compiled(only({ ...sold, measure: 'lines', cmp: '<=', value: 2 }));
+    expect(sql).toContain('COUNT(*) AS "__v"');
+    expect(sql).toContain('WHERE COALESCE("__r"."__v", 0) <= 2)');
+  });
+
+  it('refuses a rule 0 passes on a dimension with no table to list its members from', () => {
+    expect(refusal(only({ ...sold, dimension: 'branch', cmp: '<', value: 100 }))).toBe('dimension_has_no_table');
+    // A rule 0 fails needs no list, so it compiles as before.
+    expect(compiled(only({ ...sold, dimension: 'branch' })).sql).toContain('HAVING SUM(f."amount") > 100)');
+  });
+
   it('is answered from rollups of both streams when each holds what it reads', () => {
     const out = compileRollupView(fixtureModel(), { ...base, ...only({ ...sold, measure: 'ordered' }) } as ViewState, { today: TODAY });
     if (!out.ok) throw new Error(`refused: ${out.reason}: ${out.detail}`);
