@@ -724,6 +724,47 @@ export type SprigrScheduleCreateError =
   | 'missing_tool' | 'unknown_tool' | 'invalid_args' | 'args_too_large'
   | 'no_person' | 'actor_unverified' | 'not_member' | 'cannot_see_install';
 
+/** One schedule in {@link SprigrScheduleListResult}. Exactly one of `cron` or
+ *  `fireAt` is set. `tool` and `args` are set only for `taskType: 'app_tool'`. */
+export interface SprigrScheduleListItem {
+  scheduleId: string;
+  name: string;
+  cron: string | null;
+  fireAt: string | null;
+  timezone: string | null;
+  enabled: boolean;
+  taskType: string;
+  nextRunAt: string | null;
+  agentSlug: string | null;
+  tool: string | null;
+  args: unknown;
+  /** The person recorded as creator, or null when none was. */
+  createdByPlatformUserId: string | null;
+}
+
+/** What {@link SprigrSchedulesApi.list} resolves with: the schedules this
+ *  install created at runtime, oldest first. Schedules your manifest declares
+ *  are not in it. */
+export interface SprigrScheduleListResult {
+  ok: true;
+  schedules: SprigrScheduleListItem[];
+}
+
+/** What {@link SprigrSchedulesApi.delete} resolves with. */
+export interface SprigrScheduleDeleteResult {
+  ok: true;
+  scheduleId: string;
+  deleted: true;
+}
+
+/** The `err.code` values {@link SprigrSchedulesApi.delete} can reject with.
+ *  `not_found` covers any id this install did not create at runtime; the
+ *  last four are an `app_tool` schedule without its attended person. */
+export type SprigrScheduleDeleteError =
+  | 'invalid_json' | 'missing_id' | 'not_found' | 'unauthorized'
+  | 'scope_not_granted' | 'install_not_found_or_inactive'
+  | 'no_person' | 'actor_unverified' | 'not_member' | 'cannot_see_install';
+
 /**
  * `env.SPRIGR.schedules` (needs the `schedules:write` manifest scope): create
  * an agent schedule at runtime. When the call runs for a signed-in person (a
@@ -732,10 +773,16 @@ export type SprigrScheduleCreateError =
  * `taskType: 'app_tool'` calls one of your own tools on each fire, as that
  * creator, with no model turn, and needs that person (sprigr-team decision
  * 0500). At most 20 per install; a cron fires at most every 15 minutes.
+ * `list` and `delete` see only the schedules this install created at runtime.
  */
 export interface SprigrSchedulesApi {
   /** Rejects with `err.code` (a {@link SprigrScheduleCreateError}) and `err.status`. */
   create(req: SprigrScheduleCreateRequest): Promise<SprigrScheduleCreateResult>;
+  /** Rejects with `err.code` (`unauthorized`, `scope_not_granted` or `install_not_found_or_inactive`) and `err.status`. */
+  list(): Promise<SprigrScheduleListResult>;
+  /** Deleting an `app_tool` schedule needs the attended person, as creating it
+   *  does. Rejects with `err.code` (a {@link SprigrScheduleDeleteError}) and `err.status`. */
+  delete(req: { id: string }): Promise<SprigrScheduleDeleteResult>;
 }
 
 /**
