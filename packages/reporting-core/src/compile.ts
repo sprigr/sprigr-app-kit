@@ -387,7 +387,9 @@ export function compileRollupView(model: ReportingModel, view: ViewState, ctx: C
   }
   let rolled = model;
   const rollups: CompiledRollup[] = [];
-  for (const key of plain.streams ?? [view.stream]) {
+  // A member rule on another stream's measure reads that stream too, so it needs a rollup of its own.
+  const keys = [...new Set([...(plain.streams ?? [view.stream]), ...memberRuleStreams(model, view)])];
+  for (const key of keys) {
     const listed = model.streams.find((s) => s.key === key)?.rollups ?? [];
     const smallestFirst = [...listed].sort((a, b) => Object.keys(a.dimension_keys).length - Object.keys(b.dimension_keys).length);
     // Each stream is grouped on its own, so a rollup that answers with the other streams left as they are answers with them rolled too.
@@ -437,6 +439,37 @@ function memberWindows(model: ReportingModel, view: ViewState, ctx: CompileConte
   const walk = (rule: LeafRule | ViewFilterGroup): void => {
     if (isGroup(rule)) (Array.isArray(rule.rules) ? rule.rules : []).forEach(walk);
     else if (isMemberRule(rule)) found.push(memberWindow(model, view, ctx, rule));
+  };
+  if (view.filters) walk(view.filters);
+  return found;
+}
+
+/** The streams a measure reads: its own, or those of every measure a formula names. Empty for a formula of constants. */
+function measureStreams(measureByKey: Map<string, ModelMeasure>, key: string, depth = 0): Set<string> {
+  const measure = measureByKey.get(key);
+  if (!measure) return new Set();
+  if (!isFormulaMeasure(measure)) return new Set([measure.stream]);
+  const found = new Set<string>();
+  if (depth <= 20) formulaRefs(parseFormula(measure.formula)).forEach((ref) => measureStreams(measureByKey, ref, depth + 1).forEach((s) => found.add(s)));
+  return found;
+}
+
+/** The one stream a member rule's measure is read on, or `fallback` when it reads none. */
+function memberRuleStream(model: ReportingModel, key: string, fallback: string): string {
+  const streams = [...measureStreams(new Map(model.measures.map((m) => [m.key, m])), key)];
+  if (streams.length > 1) fail('measure_not_on_stream', `"${key}" reads streams ${streams.map((s) => `"${s}"`).join(' and ')}; a member rule tests its members on one`);
+  return streams[0] ?? fallback;
+}
+
+/** The streams the view's member rules read, in the order the rules are written. */
+function memberRuleStreams(model: ReportingModel, view: ViewState): string[] {
+  const found: string[] = [];
+  const walk = (rule: LeafRule | ViewFilterGroup): void => {
+    if (isGroup(rule)) (Array.isArray(rule.rules) ? rule.rules : []).forEach(walk);
+    else if (isMemberRule(rule)) {
+      const key = memberRuleStream(model, rule.measure, view.stream);
+      if (!found.includes(key)) found.push(key);
+    }
   };
   if (view.filters) walk(view.filters);
   return found;
@@ -495,14 +528,14 @@ function scopeOf(model: ReportingModel, view: ViewState, ctx: CompileContext, wi
     if (!into.has(a)) into.set(a, `LEFT JOIN ${q(dim.table)} AS ${a} ON ${a}.${q(dim.code)} = ${codeExpr}`);
     return a;
   };
-  const codeOf = (key: string, depth = 0, into = joins): string => {
+  const codeOf = (key: string, depth = 0, into = joins, on = stream): string => {
     if (depth > 20) fail('unknown_dimension', `the via chain of "${key}" does not end`);
     const dim = dimension(key);
-    const direct = stream.dimension_keys[key];
+    const direct = on.dimension_keys[key];
     if (direct !== undefined) return `${FACT}.${q(direct)}`;
-    if (!dim.via) fail('dimension_not_on_stream', `stream "${stream.key}" has no "${key}"`);
+    if (!dim.via) fail('dimension_not_on_stream', `stream "${on.key}" has no "${key}"`);
     const parent = dimension(dim.via.dimension);
-    return `${join(parent, codeOf(parent.key, depth + 1, into), into)}.${q(dim.via.column)}`;
+    return `${join(parent, codeOf(parent.key, depth + 1, into, on), into)}.${q(dim.via.column)}`;
   };
   const columnOf = (dim: ModelDimension, property: string): string => {
     const column = property === 'name' ? dim.name : dim.properties.find((p) => p.key === property)?.column;
@@ -571,19 +604,21 @@ function scopeOf(model: ReportingModel, view: ViewState, ctx: CompileContext, wi
 
   // Filters. A dimension rule tests fact rows; a measure rule tests grouped rows.
   const filterMeasures: string[] = [];
-  // A member rule: the members that pass are found in a pass of their own over the stream, and a fact
-  // row is kept when its member is one of them. Inside that pass f is its own rows and the joins are its own.
+  // A member rule: the members that pass are found in a pass of their own over the stream of the rule's
+  // measure, and a fact row is kept when its member is one of them. Inside that pass f is its own rows and
+  // the joins are its own, so the view's stream and the measure's stream never meet row by row.
   const memberLeaf = (rule: ViewMemberRule, outer: string): string => {
     if (!(MEASURE_CMPS as readonly string[]).includes(rule.cmp)) fail('measure_filter_unsupported', `"${String(rule.cmp)}" is not a comparison`);
     if (!measureByKey.has(rule.measure)) fail('unknown_measure', `no measure "${String(rule.measure)}"`);
+    const on = model.streams.find((s) => s.key === memberRuleStream(model, rule.measure, stream.key)) ?? stream;
     const window = memberWindow(model, view, ctx, rule);
     const own = new Map<string, string>();
-    const member = codeOf(rule.dimension, 0, own);
+    const member = codeOf(rule.dimension, 0, own, on);
     const uses = new Set<'snapshot'>();
-    const reads: MeasureSource = { stream, measureByKey, parsed: new Map(), countAll: 'COUNT(*)', days: daysBetween(window.from, window.to), uses };
+    const reads: MeasureSource = { stream: on, measureByKey, parsed: new Map(), countAll: 'COUNT(*)', days: daysBetween(window.from, window.to), uses };
     const figure = measureOver(reads, rule.measure, null);
     const passing = [
-      `SELECT CAST(${member} AS VARCHAR) FROM ${factOver(stream, window, uses.has('snapshot'))}`,
+      `SELECT CAST(${member} AS VARCHAR) FROM ${factOver(on, window, uses.has('snapshot'))}`,
       ...own.values(),
       `GROUP BY ${member} HAVING ${figure} ${rule.cmp} ${sqlNumber(rule.value)}`,
     ].join(' ');
@@ -1353,15 +1388,8 @@ function compileCustom(model: ReportingModel, view: ViewState, ctx: CompileConte
     return found;
   };
   // The streams a measure reads: its own, or those of every measure a formula names.
-  const streamsOf = (measure: ModelMeasure, depth = 0): Set<string> => {
-    if (!isFormulaMeasure(measure)) return new Set([measure.stream]);
-    const found = new Set<string>();
-    if (depth <= 20) {
-      formulaRefs(parseFormula(measure.formula)).forEach((ref) => {
-        const named = measureByKey.get(ref);
-        if (named) streamsOf(named, depth + 1).forEach((key) => found.add(key));
-      });
-    }
+  const streamsOf = (measure: ModelMeasure): Set<string> => {
+    const found = measureStreams(measureByKey, measure.key);
     return found.size > 0 ? found : new Set([stream.key]);
   };
   const points: Array<{ stream: string; sql: string }> = [];
