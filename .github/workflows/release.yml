@@ -27,8 +27,8 @@ name: release
 # runs the release.yml of the branch it names, so an older branch (or one
 # that edits this file) still holds the unguarded version and can publish.
 # The real boundary is NPM_TOKEN in a protected `npm-publish` environment
-# that only main may use; until that repo setting exists, S033-01 stays
-# open (sprigr-apps#2643).
+# that only main may use; the publish job names it, and S033-01 closes
+# once the repo-level copy is deleted (sprigr-apps#2643).
 #
 # THE TOKEN NEVER MEETS THIRD-PARTY SETUP CODE (sprigr-apps#2643, S033-03).
 # Two jobs:
@@ -43,9 +43,8 @@ name: release
 # Every action is pinned to a commit SHA; .github/dependabot.yml keeps the
 # pins current.
 #
-# Required repo secret: NPM_TOKEN (automation token with publish rights
-# on the @sprigr npm scope). Moving it into a protected `npm-publish`
-# environment restricted to main is a repo-settings follow-up.
+# Required secret: NPM_TOKEN in environment npm-publish (automation token
+# with publish rights on the @sprigr npm scope), never a repo-level copy.
 
 on:
   push:
@@ -123,6 +122,8 @@ jobs:
   publish:
     needs: build
     if: github.ref == 'refs/heads/main' && needs.build.outputs.count != '0'
+    # NPM_TOKEN lives in this environment, branch policy main only (#2643).
+    environment: npm-publish
     runs-on: ubuntu-latest
     permissions:
       contents: read
