@@ -5,3 +5,4 @@ export * from './periods';
 export * from './model';
 export * from './compile';
 export * from './grid';
+export * from './view-extras';

@@ -29,6 +29,7 @@ import { MEASURE_FORMATS, isFormulaMeasure, type MeasureFormat, type ModelBaseMe
 import { addDays, comparisonWindow, daysBetween, monthsRange, resolvePeriod, splitWindow, type PeriodBucket, type PeriodSpec, type PeriodWindow } from './periods';
 import { ReportingError, refusalOf, type Refusal, type ReportingReason } from './reasons';
 import { bindValues, isIdentifier, likePattern, quoteIdent as q, sqlDate, sqlNumber, sqlValue, tablesIn, writtenLength } from './sql';
+import { shownColumns, withCalculations, type ViewCalculation, type ViewNumberFormat } from './view-extras';
 
 /** The query route refuses longer SQL (`ANALYTICS_QUERY_MAX_SQL_CHARS` in sprigr-team). */
 export const ROUTE_MAX_SQL_CHARS = 24_000;
@@ -168,6 +169,12 @@ export interface ViewState {
   limit?: number;
   offset?: number;
   options?: ViewOptions;
+  /** Calculated measures of this view alone. Each is listed in `measures`, or read by a custom column, like a measure of the model. */
+  calculations?: ViewCalculation[];
+  /** Measure columns of the result, by name such as `prev__sales`, left out of `columns`. The statement still works them out, so a sort reads them. */
+  hidden_columns?: string[];
+  /** The number format of a measure column of the result, by name. */
+  formats?: Record<string, ViewNumberFormat>;
 }
 
 export interface CompileContext {
@@ -194,6 +201,10 @@ export interface CompiledColumn {
   /** For a measure column: the measure key and its format. */
   measure?: string;
   format?: string;
+  /** For a measure column the view formats (`formats`): digits after the point. */
+  decimals?: number;
+  /** For a measure column the view formats (`formats`): whether thousands are separated. */
+  thousands?: boolean;
   /** For a measure column: the period it covers, or null for the whole window. */
   period?: PeriodBucket | null;
   /** For a measure column in period mode: true on the mean of the measure's period columns. */
@@ -276,7 +287,9 @@ function stringList(values: unknown, what: string): string[] {
 
 export function compileView(model: ReportingModel, view: ViewState, ctx: CompileContext): CompiledView | Refusal {
   try {
-    const out = compileMode(model, view, ctx);
+    const full = withCalculations(model, view);
+    const compiled = compileMode(full, view, ctx);
+    const out = { ...compiled, columns: shownColumns(view, compiled.columns) };
     const { sql, params } = bindValues(out.sql);
     // Only a name the model gives a table counts.
     const known = new Set([...model.streams.map((s) => s.table), ...model.dimensions.flatMap((d) => (d.table ? [d.table] : []))]);
