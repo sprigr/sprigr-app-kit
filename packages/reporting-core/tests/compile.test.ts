@@ -745,7 +745,6 @@ describe('compileView, a period or variance view with a measure of another strea
   });
 
   it('refuses what a view of more than one stream does not compile yet', () => {
-    expect(refusal({ ...periods, levels: ['department'] })).toBe('option_unsupported');
     expect(refusal({ ...periods, options: { average_column: true } })).toBe('option_unsupported');
     expect(refusal({ ...variance, options: { activity: 'all' } })).toBe('option_unsupported');
     expect(refusal({ ...variance, options: { others_row: true } })).toBe('option_unsupported');
@@ -812,8 +811,15 @@ describe('compileView, a total view with a measure of another stream', () => {
     expect(out.columns.map((c) => c.name)).toEqual(['code', 'm__sales', '__total', '__rows']);
   });
 
-  it('refuses nested rows by what is missing, not by the stream', () => {
-    expect(refusal({ ...total, levels: ['branch'] })).toBe('option_unsupported');
+  it('nests rows as stream mode does', () => {
+    const out = compiled({ ...total, levels: ['department'] });
+    const streamMode = compiled({ ...total, mode: 'stream', levels: ['department'] });
+    expect(out.sql).toBe(streamMode.sql);
+    expect(out.columns).toEqual(streamMode.columns);
+  });
+
+  it('refuses a level the other stream does not have', () => {
+    expect(refusal({ ...total, levels: ['branch'] })).toBe('dimension_not_on_stream');
   });
 
   it('leaves a total view of one stream as it was', () => {
@@ -1691,7 +1697,6 @@ describe('compileView, nested rows', () => {
     [{ ...nested, filters: { op: 'and', rules: [{ measure: 'sales', cmp: '>=', value: 1000 }] } }, 'measure_filter_unsupported'],
     [{ ...nested, mode: 'custom', custom_columns: [{ key: 'now', point: { measure: 'sales' } }], options: { sum_row: true } }, 'option_unsupported'],
     [{ ...nested, mode: 'transaction' }, 'option_unsupported'],
-    [{ ...nested, mode: 'stream' }, 'option_unsupported'],
     [{ ...nested, mode: 'matrix', across: { dimension: 'department' } }, 'option_unsupported'],
   ])('refuses %j with %s', (change, reason) => {
     expect(refusal(change)).toBe(reason);
@@ -1700,6 +1705,63 @@ describe('compileView, nested rows', () => {
   it('refuses the long shape of a period view', () => {
     expect(refusal({ ...nested, mode: 'period', period: { preset: 'rolling_3' } }, { periodShape: 'long' })).toBe('option_unsupported');
     expect(compiled({ ...nested, mode: 'period', period: { preset: 'rolling_3' } }, { periodShape: 'wide' }).sql).toContain('AS "__level"');
+  });
+});
+
+describe('compileView, nested rows across two streams', () => {
+  const nested = { mode: 'stream', group_by: 'product', measures: ['sales', 'ordered'], levels: ['department'], options: { total_row: true } };
+  const LEVELS = 'GROUP BY GROUPING SETS (("d_product"."dept"), ("d_product"."dept", f."product_code"), ())';
+
+  it('groups every level in each stream\'s stage, and folds each level\'s rows apart from its members', () => {
+    const out = compiled(nested);
+    const head = (sum: string) => 'SELECT "d_product"."dept" AS "lv1", '
+      + 'CASE WHEN GROUPING("d_product"."dept") = 0 THEN any_value("d_department"."name") END AS "lvn1", f."product_code" AS "code", '
+      + `SUM(f."amount") AS "${sum}", CAST(GROUPING("d_product"."dept") AS INTEGER) AS "__total", `
+      + 'CAST(2 - (GROUPING("d_product"."dept") + GROUPING(f."product_code")) AS INTEGER) AS "__level"';
+    expect(out.sql).toContain(`WITH s1 AS (\n${head('a__sales')}\nFROM (SELECT * FROM "sales_lines"`);
+    expect(out.sql).toContain(`), s2 AS (\n${head('a__ordered')}\nFROM (SELECT * FROM "order_lines"`);
+    expect(out.sql.split(LEVELS)).toHaveLength(3);
+    expect(out.sql).toContain([
+      '), g AS (',
+      'SELECT "lv1", any_value("lvn1") AS "lvn1", "code", CAST(any_value("a__sales") AS DOUBLE) AS "m__sales", '
+        + 'CAST(any_value("a__ordered") AS DOUBLE) AS "m__ordered", "__total", "__level"',
+      'FROM (SELECT * FROM s1 UNION ALL BY NAME SELECT * FROM s2) AS u',
+      'GROUP BY "lv1", "code", "__total", "__level"',
+    ].join('\n'));
+    // Each level sorts by its own subtotal, read off its own folded row.
+    expect(out.sql).toContain('FROM (SELECT g.*, max(CASE WHEN "__level" = 1 THEN "m__sales" END) OVER (PARTITION BY "lv1") AS "__k1" FROM g) AS k');
+    expect(out.columns.map((c) => c.name)).toEqual(['lv1', 'lvn1', 'code', 'm__sales', 'm__ordered', '__total', '__level', '__rows']);
+    expect(out.columns[0]).toEqual({ name: 'lv1', kind: 'level', label: 'Department', dimension: 'department', level: 1 });
+    expect(out.streams).toEqual(['sales', 'orders']);
+  });
+
+  it('blanks a property on a level\'s row, with or without a total row', () => {
+    const { sql } = compiled({ ...nested, properties: ['name'], options: {} });
+    expect(sql).toContain('CASE WHEN GROUPING(f."product_code") = 0 THEN any_value("d_product"."name") END AS "prop__name"');
+    expect(sql).toContain('0 AS "__total", CAST(2 - ');
+    expect(sql).toContain('GROUP BY GROUPING SETS (("d_product"."dept"), ("d_product"."dept", f."product_code"))\n');
+  });
+
+  it('nests a variance view of two streams and orders each level by its own variance', () => {
+    const { sql } = compiled({ ...nested, mode: 'variance', sort: { by: 'variance.sales', dir: 'asc' } });
+    expect(sql).toContain('FROM (SELECT v.*, max(CASE WHEN "__level" = 1 THEN "var__sales" END) OVER (PARTITION BY "lv1") AS "__k1" FROM v) AS k');
+    expect(sql).toContain('GROUP BY "lv1", "code", "__total", "__level"');
+  });
+
+  it('nests a period view of two streams', () => {
+    const out = compiled({ ...nested, mode: 'period', period: { preset: 'rolling_3' } });
+    expect(out.sql).toContain('SUM(f."amount") FILTER (WHERE f."__b" = 2) AS "a2__ordered"');
+    expect(out.columns.map((c) => c.name).slice(0, 3)).toEqual(['lv1', 'lvn1', 'code']);
+  });
+
+  it.each([
+    [{ levels: ['branch'] }, 'dimension_not_on_stream'],
+    [{ options: { average_row: true } }, 'option_unsupported'],
+    [{ options: { sum_row: true } }, 'option_unsupported'],
+    [{ options: { hide_zero_rows: true } }, 'option_unsupported'],
+    [{ filters: { op: 'and', rules: [{ measure: 'ordered', cmp: '>', value: 0 }] } }, 'measure_filter_unsupported'],
+  ])('refuses %j with %s, as a nested view of one stream does', (change, reason) => {
+    expect(refusal({ ...nested, ...change })).toBe(reason);
   });
 });
 
