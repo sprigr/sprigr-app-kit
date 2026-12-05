@@ -79,7 +79,7 @@ export function inlineParams(sql: string, params: readonly string[]): string {
 }
 
 /** The names the compiler gives the stages of its own statement (its WITH names). */
-const STAGE_NAME_RX = /^(?:g|r|v|a|sm|rw|cl|s\d+)$/i;
+const STAGE_NAME_RX = /^(?:g|r|v|a|sm|rw|cl|s\d+|tl\d+)$/i;
 
 /**
  * True for a name a table must not have. DuckDB looks a table name up among the statement's stages
