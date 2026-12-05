@@ -519,8 +519,46 @@ function memberRuleStreams(model: ReportingModel, view: ViewState): string[] {
 
 const inList = (values: string[]): string => `(${values.map(sqlValue).join(', ')})`;
 
+/**
+ * From this many texts a `contains` rule matches against a list of patterns instead of one ILIKE each,
+ * so a long search adds a `?` per text to the statement, not a whole match (#384).
+ */
+const TERM_LIST_FROM = 8;
+
+/** The pattern lists of a statement read by several stream stages, each written once as a stage of its own. */
+interface TermLists { stages: string[]; ref(patterns: string[]): string }
+
+const patternRows = (patterns: string[]): string => (
+  `(SELECT CAST("p" AS VARCHAR) AS "p" FROM (VALUES ${patterns.map((p) => `(${sqlValue(p)})`).join(', ')}) AS "__tv"("p"))`
+);
+
+function termLists(): TermLists {
+  const byKey = new Map<string, string>();
+  const stages: string[] = [];
+  return {
+    stages,
+    ref(patterns) {
+      const key = JSON.stringify(patterns);
+      const known = byKey.get(key);
+      if (known !== undefined) return known;
+      // A stage, so unquoted, as every stage is: a quoted name after FROM is a table.
+      const name = `tl${stages.length + 1}`;
+      byKey.set(key, name);
+      stages.push(`${name} AS ${patternRows(patterns)}`);
+      return name;
+    },
+  };
+}
+
+/** The statement with its pattern lists as its first stages. */
+function withTermLists(sql: string, terms: TermLists): string {
+  if (terms.stages.length === 0) return sql;
+  if (!sql.startsWith('WITH ')) throw new Error('a statement with pattern lists must open with WITH');
+  return `WITH ${terms.stages.join(',\n')},\n${sql.slice('WITH '.length)}`;
+}
+
 /** One dimension rule as a condition on a row, `resolve` giving the expression for a dimension's code or property. */
-function dimensionRuleSql(rule: ViewDimensionRule, resolve: (dimKey: string, property: string) => string): string {
+function dimensionRuleSql(rule: ViewDimensionRule, resolve: (dimKey: string, property: string) => string, terms?: TermLists): string {
   const whole = rule.cmp === 'in' || rule.cmp === 'not_in';
   if (!whole && rule.cmp !== 'contains' && rule.cmp !== 'not_contains') fail('empty_filter', `"${String(rule.cmp)}" is not a filter comparison`);
   const expr = resolve(rule.dimension, rule.property ?? 'code');
@@ -532,12 +570,15 @@ function dimensionRuleSql(rule: ViewDimensionRule, resolve: (dimKey: string, pro
       : `(${expr} IS NULL OR CAST(${expr} AS VARCHAR) NOT IN ${inList(values)})`;
   }
   // Text found anywhere in the value. Finding any one of the texts is enough.
-  const found = values.map((text) => {
+  const patterns = values.map((text) => {
     if (text === '') fail('empty_selection', `${what} holds an empty text to look for`);
     if (text.length > MAX_KEYWORD_CHARS) fail('keyword_too_long', `${what} holds a text longer than ${MAX_KEYWORD_CHARS} characters`);
-    return `CAST(${expr} AS VARCHAR) ILIKE ${sqlValue(likePattern(text))} ESCAPE '\\'`;
+    return likePattern(text);
   });
-  const any = `(${found.join(' OR ')})`;
+  // A long list: one match against the rows of a list, which matches what the OR of each pattern would.
+  const any = patterns.length >= TERM_LIST_FROM
+    ? `EXISTS (SELECT 1 FROM ${terms ? terms.ref(patterns) : patternRows(patterns)} AS "__tm" WHERE CAST(${expr} AS VARCHAR) ILIKE "__tm"."p" ESCAPE '\\')`
+    : `(${patterns.map((p) => `CAST(${expr} AS VARCHAR) ILIKE ${sqlValue(p)} ESCAPE '\\'`).join(' OR ')})`;
   return rule.cmp === 'contains' ? any : `(${expr} IS NULL OR NOT ${any})`;
 }
 
@@ -639,7 +680,8 @@ interface MemberList {
   property: (property: string) => string;
 }
 
-function scopeOf(model: ReportingModel, view: ViewState, ctx: CompileContext, withMembers = false, splitFocus = false): Scope {
+/** `terms`, when given, holds the view's long pattern lists, shared by the scopes of every stream it reads. */
+function scopeOf(model: ReportingModel, view: ViewState, ctx: CompileContext, withMembers = false, splitFocus = false, terms?: TermLists): Scope {
   const stream: ModelStream = model.streams.find((s) => s.key === view.stream) ?? fail('unknown_stream', `no stream "${String(view.stream)}"`);
   const dimByKey = new Map(model.dimensions.map((d) => [d.key, d]));
   const measureByKey = new Map(model.measures.map((m) => [m.key, m]));
@@ -788,7 +830,7 @@ function scopeOf(model: ReportingModel, view: ViewState, ctx: CompileContext, wi
   const dimensionLeafWith = (resolve: (dimKey: string, property: string) => string) => (rule: LeafRule): string => {
     if (isMemberRule(rule)) return memberLeaf(rule, resolve(rule.dimension, 'code'));
     if ('measure' in rule) fail('measure_filter_unsupported', 'a measure rule cannot sit in a group of dimension rules');
-    return dimensionRuleSql(rule, resolve);
+    return dimensionRuleSql(rule, resolve, terms);
   };
   const dimensionLeaf = dimensionLeafWith(propertyOf);
   const measureLeaf = (rule: LeafRule): string => {
@@ -1533,7 +1575,8 @@ function compileCustom(model: ReportingModel, view: ViewState, ctx: CompileConte
   const averageRow = options.average_row === true;
   const sumRow = options.sum_row === true;
 
-  const scope = scopeOf(model, view, ctx);
+  const terms = termLists();
+  const scope = scopeOf(model, view, ctx, false, false, terms);
   if (scope.having !== null) fail('measure_filter_unsupported', 'a filter on a measure in custom mode is not compiled yet');
   const { stream, measureByKey, joins, groupDim, where, codeExpr } = scope;
   const nest = nestOf(view, scope);
@@ -1563,7 +1606,7 @@ function compileCustom(model: ReportingModel, view: ViewState, ctx: CompileConte
   const readsOf = (key: string): { scope: Scope; reads: MeasureSource; windows: Set<number> } => {
     let found = reading.get(key);
     if (!found) {
-      const other = scopeOf(model, { ...view, stream: key }, ctx);
+      const other = scopeOf(model, { ...view, stream: key }, ctx, false, false, terms);
       found = { scope: other, reads: { ...reads, stream: other.stream, parsed: new Map(), uses: new Set() }, windows: new Set() };
       reading.set(key, found);
     }
@@ -1738,7 +1781,7 @@ function compileCustom(model: ReportingModel, view: ViewState, ctx: CompileConte
   // Nested: each level's row folds apart from the members beneath it, by its level columns.
   const foldKeys = [...(nest ? Array.from({ length: nest.count }, (_, i) => q(`lv${i + 1}`)) : []), '"code"', '"__total"', ...(nest ? ['"__level"'] : [])];
 
-  const sql = [
+  const sql = withTermLists([
     ...(multi ? foldStreams(stages, fold, foldKeys) : [
       'WITH g AS (',
       `SELECT ${select.join(', ')}`,
@@ -1754,7 +1797,7 @@ function compileCustom(model: ReportingModel, view: ViewState, ctx: CompileConte
       others: false, average: averageRow ? measured : [], sum: sumRow ? measured : [],
       ...(nest ? { nest: { levels: nest.count, byMeasure: sortName.startsWith('c__') } } : {}),
     }),
-  ].join('\n');
+  ].join('\n'), terms);
   checkLength(sql, ctx);
 
   const hull: PeriodWindow = {
@@ -1948,7 +1991,8 @@ function compileStreams(model: ReportingModel, view: ViewState, ctx: CompileCont
   const sumRow = options.sum_row === true;
 
   // The view's own stream is always read. It also settles the measure filters, which are the same for every stream.
-  const lead = scopeOf(model, view, ctx);
+  const terms = termLists();
+  const lead = scopeOf(model, view, ctx, false, false, terms);
   const { measureByKey, groupDim } = lead;
   // Nested rows: every stream groups each level itself, and the fold keeps a level's rows apart by their level columns.
   const nest = nestOf(view, lead);
@@ -2075,7 +2119,7 @@ function compileStreams(model: ReportingModel, view: ViewState, ctx: CompileCont
   const streamKeys = [lead.stream.key, ...model.streams.map((s) => s.key).filter((key) => key !== lead.stream.key && needed.has(key))];
   const stages = streamKeys.map((key, i): StreamStage => {
     // A stream that lacks a dimension the view uses refuses here, by name.
-    const scope = i === 0 ? lead : scopeOf(model, { ...view, stream: key }, ctx);
+    const scope = i === 0 ? lead : scopeOf(model, { ...view, stream: key }, ctx, false, false, terms);
     const { stream, codeExpr } = scope;
     const mine = needed.get(key) ?? [];
     const grouping = `GROUPING(${codeExpr})`;
@@ -2099,7 +2143,7 @@ function compileStreams(model: ReportingModel, view: ViewState, ctx: CompileCont
     };
   });
 
-  const sql = [
+  const sql = withTermLists([
     // Nested: each level's row folds apart from the members beneath it, by its level columns.
     ...foldStreams(stages, select, [
       ...(nest ? Array.from({ length: nest.count }, (_, i) => q(`lv${i + 1}`)) : []), '"code"', '"__total"', ...(nest ? ['"__level"'] : []),
@@ -2109,7 +2153,7 @@ function compileStreams(model: ReportingModel, view: ViewState, ctx: CompileCont
       others: false, average: averageRow ? measured : [], sum: sumRow ? measured : [],
       ...(nest ? { nest: { levels: nest.count, byMeasure: columns.find((c) => c.name === sortName)?.kind === 'measure' } } : {}),
     }),
-  ].join('\n');
+  ].join('\n'), terms);
   checkLength(sql, ctx);
 
   // The months read run from the earlier start to the later end of the two windows.
@@ -2143,7 +2187,8 @@ function compileMatrix(model: ReportingModel, view: ViewState, ctx: CompileConte
   if (options.others_row || options.average_row || options.sum_row) fail('option_unsupported', `others, average and sum rows are not compiled for ${what} yet`);
   const totalRow = options.total_row === true;
 
-  const scope = scopeOf(model, view, ctx);
+  const terms = termLists();
+  const scope = scopeOf(model, view, ctx, false, false, terms);
   const { stream, measureByKey, groupDim } = scope;
   const shown = shownMeasures(view, measureByKey);
   const first = shown[0] ?? fail('no_measures', 'a view needs at least one measure');
@@ -2284,7 +2329,7 @@ function compileMatrix(model: ReportingModel, view: ViewState, ctx: CompileConte
   const streamKeys = folded ? [stream.key, ...model.streams.map((s) => s.key).filter((key) => key !== stream.key && folded.needed.has(key))] : [];
   const stages = streamKeys.map((key, i): StreamStage => {
     // A stream that lacks either dimension refuses here, by name.
-    const own = i === 0 ? scope : scopeOf(model, { ...view, stream: key }, ctx);
+    const own = i === 0 ? scope : scopeOf(model, { ...view, stream: key }, ctx, false, false, terms);
     const row = own.codeExpr;
     // By period, every stream numbers its own rows by its own date column.
     const col = byPeriod ? `${FACT}."__b"` : own.propertyOf(own.dimension(acrossColumn.dimension ?? '').key, 'code');
@@ -2308,7 +2353,7 @@ function compileMatrix(model: ReportingModel, view: ViewState, ctx: CompileConte
     };
   });
 
-  const sql = [
+  const sql = withTermLists([
     // Every stage opens as `name AS (`. The route takes any other opening, such as AS MATERIALIZED, for a table it does not hold.
     ...(folded ? foldStreams(stages, select, ['"code"', '"across"', '"__total"', '"__across_total"']) : [
       'WITH g AS (',
@@ -2336,7 +2381,7 @@ function compileMatrix(model: ReportingModel, view: ViewState, ctx: CompileConte
     'LEFT JOIN cl ON g."__across_total" = 0 AND cl."across" IS NOT DISTINCT FROM g."across"',
     `WHERE ${beside !== null ? `(${beside} OR (${paged}))` : paged} AND (g."__across_total" = 1 OR cl."__col" <= ${keep})`,
     'ORDER BY g."__total" DESC, rw."__row" ASC, g."__across_total" DESC, cl."__col" ASC',
-  ].join('\n');
+  ].join('\n'), terms);
   checkLength(sql, ctx);
 
   return {
