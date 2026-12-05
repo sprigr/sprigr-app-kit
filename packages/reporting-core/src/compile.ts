@@ -25,7 +25,7 @@
  * Matrix mode groups by two dimensions and returns one row per cell.
  */
 import { emitFormulaSql, formulaRefs, parseFormula, type FormulaNode } from './formula';
-import { MEASURE_FORMATS, isFormulaMeasure, type MeasureFormat, type ModelBaseMeasure, type ModelDimension, type ModelMeasure, type ModelRollup, type ModelStream, type ReportingModel } from './model';
+import { MEASURE_FORMATS, isFormulaMeasure, type MeasureFormat, type ModelBaseMeasure, type ModelDimension, type ModelMeasure, type ModelRollup, type ModelStream, type ReportingModel, type StreamFilter, type StreamFilterRule } from './model';
 import { addDays, comparisonWindow, daysBetween, monthsRange, resolvePeriod, splitWindow, type PeriodBucket, type PeriodSpec, type PeriodWindow } from './periods';
 import { ReportingError, refusalOf, type Refusal, type ReportingReason } from './reasons';
 import { bindValues, isIdentifier, likePattern, quoteIdent as q, sqlDate, sqlNumber, sqlValue, tablesIn, writtenLength } from './sql';
@@ -260,6 +260,8 @@ export interface CompiledView {
   limit?: number;
   /** From `compileRollupView`: the rollup each stream is read from, in the order the statement reads them. */
   rollups?: CompiledRollup[];
+  /** The streams the statement reads through their own `where`, so the figures leave rows of those tables out. */
+  streams_filtered?: string[];
 }
 
 export interface CompiledRollup { stream: string; rollup: string; table: string }
@@ -287,7 +289,7 @@ function stringList(values: unknown, what: string): string[] {
 
 export function compileView(model: ReportingModel, view: ViewState, ctx: CompileContext): CompiledView | Refusal {
   try {
-    const full = withCalculations(model, view);
+    const full = withStreamDimensions(withCalculations(model, view));
     const compiled = compileMode(full, view, ctx);
     const out = { ...compiled, columns: shownColumns(view, compiled.columns) };
     const { sql, params } = bindValues(out.sql);
@@ -299,7 +301,16 @@ export function compileView(model: ReportingModel, view: ViewState, ctx: Compile
       (all, m) => ({ from: m.from < all.from ? m.from : all.from, to: m.to > all.to ? m.to : all.to }),
       out.months,
     );
-    return { ...out, sql, params, months, ...(ruleWindows.length > 0 ? { ruleWindows } : {}), tables: tablesIn(sql).filter((table) => known.has(table)) };
+    // The streams whose own filter left rows out of these figures, in the order the statement first reads them.
+    const filtered = model.streams
+      .filter((s) => s.where !== undefined && sql.includes(`AS ${filteredAlias(s)}`))
+      .sort((a, b) => sql.indexOf(`AS ${filteredAlias(a)}`) - sql.indexOf(`AS ${filteredAlias(b)}`))
+      .map((s) => s.key);
+    return {
+      ...out, sql, params, months, ...(ruleWindows.length > 0 ? { ruleWindows } : {}),
+      tables: tablesIn(sql).filter((table) => known.has(table)),
+      ...(filtered.length > 0 ? { streams_filtered: filtered } : {}),
+    };
   } catch (err) {
     return refusalOf(err);
   }
@@ -488,6 +499,90 @@ function memberRuleStreams(model: ReportingModel, view: ViewState): string[] {
   return found;
 }
 
+const inList = (values: string[]): string => `(${values.map(sqlValue).join(', ')})`;
+
+/** One dimension rule as a condition on a row, `resolve` giving the expression for a dimension's code or property. */
+function dimensionRuleSql(rule: ViewDimensionRule, resolve: (dimKey: string, property: string) => string): string {
+  const whole = rule.cmp === 'in' || rule.cmp === 'not_in';
+  if (!whole && rule.cmp !== 'contains' && rule.cmp !== 'not_contains') fail('empty_filter', `"${String(rule.cmp)}" is not a filter comparison`);
+  const expr = resolve(rule.dimension, rule.property ?? 'code');
+  const what = `the filter on "${String(rule.dimension)}"`;
+  const values = stringList(rule.values, what);
+  if (whole) {
+    return rule.cmp === 'in'
+      ? `CAST(${expr} AS VARCHAR) IN ${inList(values)}`
+      : `(${expr} IS NULL OR CAST(${expr} AS VARCHAR) NOT IN ${inList(values)})`;
+  }
+  // Text found anywhere in the value. Finding any one of the texts is enough.
+  const found = values.map((text) => {
+    if (text === '') fail('empty_selection', `${what} holds an empty text to look for`);
+    if (text.length > MAX_KEYWORD_CHARS) fail('keyword_too_long', `${what} holds a text longer than ${MAX_KEYWORD_CHARS} characters`);
+    return `CAST(${expr} AS VARCHAR) ILIKE ${sqlValue(likePattern(text))} ESCAPE '\\'`;
+  });
+  const any = `(${found.join(' OR ')})`;
+  return rule.cmp === 'contains' ? any : `(${expr} IS NULL OR NOT ${any})`;
+}
+
+/** A stream filter as a condition, each rule written by `leaf`. Groups are bracketed, a lone rule is not. */
+function streamFilterSql(filter: StreamFilter, leaf: (rule: StreamFilterRule) => string, depth = 0): string {
+  if (depth > MAX_FILTER_DEPTH) fail('filter_too_deep', `a stream filter nests deeper than ${MAX_FILTER_DEPTH} levels`);
+  if (!('rules' in filter)) return leaf(filter);
+  if (filter.rules.length === 0) fail('empty_filter', 'a stream filter group has no rules');
+  return `(${filter.rules.map((rule) => streamFilterSql(rule, leaf, depth + 1)).join(filter.op === 'and' ? ' AND ' : ' OR ')})`;
+}
+
+/** The streams of a model, each holding the model's dimensions so its filter can be written wherever it is read. */
+const DIMENSIONS = Symbol('model dimensions');
+type ReadableStream = ModelStream & { [DIMENSIONS]?: Map<string, ModelDimension> };
+
+function withStreamDimensions(model: ReportingModel): ReportingModel {
+  const dimByKey = new Map(model.dimensions.map((d) => [d.key, d]));
+  return { ...model, streams: model.streams.map((s): ReadableStream => ({ ...s, [DIMENSIONS]: dimByKey })) };
+}
+
+/** The alias a filtered stream's rows carry, which also marks in a statement that the filter was applied. */
+function filteredAlias(stream: ModelStream): string {
+  return q(`w__${stream.key}`);
+}
+
+/**
+ * What a statement reads a stream's rows from: its table, or with a `where` only the rows that pass, as a view's
+ * dimension filter keeps them. Every read of a stream goes through here, so none can skip the filter. A
+ * dimension the filter names that the table does not hold refuses, so a rollup that dropped it is never read.
+ */
+function sourceOf(stream: ReadableStream): string {
+  if (!stream.where) return q(stream.table);
+  const dims = stream[DIMENSIONS] ?? fail('unknown_dimension', `stream "${stream.key}" was read without its model`);
+  const row = q('__w');
+  const joins = new Map<string, string>();
+  const dimension = (key: string): ModelDimension => dims.get(key) ?? fail('unknown_dimension', `no dimension "${String(key)}"`);
+  const codeOf = (key: string, depth = 0): string => {
+    if (depth > 20) fail('unknown_dimension', `the via chain of "${key}" does not end`);
+    const direct = stream.dimension_keys[key];
+    if (direct !== undefined) return `${row}.${q(direct)}`;
+    const dim = dimension(key);
+    if (!dim.via) fail('dimension_not_on_stream', `stream "${stream.key}" has no "${key}" for its filter`);
+    const parent = dimension(dim.via.dimension);
+    return `${joined(parent, codeOf(parent.key, depth + 1))}.${q(dim.via.column)}`;
+  };
+  const joined = (dim: ModelDimension, code: string): string => {
+    if (!dim.table || !dim.code) fail('dimension_has_no_table', `"${dim.key}" has no table to read from`);
+    const a = q(`__w_${dim.key}`);
+    if (!joins.has(a)) joins.set(a, `LEFT JOIN ${q(dim.table)} AS ${a} ON ${a}.${q(dim.code)} = ${code}`);
+    return a;
+  };
+  const resolve = (dimKey: string, property: string): string => {
+    const code = codeOf(dimKey);
+    if (property === 'code') return code;
+    const dim = dimension(dimKey);
+    const column = property === 'name' ? dim.name : dim.properties.find((p) => p.key === property)?.column;
+    if (column === undefined) fail('unknown_property', `"${dim.key}" has no property "${String(property)}"`);
+    return `${joined(dim, code)}.${q(column)}`;
+  };
+  const cond = streamFilterSql(stream.where, (rule) => dimensionRuleSql(rule, resolve));
+  return `(${[`SELECT ${row}.* FROM ${q(stream.table)} AS ${row}`, ...joins.values(), `WHERE ${cond}`].join(' ')}) AS ${filteredAlias(stream)}`;
+}
+
 /** What every mode needs from a view: its stream, dimensions resolved to SQL, and its filters. */
 interface Scope {
   stream: ModelStream;
@@ -607,7 +702,6 @@ function scopeOf(model: ReportingModel, view: ViewState, ctx: CompileContext, wi
   // The drill path.
   const where: string[] = [];
   const focus: string[] = [];
-  const inList = (values: string[]): string => `(${values.map(sqlValue).join(', ')})`;
   (view.path ?? []).forEach((step) => {
     const values = stringList(step?.selected, `the drill step on "${String(step?.dimension)}"`);
     const kept = `CAST(${codeOf(step.dimension)} AS VARCHAR) IN ${inList(values)}`;
@@ -655,24 +749,7 @@ function scopeOf(model: ReportingModel, view: ViewState, ctx: CompileContext, wi
   const dimensionLeafWith = (resolve: (dimKey: string, property: string) => string) => (rule: LeafRule): string => {
     if (isMemberRule(rule)) return memberLeaf(rule, resolve(rule.dimension, 'code'));
     if ('measure' in rule) fail('measure_filter_unsupported', 'a measure rule cannot sit in a group of dimension rules');
-    const whole = rule.cmp === 'in' || rule.cmp === 'not_in';
-    if (!whole && rule.cmp !== 'contains' && rule.cmp !== 'not_contains') fail('empty_filter', `"${String(rule.cmp)}" is not a filter comparison`);
-    const expr = resolve(rule.dimension, rule.property ?? 'code');
-    const what = `the filter on "${String(rule.dimension)}"`;
-    const values = stringList(rule.values, what);
-    if (whole) {
-      return rule.cmp === 'in'
-        ? `CAST(${expr} AS VARCHAR) IN ${inList(values)}`
-        : `(${expr} IS NULL OR CAST(${expr} AS VARCHAR) NOT IN ${inList(values)})`;
-    }
-    // Text found anywhere in the value. Finding any one of the texts is enough.
-    const found = values.map((text) => {
-      if (text === '') fail('empty_selection', `${what} holds an empty text to look for`);
-      if (text.length > MAX_KEYWORD_CHARS) fail('keyword_too_long', `${what} holds a text longer than ${MAX_KEYWORD_CHARS} characters`);
-      return `CAST(${expr} AS VARCHAR) ILIKE ${sqlValue(likePattern(text))} ESCAPE '\\'`;
-    });
-    const any = `(${found.join(' OR ')})`;
-    return rule.cmp === 'contains' ? any : `(${expr} IS NULL OR NOT ${any})`;
+    return dimensionRuleSql(rule, resolve);
   };
   const dimensionLeaf = dimensionLeafWith(propertyOf);
   const measureLeaf = (rule: LeafRule): string => {
@@ -722,6 +799,14 @@ function scopeOf(model: ReportingModel, view: ViewState, ctx: CompileContext, wi
         mb.conds.push(groupSql({ op: top.op, rules: mine }, 0, dimensionLeafWith(mb.propertyHere)));
       }
     }
+  }
+
+  // The stream's own filter narrows the member list too, as far as the member's table can answer it.
+  const streamWhere = stream.where;
+  if (mb && streamWhere) {
+    const answerable = (f: StreamFilter): boolean => ('rules' in f ? f.rules.every(answerable) : mb.reaches(f.dimension));
+    const parts = 'rules' in streamWhere && streamWhere.op === 'and' ? streamWhere.rules.filter(answerable) : answerable(streamWhere) ? [streamWhere] : [];
+    parts.forEach((part) => mb.conds.push(streamFilterSql(part, (rule) => dimensionRuleSql(rule, mb.propertyHere))));
   }
 
   // The keyword.
@@ -935,7 +1020,7 @@ function measureOver(src: MeasureSource, key: string, slice: Slice | null, depth
 function factOver(stream: ModelStream, range: PeriodWindow, latest: boolean): string {
   const date = q(stream.date);
   const within = `${date} >= ${sqlDate(range.from)} AND ${date} < ${sqlDate(range.to)}`;
-  return latest ? withLatestDay(q(stream.table), date, '', within) : `(SELECT * FROM ${q(stream.table)} WHERE ${within}) AS ${FACT}`;
+  return latest ? withLatestDay(sourceOf(stream), date, '', within) : `(SELECT * FROM ${sourceOf(stream)} WHERE ${within}) AS ${FACT}`;
 }
 
 /**
@@ -1018,7 +1103,7 @@ interface StreamPart {
  */
 function factAcross(stream: ModelStream, range: PeriodWindow, buckets: PeriodBucket[], comparison: PeriodWindow | null, latest: boolean, earlier: PeriodBucket[] = []): string {
   if (buckets.length === 0 && !comparison) return factOver(stream, range, latest);
-  const table = q(stream.table);
+  const table = sourceOf(stream);
   const date = q(stream.date);
   const inWindow = (w: PeriodWindow): string => `${date} >= ${sqlDate(w.from)} AND ${date} < ${sqlDate(w.to)}`;
   if (!comparison) {
@@ -1304,13 +1389,13 @@ function compileGrouped(model: ReportingModel, view: ViewState, ctx: CompileCont
   // The fact subquery. A snapshot measure needs each window's latest day, the same day for every member,
   // so it is found here, before any filter narrows the rows.
   const periodOf = (parts: PeriodBucket[]): string => perBucket(date, parts, (_, i) => i + 1);
-  const fact = !uses.has('snapshot') ? `(SELECT *${factColumns} FROM ${q(stream.table)} WHERE ${factWhere}) AS ${FACT}`
+  const fact = !uses.has('snapshot') ? `(SELECT *${factColumns} FROM ${sourceOf(stream)} WHERE ${factWhere}) AS ${FACT}`
     // One window and no period columns: the only day needed is the latest of all the rows.
-    : buckets.length === 0 && !comparison ? withLatestDay(q(stream.table), date, factColumns, factWhere)
+    : buckets.length === 0 && !comparison ? withLatestDay(sourceOf(stream), date, factColumns, factWhere)
     // Period columns over one window: the latest day of each, and of all the rows.
-    : !comparison ? withLatestDays(q(stream.table), date, periodOf(buckets), factColumns, factWhere)
+    : !comparison ? withLatestDays(sourceOf(stream), date, periodOf(buckets), factColumns, factWhere)
     // Two windows: the latest day of each, and in a period variance of each period of each.
-    : withLatestDayOfEach(q(stream.table), date, factColumns, factWhere, [
+    : withLatestDayOfEach(sourceOf(stream), date, factColumns, factWhere, [
       { where: inWindow(period.window), flag: '__lastc', ...(periodVariance ? { periods: { by: periodOf(buckets), flag: '__last' } } : {}) },
       { where: inWindow(comparison), flag: '__lastp', ...(periodVariance ? { periods: { by: periodOf(earlierBuckets), flag: '__plast' } } : {}) },
     ]);
@@ -1544,8 +1629,8 @@ function compileCustom(model: ReportingModel, view: ViewState, ctx: CompileConte
   const flags = `, ${windows.map((w, i) => `(${inWindow(w)}) AS ${q(`__w${i + 1}`)}`).join(', ')}`;
   const anyWindow = windows.map((w) => `(${inWindow(w)})`).join(' OR ');
   const fact = uses.has('snapshot')
-    ? withLatestDayOfEach(q(stream.table), date, flags, anyWindow, windows.map((w, i) => ({ where: inWindow(w), flag: `__l${i + 1}` })))
-    : `(SELECT *${flags} FROM ${q(stream.table)} WHERE ${anyWindow}) AS ${FACT}`;
+    ? withLatestDayOfEach(sourceOf(stream), date, flags, anyWindow, windows.map((w, i) => ({ where: inWindow(w), flag: `__l${i + 1}` })))
+    : `(SELECT *${flags} FROM ${sourceOf(stream)} WHERE ${anyWindow}) AS ${FACT}`;
 
   // Points of several streams: each stream grouped in its own stage, the view's own first, then folded by member.
   const streamKeys = [stream.key, ...model.streams.map((s) => s.key).filter((key) => key !== stream.key && reading.has(key))];
@@ -1570,8 +1655,8 @@ function compileCustom(model: ReportingModel, view: ViewState, ctx: CompileConte
     const sAny = mine.map((n) => `(${sIn(windows[n - 1] as PeriodWindow)})`).join(' OR ');
     const from = mine.length === 0 ? factOver(s.stream, own, false)
       : r.uses.has('snapshot')
-        ? withLatestDayOfEach(q(s.stream.table), sDate, `, ${sFlags}`, sAny, mine.map((n) => ({ where: sIn(windows[n - 1] as PeriodWindow), flag: `__l${n}` })))
-        : `(SELECT *, ${sFlags} FROM ${q(s.stream.table)} WHERE ${sAny}) AS ${FACT}`;
+        ? withLatestDayOfEach(sourceOf(s.stream), sDate, `, ${sFlags}`, sAny, mine.map((n) => ({ where: sIn(windows[n - 1] as PeriodWindow), flag: `__l${n}` })))
+        : `(SELECT *, ${sFlags} FROM ${sourceOf(s.stream)} WHERE ${sAny}) AS ${FACT}`;
     const groupBy = levels ? levels.groupBy(totalRow) : totalRow ? `GROUP BY GROUPING SETS ((${s.codeExpr}), ())` : `GROUP BY ${s.codeExpr}`;
     return { select: parts, from, joins: [...s.joins.values()], where: s.where, groupBy };
   });
@@ -1686,7 +1771,7 @@ function compileTransactions(model: ReportingModel, view: ViewState, ctx: Compil
   const sql = [
     'WITH g AS (',
     `SELECT ${select.join(', ')}`,
-    `FROM (SELECT * FROM ${q(stream.table)} WHERE ${date} >= ${sqlDate(period.window.from)} AND ${date} < ${sqlDate(period.window.to)}) AS ${FACT}`,
+    `FROM (SELECT * FROM ${sourceOf(stream)} WHERE ${date} >= ${sqlDate(period.window.from)} AND ${date} < ${sqlDate(period.window.to)}) AS ${FACT}`,
     ...scope.joins.values(),
     ...(scope.where.length > 0 ? [`WHERE ${scope.where.join(' AND ')}`] : []),
     '), r AS (',
@@ -2116,8 +2201,8 @@ function compileMatrix(model: ReportingModel, view: ViewState, ctx: CompileConte
     const numbered = perBucket(date, buckets, (_, i) => i + 1);
     const added = `, ${numbered} AS "__b"${perDay}`;
     const within = `${date} >= ${sqlDate(range.from)} AND ${date} < ${sqlDate(range.to)}`;
-    fact = uses.has('snapshot') ? withLatestDays(q(stream.table), date, numbered, added, within)
-      : `(SELECT *${added} FROM ${q(stream.table)} WHERE ${within}) AS ${FACT}`;
+    fact = uses.has('snapshot') ? withLatestDays(sourceOf(stream), date, numbered, added, within)
+      : `(SELECT *${added} FROM ${sourceOf(stream)} WHERE ${within}) AS ${FACT}`;
   }
 
   const paged = `rw."__row" > ${offset} AND rw."__row" <= ${offset + limit}`;
