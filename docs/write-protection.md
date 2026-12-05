@@ -300,6 +300,62 @@ Each guarded write costs one insert and one update. Claims live 24 h by default 
 
 Two deliberately identical calls in the same turn and step share one key, and the second collapses into the first. Make the inputs differ (a line reference, a position) when both are wanted, or leave that action out of `actions`.
 
+## Write outcomes: what a failed or uncertain write answers
+
+Any tool that writes upstream answers a failure in one of five shapes, so the agent can tell "it did not write" from "it may have written". The outcome code goes in `error`, the cause in `reason`, and the flags ride at the top level of the tool result, where the agent reads them.
+
+**Not sent.** The destination did not write: the request was never started, or the destination said it did not take it (a 429). `reason` is a string from an open list (today `deadline`, `rate_limited`, `quota`, `stage_failed`, `write_key_unavailable`); type it as a string, not a single literal. Add `retry_after_s` when the upstream sent a wait, and `stage` when the reason is `stage_failed`.
+
+```json
+{ "ok": false, "error": "write_not_sent: rate limited by Acme", "nothing_written": true, "reason": "rate_limited", "retry_after_s": 30 }
+```
+
+**Refused.** The upstream answered and did not write (a 4xx other than 429), or the app's own guard stopped it before any write. No `write_applied`.
+
+```json
+{ "ok": false, "error": "Acme refused the note: the project is archived", "nothing_written": true }
+```
+
+**Unknown.** The request that writes went out and no answer proves either way: a timeout, a dropped connection, a 5xx, a 202 accepted but not finished, or an unreadable answer from a service that reports failure inside a 2xx. `reached_upstream: true` only when the upstream answered; leave it out on a timeout or a dropped connection. Never `nothing_written`.
+
+```json
+{ "ok": false, "error": "write_outcome_unknown: Acme answered 502", "write_may_have_applied": true, "reached_upstream": true, "hint": "Read the destination: if the note is not there, tell the person it did not go through, and a send in their next message will post." }
+```
+
+**Applied, unconfirmed.** The upstream answered 2xx for the write itself, but the body was empty or unreadable.
+
+```json
+{ "ok": true, "result": { "outcome": "write_applied_unconfirmed", "write_applied": true, "note": "Acme accepted the note but sent no readable answer. It landed: do not send it again." } }
+```
+
+**Partially applied.** A multi-step write where one step landed and a later one was not taken. Name each step in a flag, carry the failed step's own `reason` and `retry_after_s`, and never set `nothing_written`. The hint says what is posted and what is not, to read the destination, and to send only the missing step. When the later step's outcome is unknown, the whole write is unknown, with the landed step's flag beside it.
+
+```json
+{ "ok": false, "error": "write_partially_applied: the comment posted, the approval was rate limited", "comment_posted": true, "verdict_written": false, "reason": "rate_limited", "retry_after_s": 60, "hint": "The comment is posted; the approval is not. Read the pull request, then send only the approval." }
+```
+
+### Sending rules
+
+- One deadline for the whole tool call, inside the platform's write cut. A request that would start with too little time left is not started: not sent, reason `deadline`.
+- Once the request that writes is issued, nothing resends it: no retry on a 5xx or a dropped connection.
+- The exception is a write the destination itself makes repeat-safe (a PUT pinned to a sha, a DELETE, a write sent with the destination's own idempotency key). It may be sent once more with the same key or pin after a 5xx, a timeout or a dropped connection, inside the one deadline. Any non-2xx or unreadable answer on that resend is unknown, never refused, because the first attempt may have applied.
+- After a 429 the write may be sent again, after the upstream's wait when it sent one, if the next attempt still fits inside the deadline. When it does not fit, or the app's attempt limit is reached, answer not sent with reason `rate_limited`. An upstream known to do work before answering 429 is the exception; the app names it in its own doc.
+
+### With a write key
+
+Guard every write action with the write key (above). The latch stores a returned result and releases the key only on an error `releaseOnError` accepts, so the app decides which answers free it:
+
+- Ok, applied unconfirmed, partially applied and unknown are stored. A same-key repeat returns the stored answer with `idempotent_replay: true` and sends nothing.
+- Only not sent and refused release the key: throw them as an error `releaseOnError` accepts, and return the carried answer from the `catch`.
+- An unexpected error after the request that writes went out is stored as unknown, never released.
+- If the key store itself fails before the write starts, answer not sent with reason `write_key_unavailable`. If it fails after, the write's own answer stands.
+
+A write that goes through the approval gate reaches the app with no key today (sprigr-team#16108). There the result flags and the error text are the only guard.
+
+### The hint on an unknown
+
+With a write key, every `write_outcome_unknown`, the first answer and each replay, says: read the destination; if the write is not there, tell the person it did not go through, and a send in their next message will post. Never tell the agent to retry now, resend or reword: a resend in the same turn carries the same key and only replays. Without a key, the hint says to check first and send again only if the write is not there, because a resend does write.
+
 ## The lint
 
 `sprigr-check-write-protection` ships as a bin with the SDK. It scans every `apps/*/sprigr-app.json` and fails on a tool, or an enumerated dispatcher action, whose name is destructive (`delete`, `remove`, `destroy`, `cancel`, `void`, `refund`, `unship`, `rotate`, `offboard`, `purge`, `wipe`, `drop`, `terminate`, `clear`, `reset`, `revoke`, `unregister`, `force`, `deactivate`, `suspend`, `capture_payment`, `complete_draft`; the list lives in `src/write-protection/destructive-verbs.json`, and `checkConfirmationPolicy` treats the same verbs as writes) and that carries no `confirmation` entry. A dispatcher that does not enumerate its actions cannot be inspected and is a finding until it does.
