@@ -49,8 +49,14 @@ export const MEASURE_CMPS = ['=', '<>', '<', '<=', '>', '>='] as const;
 /** The four columns a measure has in variance mode. */
 export const VARIANCE_PARTS = ['current', 'previous', 'variance', 'variance_pct'] as const;
 export type VariancePart = (typeof VARIANCE_PARTS)[number];
-/** The same dates a year earlier, the period just before, or a period of its own. */
-export type ViewCompare = 'previous_year' | 'previous_period' | { period: PeriodSpec };
+/**
+ * The same dates a year earlier, the period just before, a period of its own, or the period moved by `days`
+ * and lasting `length_days` (the period's own length when left out), so it moves with the period.
+ */
+export type ViewCompare = 'previous_year' | 'previous_period' | { period: PeriodSpec } | { shift: { days: number; length_days?: number } };
+
+/** How far, in days, a shifted comparison may move or last: a hundred years. */
+const MAX_SHIFT_DAYS = 36600;
 
 const PART_PREFIX: Record<VariancePart, string> = { current: 'm__', previous: 'prev__', variance: 'var__', variance_pct: 'varp__' };
 
@@ -1087,11 +1093,29 @@ function withLatestDayOfEach(table: string, date: string, columns: string, where
   return `(SELECT *${columns}, ${flags.join(', ')} FROM ${table} WHERE ${where}) AS ${FACT}`;
 }
 
+/** The period moved by `days`, lasting `length_days` or the period's own length. */
+function shiftedWindow(window: PeriodWindow, shift: unknown): PeriodWindow {
+  const s = typeof shift === 'object' && shift !== null ? (shift as Record<string, unknown>) : {};
+  const days = s.days;
+  if (typeof days !== 'number' || !Number.isInteger(days) || Math.abs(days) > MAX_SHIFT_DAYS) {
+    fail('option_unsupported', `a shifted comparison needs "days", a whole number of days within ${MAX_SHIFT_DAYS} either way`);
+  }
+  const length = s.length_days ?? daysBetween(window.from, window.to);
+  if (typeof length !== 'number' || !Number.isInteger(length) || length < 1 || length > MAX_SHIFT_DAYS) {
+    fail('option_unsupported', `"length_days" is a whole number of days from 1 to ${MAX_SHIFT_DAYS}`);
+  }
+  const from = addDays(window.from, days);
+  return { from, to: addDays(from, length) };
+}
+
 /** A variance's two windows, each as one period: the view's own, and the one it is compared with. */
 function comparedWith(model: ReportingModel, view: ViewState, ctx: CompileContext, window: PeriodWindow): { comparison: PeriodWindow; current: PeriodBucket; previous: PeriodBucket } {
   const compare = view.compare ?? 'previous_year';
   let comparison: PeriodWindow;
-  if (typeof compare === 'object' && compare !== null) {
+  if (typeof compare === 'object' && compare !== null && 'shift' in compare) {
+    if ('period' in compare) fail('option_unsupported', 'a comparison takes a period or a shift, not both');
+    comparison = shiftedWindow(window, compare.shift);
+  } else if (typeof compare === 'object' && compare !== null) {
     // A window of its own. It may overlap the period, or come after it.
     if (typeof compare.period !== 'object' || compare.period === null) fail('option_unsupported', 'a comparison given as an object needs a period');
     comparison = resolvePeriod(compare.period, model.periods, ctx.today, { periodToDate: view.options?.period_to_date === true }).window;
