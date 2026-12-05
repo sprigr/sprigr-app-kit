@@ -49,20 +49,55 @@ export async function reportConnectionLost(env: WfpBridgeEnv, actorKey: string):
 /**
  * `env.SPRIGR.connect`: tell the platform an actor's connection works again,
  * so it lifts the trigger hold it placed on that actor after a 412 with
- * `scope: 'actor'` (sprigr-team decision 0404). Call `restored(actorKey)` from
- * the app's OAuth callback once the new grant is stored.
- *
- * Typings only for now: neither the platform route
- * (`POST /internal/wfp/connection-restored`) nor the `restored` method on
- * `env.SPRIGR.connect` exists yet (`connect` itself does, with `lost`). Call it
- * as `env.SPRIGR.connect?.restored?.(key)`. Until it exists, the platform lifts
- * a hold when a probe run succeeds, at most every 6 hours.
+ * `scope: 'actor'` (sprigr-team decision 0404). The platform route
+ * (`POST /internal/wfp/connection-restored`) and this method exist
+ * (sprigr-team#15328). Apps call `reportConnectionRestored` rather than this
+ * directly.
  *
  * Like every `connect` verb it throws on a failed call rather than resolving
- * `ok: false`; `cleared` is false when no hold was open for that actor. Wrap
- * it in the callback's own try/catch: a failed report must not fail the
- * reconnect itself.
+ * `ok: false`; `cleared` is false when no hold was open for that actor.
  */
 export interface SprigrConnectApi {
   restored(actorKey: string): Promise<{ ok: true; cleared: boolean }>;
+}
+
+/**
+ * Tell the platform that `actorKey` connected again, so it lifts that actor's
+ * trigger hold at once instead of at the next probe run, up to 6 hours later
+ * (sprigr/sprigr-team#17763). Call it from the OAuth callback once the new
+ * grant is stored.
+ *
+ * Uses the injected `env.SPRIGR.connect.restored` when it is there, else the
+ * install-token POST, so it also works where no host object is injected.
+ * Never throws: a failed report must not fail the reconnect. Resolves true
+ * when the platform accepted it, whether or not a hold was open.
+ */
+export async function reportConnectionRestored(env: WfpBridgeEnv, actorKey: string): Promise<boolean> {
+  const connect = (env.SPRIGR as { connect?: Partial<SprigrConnectApi> } | undefined)?.connect;
+  if (typeof connect?.restored === 'function') {
+    // Why no HTTP retry on a throw: the platform answers the binding and the
+    // POST the same, and a retry after a timeout could send it twice.
+    try {
+      await connect.restored(actorKey);
+      return true;
+    } catch (err) {
+      console.warn(`[connection-restored] report for ${actorKey} failed:`, err instanceof Error ? err.message : err);
+      return false;
+    }
+  }
+  const bridge = resolveInstallBridge(env);
+  if (!bridge) {
+    console.warn('[connection-restored] SPRIGR_PLATFORM_BASE / SPRIGR_INSTALL_TOKEN are not bound; the hold lifts at the next probe');
+    return false;
+  }
+  try {
+    await installTokenPost(bridge, '/internal/wfp/connection-restored', { actor_key: actorKey }, {
+      label: 'connection restored',
+      timeoutMs: REPORT_TIMEOUT_MS,
+    });
+    return true;
+  } catch (err) {
+    console.warn(`[connection-restored] report for ${actorKey} failed:`, err instanceof Error ? err.message : err);
+    return false;
+  }
 }

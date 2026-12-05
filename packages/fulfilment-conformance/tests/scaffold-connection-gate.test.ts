@@ -153,7 +153,7 @@ describe('pnpm create:app (default template, OAuth): the install-wide connection
 
   it('gates GET /oauth/start before its first D1 read or write', () => {
     const route = read(dir, 'src/app/oauth/start/route.ts');
-    const gate = route.indexOf('await requireConnectionAdmin(req.headers, env)');
+    const gate = route.indexOf('await requireConnectionAdmin(req, env)');
     expect(gate).toBeGreaterThan(-1);
     expect(route).toContain('if (!gate.ok) return gate.response;');
     expect(gate).toBeLessThan(route.indexOf('env.DB'));

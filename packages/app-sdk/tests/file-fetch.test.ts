@@ -61,6 +61,55 @@ describe('fetchFileBytes refuses a URL outside its allowed hosts before fetching
 });
 
 /**
+ * sprigr/sprigr-app-kit#290. The cap must hold while the body is read, not
+ * after: a body with no Content-Length (or one that understates it) was
+ * buffered whole by res.arrayBuffer() before its size was checked.
+ */
+function countingBody(chunkBytes: number, maxChunks = 64) {
+  const seen = { pulls: 0, cancelled: false };
+  const stream = new ReadableStream<Uint8Array>(
+    {
+      pull(ctrl) {
+        seen.pulls += 1;
+        if (seen.pulls > maxChunks) ctrl.close();
+        else ctrl.enqueue(new Uint8Array(chunkBytes));
+      },
+      cancel() {
+        seen.cancelled = true;
+      },
+    },
+    { highWaterMark: 0 },
+  );
+  return { stream, seen };
+}
+
+describe('fetchFileBytes holds its byte cap while reading (#290)', () => {
+  it('stops at the first chunk past the cap when no length is declared, and cancels the body', async () => {
+    const { stream, seen } = countingBody(1024);
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(stream, { status: 200 })));
+    await expect(fetchFileBytes('https://files.sprigr.com/k', { maxBytes: 1500 })).rejects.toThrow(/over the 1500-byte cap/);
+    expect(seen.pulls).toBeLessThan(5);
+    expect(seen.cancelled).toBe(true);
+  });
+
+  it('caps a body whose Content-Length understates it', async () => {
+    const { stream, seen } = countingBody(1024);
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(stream, { status: 200, headers: { 'content-length': '100' } })));
+    await expect(fetchFileBytes('https://files.sprigr.com/k', { maxBytes: 1500 })).rejects.toThrow(/over the 1500-byte cap/);
+    expect(seen.pulls).toBeLessThan(5);
+    expect(seen.cancelled).toBe(true);
+  });
+
+  it('refuses a declared length over the cap without reading, and cancels the body', async () => {
+    const { stream, seen } = countingBody(1024);
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(stream, { status: 200, headers: { 'content-length': '5000' } })));
+    await expect(fetchFileBytes('https://files.sprigr.com/k', { maxBytes: 1500 })).rejects.toThrow(/5000 bytes, over the 1500-byte cap/);
+    expect(seen.pulls).toBe(0);
+    expect(seen.cancelled).toBe(true);
+  });
+});
+
+/**
  * sprigr/sprigr-app-kit#189. The guard reads `new URL(url).hostname`, and the
  * WHATWG parser rewrites a host before the guard sees it: IPv4 in decimal,
  * octal, hex or short form becomes dotted, and an IPv4 address embedded in

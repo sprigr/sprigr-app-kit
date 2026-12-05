@@ -289,9 +289,11 @@ function withBodyStallBound(
         const stalled = new Promise<never>((_resolve, reject) => {
           timer = setTimeout(() => {
             const err = new FetchBudgetTimeoutError(url, stallMs, 'attempt');
+            // Reject before cancelling: cancel settles the pending read as
+            // done, and the race must not take that as a clean end (#315).
+            reject(err);
             controller.abort(err);
             reader.cancel(err).catch(() => {});
-            reject(err);
           }, stallMs);
         });
         try {
