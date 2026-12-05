@@ -128,7 +128,8 @@ const KIT_DEPS = NO_OAUTH ? ["app-sdk", "d1-kv"] : ["app-sdk", "oauth-utils", "d
 // pinning 0.1.0 alongside that code would not compile.
 // app-sdk 0.9.0 is the first version that exports `resolveViewerContext`,
 // which the generated src/lib/viewer.ts gates the install-wide connection on
-// (sprigr-apps#2357); 0.15.1 adds the putAppFileStream transient-R2 retry.
+// (sprigr-apps#2357); 0.15.1 adds the putAppFileStream transient-R2 retry;
+// 0.58.0 adds `isCrossOriginWrite`, which the same gate checks first.
 // oauth-utils 0.3.0 adds the opt-in `timeoutMs` refresh bound and
 // `allowNoRefreshToken`, and builds OAuthError messages without the raw
 // provider body (0.2.0). packages/fulfilment-conformance's
@@ -136,7 +137,7 @@ const KIT_DEPS = NO_OAUTH ? ["app-sdk", "d1-kv"] : ["app-sdk", "oauth-utils", "d
 // pins by borrowing them from a workspace member that installed them, so
 // examples/harvest pins the same versions; bump both together.
 const KIT_DEP_VERSIONS = {
-  "app-sdk": "0.15.1",
+  "app-sdk": "0.61.0",
   "oauth-utils": "0.3.0",
   "d1-kv": "0.2.0",
 };
@@ -793,7 +794,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
   const { env } = await getCloudflareContext({ async: true });
   // First, before any D1 read or write: a refused member must not even
   // re-arm oauth_csrf.
-  const gate = await requireConnectionAdmin(req.headers, env);
+  const gate = await requireConnectionAdmin(req, env);
   if (!gate.ok) return gate.response;
   const url = new URL(req.url);
   const returnTo = url.searchParams.get('return_to') ?? undefined;
@@ -868,6 +869,12 @@ const viewerTs = `/**
  * refused. Only \`owner\` and \`admin\` pass; \`manager\` is a team-level role,
  * not a company admin.
  *
+ * A write (any method but GET, HEAD or OPTIONS) that another page made the
+ * browser send is refused before the role check. The session cookie is
+ * shared across *.sprigr.com, so a tenant site or another app's install is
+ * same-site with this one and its auto-submitted form arrives carrying the
+ * admin's real session (sprigr-app-kit#293).
+ *
  * A per-user connection (each member links their own ${NAME} account, keyed
  * by the viewer's \`platformUserId\`) is a different shape and does not take
  * this gate: there every signed-in member connects for themselves.
@@ -875,6 +882,7 @@ const viewerTs = `/**
 
 import { NextResponse } from 'next/server';
 import { resolveViewerContext, type ViewerContext } from '@sprigr/apps-app-sdk';
+import { isCrossOriginWrite } from '@sprigr/apps-app-sdk';
 import type { ${PASCAL}Env } from './env';
 
 /** Roles allowed to connect, reconnect or re-pin the install-wide connection. */
@@ -896,13 +904,26 @@ export type ConnectionAdminGate =
   | { ok: false; response: NextResponse };
 
 /**
- * Gate a route that changes the install-wide connection. Call it FIRST,
- * before any D1 read or write, and return \`response\` when \`ok\` is false:
- * 401 when there is no signed-in viewer, 403 when the viewer is not an
- * owner or admin.
+ * Gate a route that changes the install-wide connection. Call it FIRST with
+ * the route's request, before any D1 read or write, and return \`response\`
+ * when \`ok\` is false: 403 for a cross-origin write, 401 when there is no
+ * signed-in viewer, 403 when the viewer is not an owner or admin.
  */
-export async function requireConnectionAdmin(headers: Headers, env: ${PASCAL}Env): Promise<ConnectionAdminGate> {
-  const viewer = await resolveViewer(headers, env);
+export async function requireConnectionAdmin(req: Request, env: ${PASCAL}Env): Promise<ConnectionAdminGate> {
+  if (isCrossOriginWrite(req)) {
+    return {
+      ok: false,
+      response: NextResponse.json(
+        {
+          ok: false,
+          error: 'cross_origin_forbidden',
+          hint: 'This change must come from this app\\'s own page. Open the install from the Sprigr portal and try again there.',
+        },
+        { status: 403 },
+      ),
+    };
+  }
+  const viewer = await resolveViewer(req.headers, env);
   if (!viewer || !viewer.platformUserId) {
     return {
       ok: false,
@@ -1086,6 +1107,7 @@ vi.mock('next/headers', () => ({
 import { GET as startRoute } from '../src/app/oauth/start/route';
 import Page from '../src/app/page';
 import { AUTHORIZE_URL } from '../src/lib/oauth';
+import { requireConnectionAdmin } from '../src/lib/viewer';
 
 const INSTALL = 'inst_test';
 const VIEWER_SECRET = 'viewer-secret-for-tests';
@@ -1213,6 +1235,58 @@ describe('GET /oauth/start is owner or admin only', () => {
     const authorize = new URL(AUTHORIZE_URL);
     expect(location.origin + location.pathname).toBe(authorize.origin + authorize.pathname);
     expect(csrfArmed()).toBe(true);
+  });
+});
+
+/**
+ * The session cookie is shared across *.sprigr.com, so a page on a tenant
+ * site or another app's install is same-site with this one: a form it
+ * auto-submits arrives with the admin's real session (sprigr-app-kit#293).
+ * Every write behind requireConnectionAdmin refuses that before the role
+ * check. Add each POST route you put behind the gate here too.
+ */
+function write(viewer: Viewer, fetchHeaders: Record<string, string>, method = 'POST') {
+  const url = 'https://' + INSTALL + '.example.com/connection';
+  return requireConnectionAdmin(new NextRequest(url, { method, headers: { ...viewer, ...fetchHeaders } }), ctx.env as never);
+}
+
+async function refusal(gate: Awaited<ReturnType<typeof write>>) {
+  expect(gate.ok).toBe(false);
+  if (gate.ok) return null;
+  return { status: gate.response.status, body: await gate.response.json() };
+}
+
+describe('a cross-origin write is refused before the role check', () => {
+  it.each([
+    ['Sec-Fetch-Site: same-site (a tenant site or another install)', { 'sec-fetch-site': 'same-site' }],
+    ['Sec-Fetch-Site: cross-site', { 'sec-fetch-site': 'cross-site' }],
+    ['a foreign Origin and no Sec-Fetch-Site', { origin: 'https://x.sites.sprigr.com' }],
+  ])('an admin POST with %s gets a 403', async (_label, fetchHeaders) => {
+    expect(await refusal(await write(signed('admin'), fetchHeaders))).toMatchObject({
+      status: 403,
+      body: { ok: false, error: 'cross_origin_forbidden' },
+    });
+  });
+
+  it('a member is refused as cross-origin, before the role check', async () => {
+    expect(await refusal(await write(signed('member'), { 'sec-fetch-site': 'same-site' }))).toMatchObject({
+      status: 403,
+      body: { ok: false, error: 'cross_origin_forbidden' },
+    });
+  });
+
+  it("the admin's own same-origin POST passes", async () => {
+    const gate = await write(signed('admin'), { 'sec-fetch-site': 'same-origin' });
+    expect(gate.ok).toBe(true);
+  });
+
+  it('a GET is never a write: a same-site link to /oauth/start still starts the flow', async () => {
+    const res = await startRoute(
+      new NextRequest('https://' + INSTALL + '.example.com/oauth/start?reconnect=1', {
+        headers: { ...signed('admin'), 'sec-fetch-site': 'same-site' },
+      }),
+    );
+    expect(res.status).toBe(307);
   });
 });
 
@@ -1490,8 +1564,9 @@ console.log(`
        sprigr app set-publisher-secrets ${SLUG} \\
          --secrets '{"${ENV_PREFIX}_CLIENT_ID":"...","${ENV_PREFIX}_CLIENT_SECRET":"..."}'
   6. The connection is install-wide, so Connect/Reconnect are owner or admin
-     only (src/lib/viewer.ts). Call requireConnectionAdmin first in any route
-     you add that changes it (account/site/workspace pickers), and extend
+     only (src/lib/viewer.ts). Call requireConnectionAdmin(req, env) first in
+     any route you add that changes it (account/site/workspace pickers); it
+     also refuses a cross-origin write. Extend
      __tests__/connection-admin.test.ts to cover that route.
   7. Keep ${SLUG_U}_oauth_callback \`internal: true\` with \`state\` required:
      only the bouncer calls it, and the handler refuses a call without a
