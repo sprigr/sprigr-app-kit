@@ -33,6 +33,8 @@ import { shownColumns, withCalculations, type ViewCalculation, type ViewNumberFo
 
 /** The query route refuses longer SQL (`ANALYTICS_QUERY_MAX_SQL_CHARS` in sprigr-team). */
 export const ROUTE_MAX_SQL_CHARS = 24_000;
+/** The query route's limit on the values sent beside the statement, summed (`ANALYTICS_QUERY_MAX_PARAMS_CHARS`). */
+export const ROUTE_MAX_PARAMS_CHARS = 24_000;
 /** The query route's row cap (`ANALYTICS_QUERY_MAX_ROWS` in sprigr-team). */
 export const ROUTE_MAX_ROWS = 2_000;
 export const DEFAULT_PAGE_ROWS = 200;
@@ -77,8 +79,10 @@ export interface ViewMeasureRule { measure: string; cmp: string; value: number; 
  * that member over `period` (the view's period when absent), compared with `value`. Such as the products
  * that sold more than 100 last year, whatever the view then groups by. The test reads every row of the
  * view's stream in those dates, whatever else the view filters on. It sits where a dimension rule can.
+ * With `against` in place of `value`, the member's `measure` is compared with its figure of another measure,
+ * each read on its own stream over the same dates. A blank sum or count reads as 0; any other blank passes nothing.
  */
-export interface ViewMemberRule { dimension: string; measure: string; cmp: string; value: number; period?: PeriodSpec }
+export interface ViewMemberRule { dimension: string; measure: string; cmp: string; value?: number; against?: string; period?: PeriodSpec }
 export interface ViewFilterGroup { op: 'and' | 'or'; rules: Array<ViewDimensionRule | ViewMeasureRule | ViewMemberRule | ViewFilterGroup> }
 export interface ViewSort { by: string; dir: 'asc' | 'desc' }
 /**
@@ -186,8 +190,13 @@ export interface ViewState {
 export interface CompileContext {
   /** Today in the tenant's time zone, `YYYY-MM-DD`. */
   today: string;
-  /** Refuse SQL longer than this. The route's limit by default; pass `Infinity` for the browser engine. */
+  /**
+   * Refuse SQL longer than this, and values longer than this in all. The route's limit by default;
+   * pass `Infinity` for the browser engine. The statement is counted with a `?` per value.
+   */
   maxSqlChars?: number;
+  /** The caller writes the values into the statement (`inlineParams`), so its length counts them. */
+  inlineValues?: boolean;
   /** The most rows a result may hold, total row included. */
   maxRows?: number;
   /**
@@ -497,8 +506,11 @@ function memberRuleStreams(model: ReportingModel, view: ViewState): string[] {
   const walk = (rule: LeafRule | ViewFilterGroup): void => {
     if (isGroup(rule)) (Array.isArray(rule.rules) ? rule.rules : []).forEach(walk);
     else if (isMemberRule(rule)) {
-      const key = memberRuleStream(model, rule.measure, view.stream);
-      if (!found.includes(key)) found.push(key);
+      const sides = typeof rule.against === 'string' ? [rule.measure, rule.against] : [rule.measure];
+      for (const side of sides) {
+        const key = memberRuleStream(model, side, view.stream);
+        if (!found.includes(key)) found.push(key);
+      }
     }
   };
   if (view.filters) walk(view.filters);
@@ -770,29 +782,50 @@ function scopeOf(model: ReportingModel, view: ViewState, ctx: CompileContext, wi
     if (dim.via && parent?.table) return { table: parent.table, column: dim.via.column };
     return fail('dimension_has_no_table', `"${dim.key}" has no table to list its members from`);
   };
-  const memberLeaf = (rule: ViewMemberRule, outer: string): string => {
-    if (!(MEASURE_CMPS as readonly string[]).includes(rule.cmp)) fail('measure_filter_unsupported', `"${String(rule.cmp)}" is not a comparison`);
-    if (!measureByKey.has(rule.measure)) fail('unknown_measure', `no measure "${String(rule.measure)}"`);
-    const on = model.streams.find((s) => s.key === memberRuleStream(model, rule.measure, stream.key)) ?? stream;
-    const window = memberWindow(model, view, ctx, rule);
+  // One side of a member rule: each member's figure of `key` on that measure's own stream over `window`.
+  const memberSide = (rule: ViewMemberRule, key: string, window: PeriodWindow) => {
+    if (typeof key !== 'string' || !measureByKey.has(key)) fail('unknown_measure', `no measure "${String(key)}"`);
+    const on = model.streams.find((s) => s.key === memberRuleStream(model, key, stream.key)) ?? stream;
     const own = new Map<string, string>();
     const member = codeOf(rule.dimension, 0, own, on);
     const uses = new Set<'snapshot'>();
     const reads: MeasureSource = { stream: on, measureByKey, parsed: new Map(), countAll: 'COUNT(*)', days: daysBetween(window.from, window.to), uses };
-    const figure = measureOver(reads, rule.measure, null);
-    const value = sqlNumber(rule.value);
+    const figure = measureOver(reads, key, null);
     const from = [`FROM ${factOver(on, window, uses.has('snapshot'))}`, ...own.values()].join(' ');
-    const measure = measureByKey.get(rule.measure);
-    // A sum or count over no rows reads as 0, as Phocas reads it, so when 0 passes, so does a member with no
-    // rows. The fact rows cannot name those members, so they are listed from a table.
-    const blankIsZero = measure !== undefined && !isFormulaMeasure(measure) && !measure.snapshot
-      && (measure.agg === 'sum' || measure.agg === 'count') && zeroPasses(rule.cmp, rule.value);
-    if (!blankIsZero) return `CAST(${outer} AS VARCHAR) IN (SELECT CAST(${member} AS VARCHAR) ${from} GROUP BY ${member} HAVING ${figure} ${rule.cmp} ${value})`;
-    const source = memberSource(dimension(rule.dimension));
-    const listed = `"__mb".${q(source.column)}`;
-    const figures = `SELECT CAST(${member} AS VARCHAR) AS "__m", ${figure} AS "__v" ${from} GROUP BY ${member}`;
-    return `CAST(${outer} AS VARCHAR) IN (SELECT CAST(${listed} AS VARCHAR) FROM ${q(source.table)} AS "__mb" `
-      + `LEFT JOIN (${figures}) AS "__r" ON "__r"."__m" = CAST(${listed} AS VARCHAR) WHERE COALESCE("__r"."__v", 0) ${rule.cmp} ${value})`;
+    const measure = measureByKey.get(key);
+    // A sum or count over no rows reads as 0, as Phocas reads it; any other blank stays blank and passes nothing.
+    const blankIsZero = measure !== undefined && !isFormulaMeasure(measure) && !measure.snapshot && (measure.agg === 'sum' || measure.agg === 'count');
+    return { member, figure, from, blankIsZero, figures: `SELECT CAST(${member} AS VARCHAR) AS "__m", ${figure} AS "__v" ${from} GROUP BY ${member}` };
+  };
+  const memberLeaf = (rule: ViewMemberRule, outer: string): string => {
+    if (!(MEASURE_CMPS as readonly string[]).includes(rule.cmp)) fail('measure_filter_unsupported', `"${String(rule.cmp)}" is not a comparison`);
+    if (rule.against !== undefined && rule.value !== undefined) fail('measure_filter_unsupported', 'a member rule compares with a value or with another measure, not both');
+    const window = memberWindow(model, view, ctx, rule);
+    const left = memberSide(rule, rule.measure, window);
+    // The members that pass when no side has rows are listed from a table, as the fact rows cannot name them.
+    const listedFrom = (joins: (listed: string) => string, test: string): string => {
+      const source = memberSource(dimension(rule.dimension));
+      const listed = `"__mb".${q(source.column)}`;
+      return `CAST(${outer} AS VARCHAR) IN (SELECT CAST(${listed} AS VARCHAR) FROM ${q(source.table)} AS "__mb" `
+        + `${joins(`CAST(${listed} AS VARCHAR)`)} WHERE ${test})`;
+    };
+    if (rule.against !== undefined) {
+      const right = memberSide(rule, rule.against, window);
+      const a = left.blankIsZero ? 'COALESCE("__a"."__v", 0)' : '"__a"."__v"';
+      const b = right.blankIsZero ? 'COALESCE("__b"."__v", 0)' : '"__b"."__v"';
+      const test = `${a} ${rule.cmp} ${b}`;
+      if (left.blankIsZero && right.blankIsZero && zeroPasses(rule.cmp, 0)) {
+        return listedFrom((m) => `LEFT JOIN (${left.figures}) AS "__a" ON "__a"."__m" = ${m} LEFT JOIN (${right.figures}) AS "__b" ON "__b"."__m" = ${m}`, test);
+      }
+      // A member with rows on either side; a blank that stays blank fails the test.
+      return `CAST(${outer} AS VARCHAR) IN (SELECT COALESCE("__a"."__m", "__b"."__m") FROM (${left.figures}) AS "__a" `
+        + `FULL OUTER JOIN (${right.figures}) AS "__b" ON "__b"."__m" = "__a"."__m" WHERE ${test})`;
+    }
+    const value = sqlNumber(rule.value as number);
+    if (!(left.blankIsZero && zeroPasses(rule.cmp, rule.value as number))) {
+      return `CAST(${outer} AS VARCHAR) IN (SELECT CAST(${left.member} AS VARCHAR) ${left.from} GROUP BY ${left.member} HAVING ${left.figure} ${rule.cmp} ${value})`;
+    }
+    return listedFrom((m) => `LEFT JOIN (${left.figures}) AS "__r" ON "__r"."__m" = ${m}`, `COALESCE("__r"."__v", 0) ${rule.cmp} ${value}`);
   };
   const dimensionLeafWith = (resolve: (dimKey: string, property: string) => string) => (rule: LeafRule): string => {
     if (isMemberRule(rule)) return memberLeaf(rule, resolve(rule.dimension, 'code'));
@@ -901,10 +934,22 @@ function pageOf(view: ViewState, ctx: CompileContext, reserved: number): { limit
 
 function checkLength(sql: string, ctx: CompileContext): void {
   const maxSqlChars = ctx.maxSqlChars ?? ROUTE_MAX_SQL_CHARS;
-  // Counted with the values written in, so the statement fits whichever way the caller sends it.
-  const length = writtenLength(sql);
-  if (length > maxSqlChars) {
-    fail('sql_too_long', `the statement is ${length} characters, the limit is ${maxSqlChars}; use fewer periods, measures or selected values`);
+  if (ctx.inlineValues) {
+    const length = writtenLength(sql);
+    if (length > maxSqlChars) {
+      fail('sql_too_long', `the statement is ${length} characters with its values written in, the limit is ${maxSqlChars}; use fewer periods, measures or selected values`);
+    }
+    return;
+  }
+  // The route limits the statement and the values sent beside it apart, so they are counted apart.
+  const bound = bindValues(sql);
+  if (bound.sql.length > maxSqlChars) {
+    fail('sql_too_long', `the statement is ${bound.sql.length} characters, the limit is ${maxSqlChars}; use fewer periods or measures`);
+  }
+  const maxParamsChars = ctx.maxSqlChars ?? ROUTE_MAX_PARAMS_CHARS;
+  const valueChars = bound.params.reduce((sum, value) => sum + value.length, 0);
+  if (valueChars > maxParamsChars) {
+    fail('sql_too_long', `the selected values are ${valueChars} characters in all, the limit is ${maxParamsChars}; select fewer values`);
   }
 }
 
