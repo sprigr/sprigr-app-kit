@@ -2008,7 +2008,10 @@ describe('compileView, member rules', () => {
   it.each([
     [{ ...sold, cmp: 'like' }, 'measure_filter_unsupported'],
     [{ ...sold, measure: 'nope' }, 'unknown_measure'],
-    [{ ...sold, measure: 'ordered' }, 'measure_not_on_stream'],
+    // A formula over two streams has no one stream to test the members on.
+    [{ ...sold, measure: 'fill' }, 'measure_not_on_stream'],
+    // The measure's own stream cannot reach the rule's dimension.
+    [{ ...sold, measure: 'ordered', dimension: 'branch' }, 'dimension_not_on_stream'],
     [{ ...sold, dimension: 'customer' }, 'dimension_not_on_stream'],
     [{ ...sold, dimension: 'nope' }, 'unknown_dimension'],
     [{ ...sold, value: 'x' }, 'bad_number'],
@@ -2016,9 +2019,128 @@ describe('compileView, member rules', () => {
     expect(refusal(only(rule))).toBe(reason);
   });
 
-  it('refuses a member rule on a data point, and in a view of more than one stream', () => {
+  it('refuses a member rule on a data point', () => {
     expect(refusal({ mode: 'custom', custom_columns: [{ key: 'a', point: { measure: 'sales', where: sold } }] })).toBe('bad_custom_column');
-    expect(refusal({ ...only(sold), mode: 'stream', group_by: 'product', measures: ['sales', 'ordered'] })).toBe('measure_not_on_stream');
+  });
+
+  it('tests the members on the stream of the rule\'s measure, not the view\'s', () => {
+    const out = compiled(only({ ...sold, measure: 'ordered' }));
+    expect(out.sql).toContain(
+      'WHERE (CAST(f."product_code" AS VARCHAR) IN (SELECT CAST(f."product_code" AS VARCHAR) '
+        + 'FROM (SELECT * FROM "order_lines" WHERE "order_date" >= DATE \'2025-07-01\' AND "order_date" < DATE \'2026-07-01\') AS f '
+        + 'GROUP BY f."product_code" HAVING SUM(f."amount") > 100))',
+    );
+    // The view itself still reads its own stream, and both tables are named.
+    expect(out.sql).toContain('GROUP BY f."branch_code"\n');
+    expect(out.tables).toEqual(['sales_lines', 'order_lines']);
+    expect(out.ruleWindows).toEqual([{ from: '2025-07-01', to: '2026-07-01' }]);
+  });
+
+  it('reads a snapshot measure of another stream on that stream\'s latest day', () => {
+    const { sql } = compiled({
+      stream: 'orders', measures: ['ordered'], group_by: 'product',
+      ...only({ dimension: 'product', measure: 'soh', cmp: '>', value: 0 }),
+    });
+    expect(sql).toContain('CAST(f."product_code" AS VARCHAR) IN (SELECT CAST(f."product_code" AS VARCHAR) FROM (SELECT *, ("sale_date" = (SELECT MAX("sale_date") FROM "sales_lines" ');
+    expect(sql).toContain(
+      'FROM (SELECT *, ("sale_date" = (SELECT MAX("sale_date") FROM "sales_lines" '
+        + 'WHERE "sale_date" >= DATE \'2026-11-01\' AND "sale_date" < DATE \'2026-12-01\')) AS "__lastw" FROM "sales_lines" '
+        + 'WHERE "sale_date" >= DATE \'2026-11-01\' AND "sale_date" < DATE \'2026-12-01\') AS f '
+        + 'GROUP BY f."product_code" HAVING SUM(f."qty") FILTER (WHERE f."__lastw") > 0)',
+    );
+  });
+
+  it('works in a custom view of two streams, each stage testing the members on the rule\'s own stream', () => {
+    const { sql } = compiled({
+      ...only(sold), mode: 'custom', group_by: 'product',
+      custom_columns: [{ key: 'now', point: { measure: 'sales' } }, { key: 'ord', point: { measure: 'ordered' } }],
+    });
+    // Once in the sales stage and once in the orders stage, and both read sales_lines.
+    expect(sql.split(
+      'IN (SELECT CAST(f."product_code" AS VARCHAR) FROM (SELECT * FROM "sales_lines" WHERE "sale_date" >= DATE \'2025-07-01\' AND "sale_date" < DATE \'2026-07-01\') AS f GROUP BY f."product_code" HAVING SUM(f."amount") > 100)',
+    )).toHaveLength(3);
+    expect(sql).toContain('FROM "order_lines"');
+  });
+
+  it('works in a custom view whose rule is on the other stream\'s measure', () => {
+    const { sql } = compiled({
+      ...only({ ...sold, measure: 'ordered' }), mode: 'custom', group_by: 'product',
+      custom_columns: [{ key: 'now', point: { measure: 'sales' } }, { key: 'ord', point: { measure: 'ordered' } }],
+    });
+    expect(sql).toContain('FROM (SELECT * FROM "order_lines" WHERE "order_date" >= DATE \'2025-07-01\' AND "order_date" < DATE \'2026-07-01\') AS f GROUP BY f."product_code" HAVING SUM(f."amount") > 100)');
+  });
+
+  it('works in stream mode', () => {
+    const { sql } = compiled({ ...only(sold), mode: 'stream', group_by: 'product', measures: ['sales', 'ordered'] });
+    expect(sql.split('GROUP BY f."product_code" HAVING SUM(f."amount") > 100)').length).toBeGreaterThanOrEqual(3);
+  });
+
+  // A member with no rows for a sum or count has a figure of 0, as Phocas reads it.
+  const FY_SALES = 'FROM (SELECT * FROM "sales_lines" WHERE "sale_date" >= DATE \'2025-07-01\' AND "sale_date" < DATE \'2026-07-01\') AS f';
+  const zeroPasses = (cmp: string, value: number, from: string) =>
+    `CAST(f."product_code" AS VARCHAR) IN (SELECT CAST("__mb"."code" AS VARCHAR) FROM "products" AS "__mb" `
+    + `LEFT JOIN (SELECT CAST(f."product_code" AS VARCHAR) AS "__m", SUM(f."amount") AS "__v" ${from} GROUP BY f."product_code") AS "__r" `
+    + `ON "__r"."__m" = CAST("__mb"."code" AS VARCHAR) WHERE COALESCE("__r"."__v", 0) ${cmp} ${value})`;
+
+  it('counts a member with no rows as 0 when 0 passes, listing the members from the dimension\'s table', () => {
+    const out = compiled(only({ ...sold, cmp: '<', value: 100 }));
+    expect(out.sql).toContain(`WHERE (${zeroPasses('<', 100, FY_SALES)})`);
+    expect(out.tables).toEqual(['sales_lines', 'products']);
+  });
+
+  it('keeps products with stock and no sales: stock over 0 and sales of 0', () => {
+    const { sql } = compiled({
+      stream: 'orders', measures: ['ordered'], group_by: 'product',
+      filters: { op: 'and', rules: [
+        { dimension: 'product', measure: 'soh', cmp: '>', value: 0 },
+        { ...sold, cmp: '=', value: 0 },
+      ] },
+    });
+    expect(sql).toContain(zeroPasses('=', 0, FY_SALES));
+    // 0 does not pass "over 0", so the stock rule still needs rows on the latest day.
+    expect(sql).toContain('GROUP BY f."product_code" HAVING SUM(f."qty") FILTER (WHERE f."__lastw") > 0)');
+  });
+
+  it('leaves a blank snapshot figure blank, so it passes nothing', () => {
+    const { sql } = compiled(only({ dimension: 'product', measure: 'soh', cmp: '<', value: 5 }));
+    expect(sql).toContain('GROUP BY f."product_code" HAVING SUM(f."qty") FILTER (WHERE f."__lastw") < 5)');
+    expect(sql).not.toContain('"__mb"');
+  });
+
+  it('counts a member with no rows as a count of 0', () => {
+    const { sql } = compiled(only({ ...sold, measure: 'lines', cmp: '<=', value: 2 }));
+    expect(sql).toContain('COUNT(*) AS "__v"');
+    expect(sql).toContain('WHERE COALESCE("__r"."__v", 0) <= 2)');
+  });
+
+  it('lists the members of a dimension with no table of its own from the table of the dimension it hangs off', () => {
+    const json = structuredClone(MODEL_JSON);
+    const checked = validateModel({ ...json, dimensions: [...json.dimensions, { key: 'brand', label: 'Brand', via: { dimension: 'product', column: 'brand' } }] });
+    if (!checked.ok) throw new Error(JSON.stringify(checked.problems));
+    const out = compileView(checked.model, { ...base, ...only({ ...sold, dimension: 'brand', cmp: '<', value: 100 }) } as ViewState, { today: TODAY });
+    if (!out.ok) throw new Error(`refused: ${out.reason}: ${out.detail}`);
+    expect(out.sql).toContain(
+      'CAST("d_product"."brand" AS VARCHAR) IN (SELECT CAST("__mb"."brand" AS VARCHAR) FROM "products" AS "__mb" '
+        + 'LEFT JOIN (SELECT CAST("d_product"."brand" AS VARCHAR) AS "__m", SUM(f."amount") AS "__v" ',
+    );
+    expect(out.sql).toContain('GROUP BY "d_product"."brand") AS "__r" ON "__r"."__m" = CAST("__mb"."brand" AS VARCHAR) WHERE COALESCE("__r"."__v", 0) < 100)');
+  });
+
+  it('refuses a rule 0 passes on a dimension with no table to list its members from', () => {
+    expect(refusal(only({ ...sold, dimension: 'branch', cmp: '<', value: 100 }))).toBe('dimension_has_no_table');
+    // A rule 0 fails needs no list, so it compiles as before.
+    expect(compiled(only({ ...sold, dimension: 'branch' })).sql).toContain('HAVING SUM(f."amount") > 100)');
+  });
+
+  it('is answered from rollups of both streams when each holds what it reads', () => {
+    const out = compileRollupView(fixtureModel(), { ...base, ...only({ ...sold, measure: 'ordered' }) } as ViewState, { today: TODAY });
+    if (!out.ok) throw new Error(`refused: ${out.reason}: ${out.detail}`);
+    expect(out.rollups).toEqual([
+      { stream: 'sales', rollup: 'by_product_branch', table: 'sales_month_product_branch' },
+      { stream: 'orders', rollup: 'by_product', table: 'orders_month_product' },
+    ]);
+    expect(out.sql).toContain('FROM (SELECT * FROM "orders_month_product" WHERE "month" >= DATE \'2025-07-01\' AND "month" < DATE \'2026-07-01\') AS f GROUP BY');
+    expect(out.sql).not.toContain('"order_lines"');
   });
 });
 
