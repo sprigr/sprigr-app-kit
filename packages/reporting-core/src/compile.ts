@@ -83,7 +83,14 @@ export interface ViewMeasureRule { measure: string; cmp: string; value: number; 
  * each read on its own stream over the same dates. A blank sum or count reads as 0; any other blank passes nothing.
  */
 export interface ViewMemberRule { dimension: string; measure: string; cmp: string; value?: number; against?: string; period?: PeriodSpec }
-export interface ViewFilterGroup { op: 'and' | 'or'; rules: Array<ViewDimensionRule | ViewMeasureRule | ViewMemberRule | ViewFilterGroup> }
+/**
+ * Keeps the fact rows whose member of `dimension` passes a test on `expression`, an arithmetic formula
+ * (`+ - * /`, numbers, parentheses) over the names in `points`. Each point is read for that member on its
+ * own measure's stream, over its own period (the view's when absent), through its own `where`. A member
+ * with no figure for some point, or a divide by zero, has no value and fails.
+ */
+export interface ViewMemberExpressionRule { dimension: string; cmp: string; value: number; expression: string; points: Record<string, ViewDataPoint> }
+export interface ViewFilterGroup { op: 'and' | 'or'; rules: Array<ViewDimensionRule | ViewMeasureRule | ViewMemberRule | ViewMemberExpressionRule | ViewFilterGroup> }
 export interface ViewSort { by: string; dir: 'asc' | 'desc' }
 /**
  * Matrix mode: the dimension whose members become columns. `limit` is how many to keep.
@@ -253,7 +260,7 @@ export interface CompiledView {
   buckets: PeriodBucket[];
   /** Inclusive `YYYY-MM` range the statement reads, for the query route's `months` argument. */
   months: { from: string; to: string };
-  /** The dates each member rule in the view's filters reads, when it has any. `months` covers them. */
+  /** The dates each member rule in the view's filters reads, one per point of an expression rule. `months` covers them. */
   ruleWindows?: PeriodWindow[];
   /**
    * Every table the statement reads, fact or rollup tables and dimension tables, in the order it
@@ -447,24 +454,37 @@ function onRollup(model: ReportingModel, streamKey: string, rollup: ModelRollup)
   };
 }
 
-type LeafRule = ViewDimensionRule | ViewMeasureRule | ViewMemberRule;
+type LeafRule = ViewDimensionRule | ViewMeasureRule | ViewMemberRule | ViewMemberExpressionRule;
 
-/** True for a rule that tests a member by a measure of its own: it names both a dimension and a measure. */
-function isMemberRule(rule: LeafRule): rule is ViewMemberRule {
-  return typeof rule === 'object' && rule !== null && 'measure' in rule && 'dimension' in rule;
+/** True for a rule that tests a member by figures of its own: it names a dimension and a measure or an expression. */
+function isMemberRule(rule: LeafRule): rule is ViewMemberRule | ViewMemberExpressionRule {
+  return typeof rule === 'object' && rule !== null && 'dimension' in rule && ('measure' in rule || 'expression' in rule);
+}
+
+function isExpressionRule(rule: ViewMemberRule | ViewMemberExpressionRule): rule is ViewMemberExpressionRule {
+  return 'expression' in rule;
+}
+
+/** The points of an expression rule, in the order they are written. */
+function pointsOf(rule: ViewMemberExpressionRule): Array<[string, ViewDataPoint]> {
+  const points = typeof rule.points === 'object' && rule.points !== null && !Array.isArray(rule.points) ? Object.entries(rule.points) : [];
+  return points.filter((entry): entry is [string, ViewDataPoint] => typeof entry[1] === 'object' && entry[1] !== null);
 }
 
 /** The dates a member rule reads: its own period, or the view's. */
-function memberWindow(model: ReportingModel, view: ViewState, ctx: CompileContext, rule: ViewMemberRule): PeriodWindow {
+function memberWindow(model: ReportingModel, view: ViewState, ctx: CompileContext, rule: { period?: PeriodSpec }): PeriodWindow {
   return resolvePeriod(rule.period ?? view.period, model.periods, ctx.today, { periodToDate: view.options?.period_to_date === true }).window;
 }
 
-/** The dates of every member rule in the view's filters, in the order the rules are written. */
+/** The dates of every member rule in the view's filters, in the order the rules and their points are written. */
 function memberWindows(model: ReportingModel, view: ViewState, ctx: CompileContext): PeriodWindow[] {
   const found: PeriodWindow[] = [];
   const walk = (rule: LeafRule | ViewFilterGroup): void => {
     if (isGroup(rule)) (Array.isArray(rule.rules) ? rule.rules : []).forEach(walk);
-    else if (isMemberRule(rule)) found.push(memberWindow(model, view, ctx, rule));
+    else if (isMemberRule(rule)) {
+      if (isExpressionRule(rule)) pointsOf(rule).forEach(([, point]) => found.push(memberWindow(model, view, ctx, point)));
+      else found.push(memberWindow(model, view, ctx, rule));
+    }
   };
   if (view.filters) walk(view.filters);
   return found;
@@ -506,7 +526,8 @@ function memberRuleStreams(model: ReportingModel, view: ViewState): string[] {
   const walk = (rule: LeafRule | ViewFilterGroup): void => {
     if (isGroup(rule)) (Array.isArray(rule.rules) ? rule.rules : []).forEach(walk);
     else if (isMemberRule(rule)) {
-      const sides = typeof rule.against === 'string' ? [rule.measure, rule.against] : [rule.measure];
+      const sides = isExpressionRule(rule) ? pointsOf(rule).map(([, point]) => point.measure)
+        : typeof rule.against === 'string' ? [rule.measure, rule.against] : [rule.measure];
       for (const side of sides) {
         const key = memberRuleStream(model, side, view.stream);
         if (!found.includes(key)) found.push(key);
@@ -783,7 +804,8 @@ function scopeOf(model: ReportingModel, view: ViewState, ctx: CompileContext, wi
     return fail('dimension_has_no_table', `"${dim.key}" has no table to list its members from`);
   };
   // One side of a member rule: each member's figure of `key` on that measure's own stream over `window`.
-  const memberSide = (rule: ViewMemberRule, key: string, window: PeriodWindow) => {
+  // With `where`, only the rows of that measure's stream that pass it are read.
+  const memberSide = (rule: { dimension: string }, key: string, window: PeriodWindow, where?: ViewDimensionRule) => {
     if (typeof key !== 'string' || !measureByKey.has(key)) fail('unknown_measure', `no measure "${String(key)}"`);
     const on = model.streams.find((s) => s.key === memberRuleStream(model, key, stream.key)) ?? stream;
     const own = new Map<string, string>();
@@ -791,11 +813,57 @@ function scopeOf(model: ReportingModel, view: ViewState, ctx: CompileContext, wi
     const uses = new Set<'snapshot'>();
     const reads: MeasureSource = { stream: on, measureByKey, parsed: new Map(), countAll: 'COUNT(*)', days: daysBetween(window.from, window.to), uses };
     const figure = measureOver(reads, key, null);
+    const resolveOn = (dimKey: string, property: string): string => {
+      const code = codeOf(dimKey, 0, own, on);
+      if (property === 'code') return code;
+      const dim = dimension(dimKey);
+      return `${join(dim, code, own)}.${q(columnOf(dim, property))}`;
+    };
+    const kept = where === undefined ? '' : `WHERE ${dimensionRuleSql(where, resolveOn)} `;
     const from = [`FROM ${factOver(on, window, uses.has('snapshot'))}`, ...own.values()].join(' ');
     const measure = measureByKey.get(key);
     // A sum or count over no rows reads as 0, as Phocas reads it; any other blank stays blank and passes nothing.
     const blankIsZero = measure !== undefined && !isFormulaMeasure(measure) && !measure.snapshot && (measure.agg === 'sum' || measure.agg === 'count');
-    return { member, figure, from, blankIsZero, figures: `SELECT CAST(${member} AS VARCHAR) AS "__m", ${figure} AS "__v" ${from} GROUP BY ${member}` };
+    return { member, figure, from, blankIsZero, figures: `SELECT CAST(${member} AS VARCHAR) AS "__m", ${figure} AS "__v" ${from} ${kept}GROUP BY ${member}` };
+  };
+  // An expression rule: each point's figures, matched on the member, and the expression worked out from them.
+  // The joins are inner, so a member missing from any point has no value and fails, as does a divide by zero.
+  const expressionLeaf = (rule: ViewMemberExpressionRule, outer: string): string => {
+    const unsupported = (detail: string): never => fail('measure_filter_unsupported', detail);
+    if ('measure' in rule || 'against' in rule) unsupported('an expression rule names its measures in its points');
+    if (!(MEASURE_CMPS as readonly string[]).includes(rule.cmp)) unsupported(`"${String(rule.cmp)}" is not a comparison`);
+    const value = sqlNumber(rule.value);
+    const points = pointsOf(rule);
+    if (points.length === 0) unsupported('an expression rule needs at least one point');
+    let node: FormulaNode;
+    try {
+      node = parseFormula(rule.expression);
+    } catch (err) {
+      return unsupported(`the expression does not parse: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    const alias = new Map(points.map(([name], i) => [name, `"__p${i + 1}"`]));
+    // Arithmetic over the points only: no functions, and no comparison inside the expression.
+    const check = (n: FormulaNode): void => {
+      if (n.t === 'num') return;
+      if (n.t === 'ref') {
+        if (!alias.has(n.key)) unsupported(`the expression names "${n.key}", which is not one of its points`);
+        return;
+      }
+      if (n.t === 'neg') return check(n.x);
+      if (n.t === 'bin' && ['+', '-', '*', '/'].includes(n.op)) { check(n.l); check(n.r); return; }
+      unsupported('an expression rule takes + - * / over its points and numbers only');
+    };
+    check(node);
+    const used = new Set(formulaRefs(node));
+    const unused = points.find(([name]) => !used.has(name));
+    if (unused) unsupported(`the point "${unused[0]}" is not in the expression`);
+    const reads = points.map(([name, point], i) => {
+      const side = memberSide(rule, point.measure, memberWindow(model, view, ctx, point), point.where);
+      const read = `(${side.figures}) AS ${alias.get(name)}`;
+      return i === 0 ? read : `JOIN ${read} ON ${alias.get(name)}."__m" = "__p1"."__m"`;
+    });
+    const test = emitFormulaSql(node, { measure: (key) => `${alias.get(key)}."__v"` });
+    return `CAST(${outer} AS VARCHAR) IN (SELECT "__p1"."__m" FROM ${reads.join(' ')} WHERE ${test} ${rule.cmp} ${value})`;
   };
   const memberLeaf = (rule: ViewMemberRule, outer: string): string => {
     if (!(MEASURE_CMPS as readonly string[]).includes(rule.cmp)) fail('measure_filter_unsupported', `"${String(rule.cmp)}" is not a comparison`);
@@ -828,7 +896,9 @@ function scopeOf(model: ReportingModel, view: ViewState, ctx: CompileContext, wi
     return listedFrom((m) => `LEFT JOIN (${left.figures}) AS "__r" ON "__r"."__m" = ${m}`, `COALESCE("__r"."__v", 0) ${rule.cmp} ${value}`);
   };
   const dimensionLeafWith = (resolve: (dimKey: string, property: string) => string) => (rule: LeafRule): string => {
-    if (isMemberRule(rule)) return memberLeaf(rule, resolve(rule.dimension, 'code'));
+    if (isMemberRule(rule)) {
+      return isExpressionRule(rule) ? expressionLeaf(rule, resolve(rule.dimension, 'code')) : memberLeaf(rule, resolve(rule.dimension, 'code'));
+    }
     if ('measure' in rule) fail('measure_filter_unsupported', 'a measure rule cannot sit in a group of dimension rules');
     return dimensionRuleSql(rule, resolve, terms);
   };
