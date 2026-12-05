@@ -361,11 +361,40 @@ describe('compileView, variance mode', () => {
     expect(out.months).toEqual({ from: '2025-11', to: '2026-11' });
   });
 
+  it('compares with the same weekdays 52 weeks earlier when shifted by 364 days', () => {
+    const out = compiled({ ...view, compare: { shift: { days: -364 } } });
+    expect(out.comparison).toEqual({ from: '2025-11-02', to: '2025-12-02' });
+    expect(out.sql).toContain(`(${now}) AS "__cur", ("sale_date" >= DATE '2025-11-02' AND "sale_date" < DATE '2025-12-02') AS "__prev"`);
+    expect(out.columns.find((c) => c.name === 'prev__sales')).toMatchObject({
+      label: 'Sales Comparison', part: 'previous', period: { from: '2025-11-02', to: '2025-12-02', days: 30 },
+    });
+  });
+
+  it('compares with a shorter window of a saved length ending just before the period', () => {
+    const out = compiled({ ...view, compare: { shift: { days: -29, length_days: 29 } } });
+    expect(out.comparison).toEqual({ from: '2026-10-03', to: '2026-11-01' });
+    expect(out.columns.find((c) => c.name === 'prev__sales')).toMatchObject({ period: { from: '2026-10-03', to: '2026-11-01', days: 29 } });
+  });
+
+  it('keeps a shifted comparison with the period when the period moves (10 days against the 9 before)', () => {
+    const out = compiled({ ...view, period: { custom: { from: '2026-10-01', to: '2026-10-10' } }, compare: { shift: { days: -9, length_days: 9 } } });
+    expect(out.window).toEqual({ from: '2026-10-01', to: '2026-10-11' });
+    expect(out.comparison).toEqual({ from: '2026-09-22', to: '2026-10-01' });
+    expect(out.months).toEqual({ from: '2026-09', to: '2026-10' });
+  });
+
   it.each([
     [{ compare: {} }, 'option_unsupported'],
     [{ compare: { period: 'last year' } }, 'option_unsupported'],
     [{ compare: { period: { named: 'nope' } } }, 'unknown_period'],
     [{ compare: { period: { custom: { from: '2025-02-30', to: '2025-03-01' } } } }, 'bad_date'],
+    [{ compare: { shift: {} } }, 'option_unsupported'],
+    [{ compare: { shift: { days: 1.5 } } }, 'option_unsupported'],
+    [{ compare: { shift: { days: '-364' } } }, 'option_unsupported'],
+    [{ compare: { shift: { days: -1e9 } } }, 'option_unsupported'],
+    [{ compare: { shift: { days: -9, length_days: 0 } } }, 'option_unsupported'],
+    [{ compare: { shift: { days: -9, length_days: 2.5 } } }, 'option_unsupported'],
+    [{ compare: { shift: { days: -364 }, period: { preset: 'current_month' } } }, 'option_unsupported'],
   ])('refuses the comparison %j with %s', (change, reason) => {
     expect(refusal({ ...view, ...change })).toBe(reason);
   });
