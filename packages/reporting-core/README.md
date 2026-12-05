@@ -23,7 +23,7 @@ run(out.sql, { params: out.params, months: out.months });
 - The compiler never decides who may see a column or a row. It runs against the tables the caller's role holds.
 - Tables and columns come from the model and must be plain names.
 - A value a person types (a selection, the keyword) is never statement text. The statement holds a `?` for each and `params` holds the values as strings, in the order the statement reads them. Send both to an engine that binds values. `inlineParams(sql, params)` writes them in as escaped literals for an engine or route that takes none; the route then refuses a value that holds `--` or looks like a file or web location.
-- The length check counts the statement with its values written in, so it fits either way it is sent.
+- The length check limits the statement (a `?` per value) and the values beside it apart, as the route does: 24,000 characters each by default (`maxSqlChars`). A caller that writes the values in with `inlineParams` passes `inlineValues: true`, and the statement is then counted with them written in.
 - A table cannot be named `g`, `r`, `v`, `a`, `sm`, `rw`, `cl`, or `s` and a number, in any case. The compiler gives the stages of its statement those names, and DuckDB would read the stage in place of the table. `validateModel` refuses such a model.
 - Every stage of the statement opens as `name AS (`, with nothing between. The route reads any other opening for a table and refuses the statement.
 - A table or column cannot be named for a word the route refuses, such as `set`, `use`, `load`, `copy`, `update` or `delete`, in any case. The route refuses the word even inside a quoted name. `validateModel` refuses such a model with `reserved_name`.

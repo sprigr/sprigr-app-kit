@@ -33,6 +33,8 @@ import { shownColumns, withCalculations, type ViewCalculation, type ViewNumberFo
 
 /** The query route refuses longer SQL (`ANALYTICS_QUERY_MAX_SQL_CHARS` in sprigr-team). */
 export const ROUTE_MAX_SQL_CHARS = 24_000;
+/** The query route's limit on the values sent beside the statement, summed (`ANALYTICS_QUERY_MAX_PARAMS_CHARS`). */
+export const ROUTE_MAX_PARAMS_CHARS = 24_000;
 /** The query route's row cap (`ANALYTICS_QUERY_MAX_ROWS` in sprigr-team). */
 export const ROUTE_MAX_ROWS = 2_000;
 export const DEFAULT_PAGE_ROWS = 200;
@@ -186,8 +188,13 @@ export interface ViewState {
 export interface CompileContext {
   /** Today in the tenant's time zone, `YYYY-MM-DD`. */
   today: string;
-  /** Refuse SQL longer than this. The route's limit by default; pass `Infinity` for the browser engine. */
+  /**
+   * Refuse SQL longer than this, and values longer than this in all. The route's limit by default;
+   * pass `Infinity` for the browser engine. The statement is counted with a `?` per value.
+   */
   maxSqlChars?: number;
+  /** The caller writes the values into the statement (`inlineParams`), so its length counts them. */
+  inlineValues?: boolean;
   /** The most rows a result may hold, total row included. */
   maxRows?: number;
   /**
@@ -859,10 +866,22 @@ function pageOf(view: ViewState, ctx: CompileContext, reserved: number): { limit
 
 function checkLength(sql: string, ctx: CompileContext): void {
   const maxSqlChars = ctx.maxSqlChars ?? ROUTE_MAX_SQL_CHARS;
-  // Counted with the values written in, so the statement fits whichever way the caller sends it.
-  const length = writtenLength(sql);
-  if (length > maxSqlChars) {
-    fail('sql_too_long', `the statement is ${length} characters, the limit is ${maxSqlChars}; use fewer periods, measures or selected values`);
+  if (ctx.inlineValues) {
+    const length = writtenLength(sql);
+    if (length > maxSqlChars) {
+      fail('sql_too_long', `the statement is ${length} characters with its values written in, the limit is ${maxSqlChars}; use fewer periods, measures or selected values`);
+    }
+    return;
+  }
+  // The route limits the statement and the values sent beside it apart, so they are counted apart.
+  const bound = bindValues(sql);
+  if (bound.sql.length > maxSqlChars) {
+    fail('sql_too_long', `the statement is ${bound.sql.length} characters, the limit is ${maxSqlChars}; use fewer periods or measures`);
+  }
+  const maxParamsChars = ctx.maxSqlChars ?? ROUTE_MAX_PARAMS_CHARS;
+  const valueChars = bound.params.reduce((sum, value) => sum + value.length, 0);
+  if (valueChars > maxParamsChars) {
+    fail('sql_too_long', `the selected values are ${valueChars} characters in all, the limit is ${maxParamsChars}; select fewer values`);
   }
 }
 
