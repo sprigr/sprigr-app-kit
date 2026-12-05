@@ -345,16 +345,17 @@ Any tool that writes upstream answers a failure in one of five shapes, so the ag
 
 Guard every write action with the write key (above). The latch stores a returned result and releases the key only on an error `releaseOnError` accepts, so the app decides which answers free it:
 
-- Ok, applied unconfirmed, partially applied and unknown are stored. A same-key repeat returns the stored answer with `idempotent_replay: true` and sends nothing.
+- Ok, applied unconfirmed, partially applied and unknown are returned, so the latch stores them (state `done`). A same-key repeat gets `{ status: 'replayed', result }` and sends nothing. The latch adds no flag, and `idempotentToolResult` passes the stored answer through unchanged: the app adds `idempotent_replay: true` itself when `outcome.status === 'replayed'`.
 - Only not sent and refused release the key: throw them as an error `releaseOnError` accepts, and return the carried answer from the `catch`.
-- An unexpected error after the request that writes went out is stored as unknown, never released.
+- An unexpected error after the request that writes went out must not be released (`releaseOnError` returns false). The latch marks the claim `interrupted`; it is not stored as an answer.
+- The stale-claim rule: a claim that is `interrupted`, or still `running` after `staleRunningSec` (120 s by default), answers the next same-key call once with the latch's own `write_outcome_unknown` refusal, and the claim turns `unknown`. The identical call after that takes the claim over and runs the write again. The latch's hint says so ("an identical retry will run the write again").
 - If the key store itself fails before the write starts, answer not sent with reason `write_key_unavailable`. If it fails after, the write's own answer stands.
 
 A write that goes through the approval gate reaches the app with no key today (sprigr-team#16108). There the result flags and the error text are the only guard.
 
 ### The hint on an unknown
 
-With a write key, every `write_outcome_unknown`, the first answer and each replay, says: read the destination; if the write is not there, tell the person it did not go through, and a send in their next message will post. Never tell the agent to retry now, resend or reword: a resend in the same turn carries the same key and only replays. Without a key, the hint says to check first and send again only if the write is not there, because a resend does write.
+With a write key, an unknown the app returned is stored, so the first answer and each replay carry the same hint: read the destination; if the write is not there, tell the person it did not go through, and a send in their next message will post. Never tell the agent to retry now, resend or reword: a resend in the same turn carries the same key and only replays that stored answer. The exception is the latch's own refuse-once `write_outcome_unknown` under the stale-claim rule: nothing is stored there, and the next identical call runs the write, so its hint says to read back first and send only if the write is not there. Without a key, the hint says to check first and send again only if the write is not there, because a resend does write.
 
 ## The lint
 
