@@ -29,7 +29,21 @@ export interface ModelStream {
   columns: ModelStreamColumn[];
   /** Tables that hold this stream already added up by month. A view one of them covers can be answered from it. */
   rollups: ModelRollup[];
+  /**
+   * Rows of the table the stream leaves out, in the shape a view's dimension filter takes. Every read of
+   * the stream keeps only the rows that pass, so the figures leave out those rows wherever they are read.
+   */
+  where?: StreamFilter;
 }
+
+/** Keeps the rows whose code, or `property`, of a dimension passes, as a view's dimension rule does. */
+export interface StreamFilterRule { dimension: string; property?: string; cmp: StreamFilterCmp; values: string[] }
+export interface StreamFilterGroup { op: 'and' | 'or'; rules: StreamFilter[] }
+export type StreamFilter = StreamFilterRule | StreamFilterGroup;
+export const STREAM_FILTER_CMPS = ['in', 'not_in', 'contains', 'not_contains'] as const;
+export type StreamFilterCmp = (typeof STREAM_FILTER_CMPS)[number];
+/** How deep a stream filter's groups may nest, as a view's filters may. */
+export const MAX_STREAM_FILTER_DEPTH = 3;
 
 /**
  * One rollup of a stream: its figures added up by month and by some of the stream's dimensions.
@@ -104,7 +118,7 @@ export const MODEL_PROBLEMS = [
   'dimension_cycle', 'measure_shape', 'unknown_agg', 'unknown_format', 'formula_invalid', 'formula_unknown_measure',
   'formula_cycle', 'bad_fiscal_month', 'bad_week_start', 'bad_date', 'period_range_inverted',
   'rollup_dimension_not_on_stream', 'rollup_measure_unknown', 'rollup_measure_not_additive',
-  'reserved_table_name', 'reserved_name',
+  'reserved_table_name', 'reserved_name', 'stream_filter_invalid', 'stream_filter_not_on_stream',
 ] as const;
 export type ModelProblemReason = (typeof MODEL_PROBLEMS)[number];
 
@@ -216,6 +230,47 @@ export function validateModel(input: unknown): ModelValidation {
     }
   });
 
+  /** True when a stream with these keys reads `dimKey`: it holds the code, or a dimension it holds is the parent of one that does. */
+  const onStream = (dimKey: string, keys: Record<string, string>, depth = 0): boolean => {
+    if (has(keys, dimKey)) return true;
+    const via = dimByKey.get(dimKey)?.via;
+    return via !== undefined && depth < 20 && onStream(via.dimension, keys, depth + 1);
+  };
+  /** A stream's filter, checked as a view's dimension filter is when it runs; null when it is refused. */
+  const streamFilter = (raw: unknown, path: string, depth: number, keys: Record<string, string>): StreamFilter | null => {
+    const invalid = (detail: string): null => { bad('stream_filter_invalid', path, detail); return null; };
+    if (!isRec(raw)) return invalid('a stream filter is a rule or a group of rules');
+    if (raw.rules !== undefined || raw.op !== undefined) {
+      if (depth > MAX_STREAM_FILTER_DEPTH) return invalid(`groups nest deeper than ${MAX_STREAM_FILTER_DEPTH} levels`);
+      const op = raw.op;
+      if (op !== 'and' && op !== 'or') return invalid('a group needs op "and" or "or"');
+      const rules = list(raw.rules);
+      if (rules.length === 0) return invalid('a group has no rules');
+      const kept = rules.map((rule, i) => streamFilter(rule, `${path}.rules[${i}]`, depth + 1, keys));
+      return kept.every((r): r is StreamFilter => r !== null) ? { op, rules: kept } : null;
+    }
+    if (raw.measure !== undefined) return invalid('a stream filter tests dimensions, not measures');
+    if (typeof raw.dimension !== 'string') return invalid('a rule names a dimension');
+    const dim = dimByKey.get(raw.dimension);
+    if (!dim) { bad('unknown_dimension', path, `no dimension "${raw.dimension}"`); return null; }
+    if (!onStream(dim.key, keys)) { bad('stream_filter_not_on_stream', path, `the stream has no "${dim.key}", directly or through a parent`); return null; }
+    const property = raw.property === undefined || raw.property === 'code' ? undefined : raw.property;
+    if (property !== undefined) {
+      const known = (property === 'name' && dim.name !== undefined) || dim.properties.some((p) => p.key === property);
+      if (!known) return invalid(`"${dim.key}" has no property "${String(property)}"`);
+    }
+    if (!(STREAM_FILTER_CMPS as readonly unknown[]).includes(raw.cmp)) return invalid(`cmp must be one of ${STREAM_FILTER_CMPS.join(', ')}`);
+    const cmp = raw.cmp as StreamFilterCmp;
+    const values = list(raw.values);
+    if (values.length === 0) return invalid('a rule needs at least one value');
+    if (!values.every((v) => typeof v === 'string' || typeof v === 'number')) return invalid('a value is text or a number');
+    const texts = values.map(String);
+    if ((cmp === 'contains' || cmp === 'not_contains') && texts.some((t) => t === '' || t.length > 200)) {
+      return invalid('a text to look for is 1 to 200 characters');
+    }
+    return { dimension: dim.key, ...(typeof property === 'string' ? { property } : {}), cmp, values: texts };
+  };
+
   const streams: ModelStream[] = [];
   const streamKeys = new Set<string>();
   list(input.streams).forEach((raw, i) => {
@@ -266,7 +321,12 @@ export function validateModel(input: unknown): ModelValidation {
       });
       rollups.push({ key: rk, table: rollupTable, date: rollupDate, dimension_keys: kept, measure_columns });
     });
-    streams.push({ key: k, label: label(raw.label, k), table, date, dimension_keys, columns, rollups });
+    const stream: ModelStream = { key: k, label: label(raw.label, k), table, date, dimension_keys, columns, rollups };
+    if (raw.where !== undefined && raw.where !== null) {
+      const where = streamFilter(raw.where, `${path}.where`, 0, dimension_keys);
+      if (where !== null) stream.where = where;
+    }
+    streams.push(stream);
   });
   if (streams.length === 0 && problems.length === 0) bad('no_streams', 'streams', 'a model needs at least one stream');
   const defaultStream = streams[0]?.key;

@@ -30,6 +30,19 @@ run(out.sql, { params: out.params, months: out.months });
 - A dimension's lookup table must hold one row per code, or sums multiply.
 - "Today" is passed in, in the tenant's time zone.
 
+## A stream's own filter
+
+A stream can leave rows of its table out of every figure read from it:
+
+```json
+{ "key": "orders", "table": "order_lines", "date": "order_date", "dimension_keys": { "item": "item_code" },
+  "where": { "dimension": "item", "cmp": "not_in", "values": ["X1", "X2"] } }
+```
+
+`where` takes the shape of a view's dimension filter: a rule (`dimension`, optional `property`, `cmp` of `in`, `not_in`, `contains` or `not_contains`, `values`) or a group (`op` of `and` or `or`, `rules`), nested at most three deep. It works as that filter does: a row with no value passes the two "not" rules, and a dimension can be reached through a parent. `validateModel` refuses a `where` whose dimension the stream does not reach, with `stream_filter_not_on_stream`, and a bad shape, comparison, property or value list with `stream_filter_invalid`, each with its path.
+
+Every read of the stream goes through the filter: fact rows, the latest day a snapshot is read on, a member rule's own pass, a transaction list, and each window and stream of a view. A member list under `activity` drops the members the filter leaves out when the member's table can answer it. A rollup is read only when it keeps every dimension the filter names, and it is filtered the same way. `streams_filtered` in the result names each stream the statement read through its filter, so a reader can say the figures leave rows out.
+
 ## Rollups
 
 The fact table is too big to hand to a browser; a rollup of it by month is not. A stream lists its rollups in the model:
@@ -46,7 +59,8 @@ The fact table is too big to hand to a browser; a rollup of it by month is not. 
 
 - a stream the view reads has no rollup holding every dimension and measure the view needs (a dimension reached through a parent needs the parent, and a formula needs every measure it reads);
 - a window or period of the view does not start and end on the first of a month, such as a period to date, a week or a custom range of days;
-- the view is a transaction list or reads a snapshot measure.
+- the view is a transaction list or reads a snapshot measure;
+- a stream's `where` names a dimension the rollup does not keep, directly or through a parent.
 
 Of the rollups that can answer, the one with the fewest dimensions is read, then the first listed. A view that does not compile at all refuses with its own reason. The statement still joins the dimension tables for names, properties and parent dimensions, so the caller loads those beside the rollup. `tables` in the result lists every table the statement reads, rollups and dimension tables alike, in the order it first reads them.
 
