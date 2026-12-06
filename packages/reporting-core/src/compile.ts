@@ -81,8 +81,10 @@ export interface ViewMeasureRule { measure: string; cmp: string; value: number; 
  * view's stream in those dates, whatever else the view filters on. It sits where a dimension rule can.
  * With `against` in place of `value`, the member's `measure` is compared with its figure of another measure,
  * each read on its own stream over the same dates. A blank sum or count reads as 0; any other blank passes nothing.
+ * With `where`, the figure is read only from the rows of the measure's stream that pass it, such as one branch;
+ * a member with no such rows has a blank figure, read as above. `where` goes with `value`, not with `against`.
  */
-export interface ViewMemberRule { dimension: string; measure: string; cmp: string; value?: number; against?: string; period?: PeriodSpec }
+export interface ViewMemberRule { dimension: string; measure: string; cmp: string; value?: number; against?: string; period?: PeriodSpec; where?: ViewDimensionRule }
 /**
  * Keeps the fact rows whose member of `dimension` passes a test on `expression`, an arithmetic formula
  * (`+ - * /`, numbers, parentheses) over the names in `points`. Each point is read for that member on its
@@ -824,7 +826,7 @@ function scopeOf(model: ReportingModel, view: ViewState, ctx: CompileContext, wi
     const measure = measureByKey.get(key);
     // A sum or count over no rows reads as 0, as Phocas reads it; any other blank stays blank and passes nothing.
     const blankIsZero = measure !== undefined && !isFormulaMeasure(measure) && !measure.snapshot && (measure.agg === 'sum' || measure.agg === 'count');
-    return { member, figure, from, blankIsZero, figures: `SELECT CAST(${member} AS VARCHAR) AS "__m", ${figure} AS "__v" ${from} ${kept}GROUP BY ${member}` };
+    return { member, figure, from, kept, blankIsZero, figures: `SELECT CAST(${member} AS VARCHAR) AS "__m", ${figure} AS "__v" ${from} ${kept}GROUP BY ${member}` };
   };
   // An expression rule: each point's figures, matched on the member, and the expression worked out from them.
   // The joins are inner, so a member missing from any point has no value and fails, as does a divide by zero.
@@ -868,8 +870,9 @@ function scopeOf(model: ReportingModel, view: ViewState, ctx: CompileContext, wi
   const memberLeaf = (rule: ViewMemberRule, outer: string): string => {
     if (!(MEASURE_CMPS as readonly string[]).includes(rule.cmp)) fail('measure_filter_unsupported', `"${String(rule.cmp)}" is not a comparison`);
     if (rule.against !== undefined && rule.value !== undefined) fail('measure_filter_unsupported', 'a member rule compares with a value or with another measure, not both');
+    if (rule.where !== undefined && rule.against !== undefined) fail('measure_filter_unsupported', 'a member rule limited by where compares with a value, not with another measure');
     const window = memberWindow(model, view, ctx, rule);
-    const left = memberSide(rule, rule.measure, window);
+    const left = memberSide(rule, rule.measure, window, rule.where);
     // The members that pass when no side has rows are listed from a table, as the fact rows cannot name them.
     const listedFrom = (joins: (listed: string) => string, test: string): string => {
       const source = memberSource(dimension(rule.dimension));
@@ -891,7 +894,7 @@ function scopeOf(model: ReportingModel, view: ViewState, ctx: CompileContext, wi
     }
     const value = sqlNumber(rule.value as number);
     if (!(left.blankIsZero && zeroPasses(rule.cmp, rule.value as number))) {
-      return `CAST(${outer} AS VARCHAR) IN (SELECT CAST(${left.member} AS VARCHAR) ${left.from} GROUP BY ${left.member} HAVING ${left.figure} ${rule.cmp} ${value})`;
+      return `CAST(${outer} AS VARCHAR) IN (SELECT CAST(${left.member} AS VARCHAR) ${left.from} ${left.kept}GROUP BY ${left.member} HAVING ${left.figure} ${rule.cmp} ${value})`;
     }
     return listedFrom((m) => `LEFT JOIN (${left.figures}) AS "__r" ON "__r"."__m" = ${m}`, `COALESCE("__r"."__v", 0) ${rule.cmp} ${value}`);
   };
