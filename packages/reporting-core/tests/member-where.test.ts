@@ -40,6 +40,14 @@ describe('compileView, a member rule on a figure limited by where', () => {
     );
   });
 
+  // A product with no sales row anywhere is in no figure at all, so only a list from its own table can name it.
+  it('passes = 0 for a member with no row anywhere in the stream, listing members from the dimension\'s table', () => {
+    const { sql } = compiled(only(noneAtB1));
+    expect(sql).toContain('IN (SELECT CAST("__mb"."code" AS VARCHAR) FROM "products" AS "__mb" LEFT JOIN (');
+    expect(sql).not.toContain(`IN (SELECT CAST(f."product_code" AS VARCHAR) ${SALES_NOV}`);
+    expect(refusal(only({ ...noneAtB1, dimension: 'branch', where: { dimension: 'product', cmp: 'in', values: ['P1'] } }))).toBe('dimension_has_no_table');
+  });
+
   it('joins what where needs on the measure\'s own stream', () => {
     const { sql } = compiled(only({ ...noneAtB1, cmp: '>', value: 100, where: { dimension: 'department', cmp: 'in', values: ['D1'] } }));
     expect(sql).toContain(
