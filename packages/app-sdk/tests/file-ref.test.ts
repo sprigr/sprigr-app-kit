@@ -258,6 +258,42 @@ describe('readFileRef', () => {
     stubFetch(() => new Response('no', { status: 401 }));
     await expect(readFileRef(env, { file_url: link }, { maxBytes: 1024 })).rejects.toMatchObject({ code: 'read_failed', message: expect.stringMatching(/HTTP 401/) });
   });
+
+  // A 404 comes after the proxy accepted the signature, so it means no object at
+  // that key, never expiry; naming the key shows a cut or wrong one (#392).
+  describe('a 404 names the key with no file, not expiry (#392)', () => {
+    const message = async (p: Promise<unknown>): Promise<string> => {
+      const err = await p.then(() => null, (e: unknown) => e);
+      expect(err).toBeInstanceOf(FileRefError);
+      expect((err as FileRefError).code).toBe('not_found');
+      return (err as FileRefError).message;
+    };
+
+    it('a company link names its key without the company segment', async () => {
+      const cut = `https://files.sprigr.com/${COMPANY}/agents/a/files/30.11.26%20Weekly%20Wrap%20Up%20(Buying?token=t&expires=9`;
+      stubFetch(() => new Response('File not found', { status: 404 }));
+      const msg = await message(readFileRef(env, { file_url: cut }, { maxBytes: 1024, label: 'attachments[0]' }));
+      expect(msg).toContain('"agents/a/files/30.11.26 Weekly Wrap Up (Buying"');
+      expect(msg).not.toContain(COMPANY);
+      expect(msg).not.toMatch(/expired/i);
+    });
+
+    it('another install\'s link names its whole decoded path', async () => {
+      const other = 'https://files.sprigr.com/_apps/inst_other/exports/q3%20report.pdf?token=t&expires=9';
+      stubFetch(() => new Response('File not found', { status: 404 }));
+      const msg = await message(readFileRef(env, { file_url: other }, { maxBytes: 1024 }));
+      expect(msg).toContain('"_apps/inst_other/exports/q3 report.pdf"');
+      expect(msg).not.toMatch(/expired/i);
+    });
+
+    it('a stored key names the key the tool was given', async () => {
+      stubFetch(() => new Response('File not found', { status: 404 }));
+      const url = vi.fn(async () => ({ ok: true, url: 'https://files.sprigr.com/_apps/inst_abc123/images/cap.png?token=m' }));
+      const msg = await message(readFileRef({ ...env, SPRIGR: { files: { url } } }, { file_key: 'images/cap.png' }, { maxBytes: 1024 }));
+      expect(msg).toContain('"images/cap.png"');
+      expect(msg).not.toMatch(/expired/i);
+    });
+  });
 });
 
 describe('openFileRef', () => {
