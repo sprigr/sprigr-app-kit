@@ -425,6 +425,8 @@ export function compileRollupView(model: ReportingModel, view: ViewState, ctx: C
   // A member rule on another stream's measure reads that stream too, so it needs a rollup of its own.
   const keys = [...new Set([...(plain.streams ?? [view.stream]), ...memberRuleStreams(model, view)])];
   for (const key of keys) {
+    // A rollup holds no month-end history, so a stream that has one is always read from its rows.
+    if (model.streams.find((s) => s.key === key)?.history) return none(`"${key}" has month-end history, which no rollup holds`);
     const listed = model.streams.find((s) => s.key === key)?.rollups ?? [];
     const smallestFirst = [...listed].sort((a, b) => Object.keys(a.dimension_keys).length - Object.keys(b.dimension_keys).length);
     // Each stream is grouped on its own, so a rollup that answers with the other streams left as they are answers with them rolled too.
@@ -628,13 +630,9 @@ function filteredAlias(stream: ModelStream): string {
 }
 
 /**
- * What a statement reads a stream's rows from: its table, or with a `where` only the rows that pass, as a view's
- * dimension filter keeps them. Every read of a stream goes through here, so none can skip the filter. A
- * dimension the filter names that the table does not hold refuses, so a rollup that dropped it is never read.
- */
-/**
  * The stream's table, and its history's month-end rows below it for the months that end before the table's
- * first day, each dated to its month's last day so a window picks it as it would a daily snapshot.
+ * first day, each dated to its month's last day so a window picks it as it would a daily snapshot. While the
+ * table is still empty every history month is read.
  */
 function rowsOf(stream: ReadableStream): string {
   const h = stream.history;
@@ -647,9 +645,14 @@ function rowsOf(stream: ReadableStream): string {
     ...Object.entries(h.columns).map(([to, col]) => `${row}.${q(col)} AS ${q(to)}`),
   ];
   return `(SELECT * FROM ${q(stream.table)} UNION ALL BY NAME SELECT ${picks.join(', ')} FROM ${q(h.table)} AS ${row} `
-    + `WHERE ${monthEnd} < (SELECT MIN(${q(stream.date)}) FROM ${q(stream.table)}))`;
+    + `WHERE ${monthEnd} < COALESCE((SELECT MIN(${q(stream.date)}) FROM ${q(stream.table)}), DATE '9999-12-31'))`;
 }
 
+/**
+ * What a statement reads a stream's rows from: its table, or with a `where` only the rows that pass, as a view's
+ * dimension filter keeps them. Every read of a stream goes through here, so none can skip the filter. A
+ * dimension the filter names that the table does not hold refuses, so a rollup that dropped it is never read.
+ */
 function sourceOf(stream: ReadableStream): string {
   if (!stream.where) return stream.history ? `${rowsOf(stream)} AS ${q(`h__${stream.key}`)}` : q(stream.table);
   const dims = stream[DIMENSIONS] ?? fail('unknown_dimension', `stream "${stream.key}" was read without its model`);

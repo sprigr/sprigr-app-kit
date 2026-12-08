@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { compileView, inlineParams, validateModel, type CompiledView, type ReportingModel, type ViewState } from '../src';
+import { compileRollupView, compileView, inlineParams, validateModel, type CompiledView, type ReportingModel, type ViewState } from '../src';
 import { MODEL_JSON } from './fixture';
 
 const TODAY = '2026-11-21';
@@ -46,7 +46,7 @@ function compiled(view: ViewState = june2025, m = model()): CompiledView {
 const STOCK_SOURCE = '(SELECT * FROM "stock_daily" UNION ALL BY NAME '
   + 'SELECT CAST(last_day("__h"."month_start") AS TIMESTAMP) AS "snap_date", "__h"."product_code" AS "product_code", "__h"."store_code" AS "branch_code", '
   + '"__h"."units" AS "on_hand", "__h"."value" AS "stock_value" FROM "stock_month_end" AS "__h" '
-  + 'WHERE last_day("__h"."month_start") < (SELECT MIN("snap_date") FROM "stock_daily")) AS "h__stock"';
+  + 'WHERE last_day("__h"."month_start") < COALESCE((SELECT MIN("snap_date") FROM "stock_daily"), DATE \'9999-12-31\')) AS "h__stock"';
 
 describe('validateModel, a stream history', () => {
   it('keeps the history on the stream it returns', () => {
@@ -94,6 +94,20 @@ describe('compileView, a stream history', () => {
     const { sql } = compiled(june2025, model({ where: { dimension: 'product', cmp: 'not_in', values: ['X1'] } }));
     expect(sql).toContain(`(SELECT "__w".* FROM ${STOCK_SOURCE.replace(' AS "h__stock"', ' AS "__w"')}`);
     expect(sql).not.toMatch(/FROM "stock_daily" AS "__w"/);
+  });
+
+  it('reads every history month while the daily table is still empty', () => {
+    // MIN over no rows is NULL, and a comparison with NULL would drop every month-end row.
+    expect(compiled().sql).toContain(`< COALESCE((SELECT MIN("snap_date") FROM "stock_daily"), DATE '9999-12-31')`);
+  });
+
+  it('is never answered from a rollup, which holds no month-end rows', () => {
+    const withRollup = model({ rollups: [{ key: 'by_branch', table: 'stock_by_branch', date: 'month', dimension_keys: { branch: 'branch_code' }, measure_columns: {} }] });
+    const out = compileRollupView(withRollup, june2025, { today: TODAY });
+    expect(out.ok).toBe(false);
+    if (out.ok) return;
+    expect(out.reason).toBe('no_rollup');
+    expect(out.detail).toContain('month-end history');
   });
 
   it('leaves a stream with no history reading its own table', () => {
