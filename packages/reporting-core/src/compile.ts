@@ -318,7 +318,7 @@ export function compileView(model: ReportingModel, view: ViewState, ctx: Compile
     const out = { ...compiled, columns: shownColumns(view, compiled.columns) };
     const { sql, params } = bindValues(out.sql);
     // Only a name the model gives a table counts.
-    const known = new Set([...model.streams.map((s) => s.table), ...model.dimensions.flatMap((d) => (d.table ? [d.table] : []))]);
+    const known = new Set([...model.streams.flatMap((s) => (s.history ? [s.table, s.history.table] : [s.table])), ...model.dimensions.flatMap((d) => (d.table ? [d.table] : []))]);
     // A member rule reads dates of its own, which the months read must cover.
     const ruleWindows = memberWindows(model, view, ctx);
     const months = ruleWindows.map((w) => monthsRange(w)).reduce(
@@ -632,8 +632,26 @@ function filteredAlias(stream: ModelStream): string {
  * dimension filter keeps them. Every read of a stream goes through here, so none can skip the filter. A
  * dimension the filter names that the table does not hold refuses, so a rollup that dropped it is never read.
  */
+/**
+ * The stream's table, and its history's month-end rows below it for the months that end before the table's
+ * first day, each dated to its month's last day so a window picks it as it would a daily snapshot.
+ */
+function rowsOf(stream: ReadableStream): string {
+  const h = stream.history;
+  if (!h) return q(stream.table);
+  const row = q('__h');
+  const monthEnd = `last_day(${row}.${q(h.date)})`;
+  const picks = [
+    `CAST(${monthEnd} AS TIMESTAMP) AS ${q(stream.date)}`,
+    ...Object.entries(h.dimension_keys).map(([dim, col]) => `${row}.${q(col)} AS ${q(stream.dimension_keys[dim]!)}`),
+    ...Object.entries(h.columns).map(([to, col]) => `${row}.${q(col)} AS ${q(to)}`),
+  ];
+  return `(SELECT * FROM ${q(stream.table)} UNION ALL BY NAME SELECT ${picks.join(', ')} FROM ${q(h.table)} AS ${row} `
+    + `WHERE ${monthEnd} < (SELECT MIN(${q(stream.date)}) FROM ${q(stream.table)}))`;
+}
+
 function sourceOf(stream: ReadableStream): string {
-  if (!stream.where) return q(stream.table);
+  if (!stream.where) return stream.history ? `${rowsOf(stream)} AS ${q(`h__${stream.key}`)}` : q(stream.table);
   const dims = stream[DIMENSIONS] ?? fail('unknown_dimension', `stream "${stream.key}" was read without its model`);
   const row = q('__w');
   const joins = new Map<string, string>();
@@ -662,7 +680,7 @@ function sourceOf(stream: ReadableStream): string {
     return `${joined(dim, code)}.${q(column)}`;
   };
   const cond = streamFilterSql(stream.where, (rule) => dimensionRuleSql(rule, resolve));
-  return `(${[`SELECT ${row}.* FROM ${q(stream.table)} AS ${row}`, ...joins.values(), `WHERE ${cond}`].join(' ')}) AS ${filteredAlias(stream)}`;
+  return `(${[`SELECT ${row}.* FROM ${rowsOf(stream)} AS ${row}`, ...joins.values(), `WHERE ${cond}`].join(' ')}) AS ${filteredAlias(stream)}`;
 }
 
 /** What every mode needs from a view: its stream, dimensions resolved to SQL, and its filters. */
