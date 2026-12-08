@@ -34,6 +34,22 @@ export interface ModelStream {
    * the stream keeps only the rows that pass, so the figures leave out those rows wherever they are read.
    */
   where?: StreamFilter;
+  /** An older month-end table, read for the months that end before the stream's table starts. */
+  history?: StreamHistory;
+}
+
+/**
+ * Month-end rows of a snapshot stream, kept in a separate table. Each row reads as the last day of its month,
+ * and only months that end before the stream table's first day are read, so the two never overlap.
+ */
+export interface StreamHistory {
+  table: string;
+  /** Its date column: the first day of the month a row covers. */
+  date: string;
+  /** The stream's dimensions the history keeps: dimension key to the history column that holds the code. */
+  dimension_keys: Record<string, string>;
+  /** Stream column to the history column that holds it. A stream column with none reads blank on those months. */
+  columns: Record<string, string>;
 }
 
 /** Keeps the rows whose code, or `property`, of a dimension passes, as a view's dimension rule does. */
@@ -119,6 +135,7 @@ export const MODEL_PROBLEMS = [
   'formula_cycle', 'bad_fiscal_month', 'bad_week_start', 'bad_date', 'period_range_inverted',
   'rollup_dimension_not_on_stream', 'rollup_measure_unknown', 'rollup_measure_not_additive',
   'reserved_table_name', 'reserved_name', 'stream_filter_invalid', 'stream_filter_not_on_stream',
+  'history_invalid', 'history_dimension_not_on_stream', 'history_on_flow_stream',
 ] as const;
 export type ModelProblemReason = (typeof MODEL_PROBLEMS)[number];
 
@@ -271,8 +288,33 @@ export function validateModel(input: unknown): ModelValidation {
     return { dimension: dim.key, ...(typeof property === 'string' ? { property } : {}), cmp, values: texts };
   };
 
+  const streamHistory = (raw: unknown, path: string, keys: Record<string, string>): StreamHistory | null => {
+    if (!isRec(raw)) { bad('history_invalid', path, 'a history must be an object'); return null; }
+    const table = tableName(raw.table, `${path}.table`);
+    const date = ident(raw.date, `${path}.date`);
+    let ok = table !== null && date !== null;
+    const dims: Record<string, string> = {};
+    Object.entries(isRec(raw.dimension_keys) ? raw.dimension_keys : {}).forEach(([dimKey, column]) => {
+      const colPath = `${path}.dimension_keys.${dimKey}`;
+      if (!has(keys, dimKey)) { bad('history_dimension_not_on_stream', colPath, `the stream has no dimension "${dimKey}"`); ok = false; return; }
+      const col = ident(column, colPath);
+      if (col === null) { ok = false; return; }
+      dims[dimKey] = col;
+    });
+    const columns: Record<string, string> = {};
+    Object.entries(isRec(raw.columns) ? raw.columns : {}).forEach(([streamCol, column]) => {
+      const from = ident(streamCol, `${path}.columns`);
+      const col = ident(column, `${path}.columns.${streamCol}`);
+      if (from === null || col === null) { ok = false; return; }
+      columns[from] = col;
+    });
+    if (Object.keys(columns).length === 0) { bad('history_invalid', `${path}.columns`, 'a history needs at least one column'); ok = false; }
+    return ok ? { table: table!, date: date!, dimension_keys: dims, columns } : null;
+  };
+
   const streams: ModelStream[] = [];
   const streamKeys = new Set<string>();
+  const historyPaths = new Map<string, string>();
   list(input.streams).forEach((raw, i) => {
     const path = `streams[${i}]`;
     if (!isRec(raw)) { bad('missing_field', path, 'a stream must be an object'); return; }
@@ -325,6 +367,10 @@ export function validateModel(input: unknown): ModelValidation {
     if (raw.where !== undefined && raw.where !== null) {
       const where = streamFilter(raw.where, `${path}.where`, 0, dimension_keys);
       if (where !== null) stream.where = where;
+    }
+    if (raw.history !== undefined && raw.history !== null) {
+      const history = streamHistory(raw.history, `${path}.history`, dimension_keys);
+      if (history !== null) { stream.history = history; historyPaths.set(k, `${path}.history`); }
     }
     streams.push(stream);
   });
@@ -384,6 +430,13 @@ export function validateModel(input: unknown): ModelValidation {
         if (m.snapshot || m.agg === 'count_distinct' || m.agg === 'avg') bad('rollup_measure_not_additive', path, 'a snapshot, a distinct count or an average cannot be rebuilt from months');
       });
     });
+  });
+
+  // History: month-end rows stand in for days, so a measure that adds rows up would count them as extra days.
+  streams.forEach((stream) => {
+    if (!stream.history) return;
+    const flow = measures.find((m) => !isFormulaMeasure(m) && m.stream === stream.key && !m.snapshot);
+    if (flow) bad('history_on_flow_stream', historyPaths.get(stream.key) ?? `streams.${stream.key}.history`, `"${flow.key}" adds up rows, and month-end rows would add to it`);
   });
 
   const refsOf = new Map<string, string[]>();

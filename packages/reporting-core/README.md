@@ -43,6 +43,18 @@ A stream can leave rows of its table out of every figure read from it:
 
 Every read of the stream goes through the filter: fact rows, the latest day a snapshot is read on, a member rule's own pass, a transaction list, and each window and stream of a view. A member list under `activity` drops the members the filter leaves out when the member's table can answer it. A rollup is read only when it keeps every dimension the filter names, and it is filtered the same way. `streams_filtered` in the result names each stream the statement read through its filter, so a reader can say the figures leave rows out.
 
+## A stream's month-end history
+
+A snapshot stream whose daily table starts late can name an older table of month-end rows:
+
+```json
+"history": { "table": "stock_month_end", "date": "month_start",
+  "dimension_keys": { "item": "item_code", "store": "store_code" },
+  "columns": { "on_hand": "units", "stock_value": "value" } }
+```
+
+`date` holds the first day of each row's month. `dimension_keys` are the stream's dimensions the history keeps, and `columns` maps a stream column to the history column holding it. Every read of the stream reads the daily table and, below it, the history rows of the months that end before the daily table's first day, each dated to its month's last day. A window then picks its last month-end as it would its latest daily snapshot, so a view of a month before the daily table answers with that month's closing figure. A month with neither kind of row stays blank. While the daily table is still empty, every history month is read. A stream filter applies to both kinds of row, and `tables` in the result lists the history table. A rollup holds no history rows, so `compileRollupView` refuses `no_rollup` for a stream that has a history. `validateModel` refuses a history on a stream any summed (non-snapshot) measure reads, with `history_on_flow_stream`, a dimension the stream does not have, with `history_dimension_not_on_stream`, and a history with no columns, with `history_invalid`, each with its path.
+
 ## Rollups
 
 The fact table is too big to hand to a browser; a rollup of it by month is not. A stream lists its rollups in the model:
@@ -60,7 +72,8 @@ The fact table is too big to hand to a browser; a rollup of it by month is not. 
 - a stream the view reads has no rollup holding every dimension and measure the view needs (a dimension reached through a parent needs the parent, and a formula needs every measure it reads);
 - a window or period of the view does not start and end on the first of a month, such as a period to date, a week or a custom range of days;
 - the view is a transaction list or reads a snapshot measure;
-- a stream's `where` names a dimension the rollup does not keep, directly or through a parent.
+- a stream's `where` names a dimension the rollup does not keep, directly or through a parent;
+- a stream the view reads has a month-end `history`.
 
 Of the rollups that can answer, the one with the fewest dimensions is read, then the first listed. A view that does not compile at all refuses with its own reason. The statement still joins the dimension tables for names, properties and parent dimensions, so the caller loads those beside the rollup. `tables` in the result lists every table the statement reads, rollups and dimension tables alike, in the order it first reads them.
 
