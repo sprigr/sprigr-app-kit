@@ -30,7 +30,7 @@
  */
 
 import { actorKey, parseActor, type Actor } from './actor';
-import { isConnectionLostError, reportConnectionLost } from './connection-lost';
+import { isAppCredentialsRejectedError, isConnectionLostError, reportConnectionLost } from './connection-lost';
 import type { WfpBridgeEnv } from './wfp-bridge';
 
 /**
@@ -118,9 +118,18 @@ const DEFAULT_NOT_CONNECTED_HINT =
   'You have not connected your own account with this app yet, and this tool only ever acts as ' +
   'the person calling it. Use the app\'s connect tool to get an authorize link.';
 
+const DEFAULT_APP_CREDENTIALS_HINT =
+  "The provider refused this app's own credentials (its OAuth client ID or secret), not anyone's " +
+  'connection. Reconnecting will not help: the app operator must fix the app credentials.';
+
 function shapeError(err: unknown, opts: ToolWrapperOptions): ToolResult<never> {
   const mapped = opts.mapError?.(err);
   if (mapped) return { ok: false, ...mapped };
+  if (isAppCredentialsRejectedError(err)) {
+    const e = err as { provider?: unknown; errorCode?: unknown };
+    console.error(`[app-credentials] ${String(e.provider ?? 'provider')} refused the app's OAuth client (${String(e.errorCode)})`);
+    return { ok: false, error: 'app_credentials_rejected', hint: DEFAULT_APP_CREDENTIALS_HINT, status: 503 };
+  }
   return { ok: false, error: err instanceof Error ? err.message : String(err) };
 }
 

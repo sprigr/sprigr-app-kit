@@ -64,6 +64,15 @@ describe('an app-credential refusal is not the caller losing their connection', 
     expect(isConnectionLostError(new OAuthError(true, 'unauthorized_client'))).toBe(false);
   });
 
+  it("an app mapError that handles every OAuthError does not stop an invalid_grant report", async () => {
+    const res = await actorTool<typeof BRIDGE, unknown, unknown>(
+      async () => { throw new OAuthError(true, 'invalid_grant'); },
+      { mapError: (err) => ((err as Error).name === 'OAuthError' ? { error: 'app_oauth', status: 502 } : null) },
+    )({ actor: { platformUserId: 'pu_alice' } }, BRIDGE);
+    expect(res).toMatchObject({ ok: false, error: 'connection_lost', status: 412 });
+    expect(posts).toEqual(['https://webhooks.test/internal/wfp/connection-lost']);
+  });
+
   it("a terminal refusal of the caller's grant is still reported", async () => {
     const res = await failWith(new OAuthError(true, 'invalid_grant'))({ actor: { platformUserId: 'pu_alice' } }, BRIDGE);
     expect(res).toMatchObject({ ok: false, error: 'connection_lost', status: 412 });
