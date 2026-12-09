@@ -7,7 +7,7 @@
 export { constantTimeEqual, hmacSha256Hex, randomHex } from './crypto';
 export { encodeState, decodeState, encodeStateWithinEnvelope, oauthStateEnvelopeOverhead, OAUTH_STATE_ENVELOPE_MAX_CHARS } from './state';
 export type { OAuthState, EncodeStateWithinEnvelopeOptions, EncodedStateWithinEnvelope } from './state';
-export { fetchWithRetry } from './fetch';
+export { fetchWithRetry, FetchDeadlineError, isFetchDeadlineError } from './fetch';
 export type { FetchWithRetryOptions } from './fetch';
 export { invokeWithBusyRetry, isPlatformBusyError, PLATFORM_D1_EXPORT_BUSY_CODE } from './invoke-retry';
 export type { InvokeWithBusyRetryOptions, SprigrInvokeEnv } from './invoke-retry';
@@ -22,6 +22,7 @@ export {
   MAX_FILE_REDIRECTS,
 } from './file';
 export type { FetchFileResult, FetchFileOptions, AllowedFileHosts, FileUrlRefusal } from './file';
+export { readBodyCapped, BodyTooLargeError } from './read-body-capped';
 export {
   resolveFileRef,
   readFileRef,
@@ -149,7 +150,7 @@ export {
   isNotConnectedError,
 } from './tool-wrappers';
 export type { ToolResult, ToolWrapperOptions } from './tool-wrappers';
-export { isConnectionLostError, reportConnectionLost } from './connection-lost';
+export { isConnectionLostError, reportConnectionLost, reportConnectionRestored } from './connection-lost';
 export type { SprigrConnectApi } from './connection-lost';
 export {
   actorRetiredHook,
@@ -672,6 +673,119 @@ export interface SprigrTeamsApi {
 }
 
 /**
+ * The body of {@link SprigrSchedulesApi.create}: exactly one of `cron` or
+ * `fireAt`. Any other field is refused `unsupported_field`, and so are `tool`
+ * and `args` on every task type except `app_tool`.
+ */
+export interface SprigrScheduleCreateRequest {
+  name: string;
+  cron?: string;
+  /** ISO timestamp, one-shot. */
+  fireAt?: string;
+  /** Required for `taskType: 'message'`. */
+  prompt?: string;
+  /** Default: `'message'`. */
+  taskType?: 'message' | 'reminder' | 'script' | 'app_tool';
+  /** Default: the first active agent the install may use. */
+  agentSlug?: string;
+  /** Only for `taskType: 'reminder'`. */
+  reminderMessage?: string;
+  /** Default `'none'`; `'webchat'` is refused, an app schedule has no chat. */
+  notifyChannel?: 'whatsapp' | 'telegram' | 'none';
+  /** Only for `taskType: 'script'`. */
+  scriptPath?: string;
+  timezone?: string;
+  /** Default `true`. */
+  enabled?: boolean;
+  /** Only for `taskType: 'app_tool'`: a tool your app's current version declares. */
+  tool?: string;
+  /** Only for `taskType: 'app_tool'`: the tool's args, at most 16 KB serialized. */
+  args?: Record<string, unknown>;
+}
+
+/** What {@link SprigrSchedulesApi.create} resolves with. `existing: true` is
+ *  the schedule already there under this name (agent and name are the key);
+ *  nothing on it changed. */
+export interface SprigrScheduleCreateResult {
+  ok: true;
+  scheduleId: string;
+  agentSlug: string;
+  existing: boolean;
+}
+
+/** The `err.code` values {@link SprigrSchedulesApi.create} can reject with
+ *  (the last six are `app_tool` only, sprigr-team decision 0500). */
+export type SprigrScheduleCreateError =
+  | 'invalid_json' | 'missing_name' | 'missing_schedule' | 'ambiguous_schedule' | 'missing_prompt'
+  | 'pipe_not_supported' | 'unsupported_field' | 'unsupported_task_type' | 'action_unavailable_on_scheduled_run'
+  | 'scope_not_granted' | 'agent_not_found' | 'agent_not_in_install_scope' | 'no_agent'
+  | 'invalid_fireAt' | 'invalid_cron' | 'cron_too_frequent' | 'schedule_limit_reached'
+  | 'invalid_notify_channel' | 'no_chat_for_webchat' | 'install_not_found_or_inactive'
+  | 'missing_tool' | 'unknown_tool' | 'invalid_args' | 'args_too_large'
+  | 'no_person' | 'actor_unverified' | 'not_member' | 'cannot_see_install';
+
+/** One schedule in {@link SprigrScheduleListResult}. Exactly one of `cron` or
+ *  `fireAt` is set. `tool` and `args` are set only for `taskType: 'app_tool'`. */
+export interface SprigrScheduleListItem {
+  scheduleId: string;
+  name: string;
+  cron: string | null;
+  fireAt: string | null;
+  timezone: string | null;
+  enabled: boolean;
+  taskType: string;
+  nextRunAt: string | null;
+  agentSlug: string | null;
+  tool: string | null;
+  args: unknown;
+  /** The person recorded as creator, or null when none was. */
+  createdByPlatformUserId: string | null;
+}
+
+/** What {@link SprigrSchedulesApi.list} resolves with: the schedules this
+ *  install created at runtime, oldest first. Schedules your manifest declares
+ *  are not in it. */
+export interface SprigrScheduleListResult {
+  ok: true;
+  schedules: SprigrScheduleListItem[];
+}
+
+/** What {@link SprigrSchedulesApi.delete} resolves with. */
+export interface SprigrScheduleDeleteResult {
+  ok: true;
+  scheduleId: string;
+  deleted: true;
+}
+
+/** The `err.code` values {@link SprigrSchedulesApi.delete} can reject with.
+ *  `not_found` covers any id this install did not create at runtime; the
+ *  last four are an `app_tool` schedule without its attended person. */
+export type SprigrScheduleDeleteError =
+  | 'invalid_json' | 'missing_id' | 'not_found' | 'unauthorized'
+  | 'scope_not_granted' | 'install_not_found_or_inactive'
+  | 'no_person' | 'actor_unverified' | 'not_member' | 'cannot_see_install';
+
+/**
+ * `env.SPRIGR.schedules` (needs the `schedules:write` manifest scope): create
+ * an agent schedule at runtime. When the call runs for a signed-in person (a
+ * dashboard click, or a chat turn they drive) who is a member and can see the
+ * install, they are recorded as its creator; the app never names them.
+ * `taskType: 'app_tool'` calls one of your own tools on each fire, as that
+ * creator, with no model turn, and needs that person (sprigr-team decision
+ * 0500). At most 20 per install; a cron fires at most every 15 minutes.
+ * `list` and `delete` see only the schedules this install created at runtime.
+ */
+export interface SprigrSchedulesApi {
+  /** Rejects with `err.code` (a {@link SprigrScheduleCreateError}) and `err.status`. */
+  create(req: SprigrScheduleCreateRequest): Promise<SprigrScheduleCreateResult>;
+  /** Rejects with `err.code` (`unauthorized`, `scope_not_granted` or `install_not_found_or_inactive`) and `err.status`. */
+  list(): Promise<SprigrScheduleListResult>;
+  /** Deleting an `app_tool` schedule needs the attended person, as creating it
+   *  does. Rejects with `err.code` (a {@link SprigrScheduleDeleteError}) and `err.status`. */
+  delete(req: { id: string }): Promise<SprigrScheduleDeleteResult>;
+}
+
+/**
  * Durable app file storage exposed on `env.SPRIGR.files` by the platform
  * wrapper (the platform build-runner). Persists bytes into the install's
  * contained R2 namespace (every key is confined server-side to
@@ -1009,8 +1123,8 @@ export type {
   PurgeResult,
 } from './data-purge';
 
-export { getCompanyTimezone } from './company';
-export type { CompanyTimezoneEnv } from './company';
+export { getCompanyTimezone, localDate, startOfLocalDay, addDays, companyToday } from './company';
+export type { CompanyTimezoneEnv, CompanyToday, DayZoneSource } from './company';
 
 export { emailBodyHtml, hasHtmlMarkup } from './email-body';
 
@@ -1032,6 +1146,10 @@ export type { PruneAuditTableOpts, PruneAuditTableResult } from './audit-retenti
 // Durable jobs (env.SPRIGR.jobs) types and liveness helper (#176).
 export { jobIsLive, listedJobs, LIVE_JOB_STATUSES } from './jobs';
 export type { JobDirective, JobStepArgs, SprigrJobsApi, SprigrJobsListResult, SprigrJobRecord, SprigrJobStatus } from './jobs';
+
+// sprigr/sprigr-team#18073: the reserved `_page` key that says a list is not the whole set.
+export { ListPageError, listPage, withPage } from './list-page';
+export type { ListPageWire, PageInfo } from './list-page';
 
 // sprigr-team decision 0408: the manifest `setup` block for the guided setup on Home.
 export { SETUP_SLOTS, validateSetup } from './setup';
