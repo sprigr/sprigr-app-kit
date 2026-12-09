@@ -39,12 +39,21 @@ import type { D1Like, D1RunResult } from './types';
 export const REFRESH_LEASE_TTL_MS = 30_000;
 
 /**
- * The single bounded wait a loser takes, and only when its cached token is
- * genuinely dead. Action dispatch runs against a per-app 5 second budget,
- * so this stays an order of magnitude under it. In the common case the
- * loser waits zero.
+ * The longest a loser polls for the winner's token, and only when its cached
+ * token is genuinely dead. Above the slowest simPRO refresh in 30 days of
+ * prod (5.4 s; p50 1.35 s) and well under the lease TTL. A caller inside
+ * the 5 s action-dispatch budget passes its `deadline`, which wins.
  */
-export const REFRESH_LEASE_WAIT_MS = 500;
+export const REFRESH_LEASE_MAX_WAIT_MS = 6_000;
+
+/** How often a loser re-reads the cached token while it waits. */
+export const REFRESH_LEASE_POLL_MS = 250;
+
+/**
+ * @deprecated Use `REFRESH_LEASE_MAX_WAIT_MS`. A single 500 ms wait failed
+ * every loser of a burst, because refreshes take longer (sprigr-team#18051).
+ */
+export const REFRESH_LEASE_WAIT_MS = REFRESH_LEASE_MAX_WAIT_MS;
 
 /**
  * A refresh for this actor is already in flight in another invocation, and
@@ -93,8 +102,17 @@ export interface RefreshLeaseConfig<T> {
   onContended?: () => void | Promise<void>;
   /** Override for tests. Defaults to `REFRESH_LEASE_TTL_MS`. */
   ttlMs?: number;
-  /** Override for tests. Defaults to `REFRESH_LEASE_WAIT_MS`. */
+  /** Longest a loser polls for the winner's token. Defaults to `REFRESH_LEASE_MAX_WAIT_MS`. */
+  maxWaitMs?: number;
+  /** @deprecated Alias for `maxWaitMs`; `maxWaitMs` wins when both are set. */
   waitMs?: number;
+  /** Poll interval while waiting. Defaults to `REFRESH_LEASE_POLL_MS`. */
+  pollMs?: number;
+  /**
+   * The caller's own deadline (epoch ms), e.g. `@sprigr/apps-fetch-budget`'s
+   * `Deadline`. The loser gives up at whichever comes first: this or `maxWaitMs`.
+   */
+  deadline?: { readonly at: number };
   /** Prefix for the diagnostic warnings, e.g. `[simpro-tokens]`. */
   logLabel?: string;
 }
@@ -269,13 +287,20 @@ async function tokenWhileAnotherCallerRefreshes<T>(
   actorKey: string,
   cfg: RefreshLeaseConfig<T>,
 ): Promise<T> {
+  const maxWaitMs = cfg.maxWaitMs ?? cfg.waitMs ?? REFRESH_LEASE_MAX_WAIT_MS;
+  const pollMs = Math.max(1, cfg.pollMs ?? REFRESH_LEASE_POLL_MS);
+  const stopAt = Math.min(Date.now() + maxWaitMs, cfg.deadline?.at ?? Infinity);
+
   const immediate = await cfg.cachedToken();
   if (immediate != null) return immediate;
 
-  await new Promise((resolve) => setTimeout(resolve, cfg.waitMs ?? REFRESH_LEASE_WAIT_MS));
-
-  const afterWait = await cfg.cachedToken();
-  if (afterWait != null) return afterWait;
+  for (;;) {
+    const remaining = stopAt - Date.now();
+    if (remaining <= 0) break;
+    await new Promise((resolve) => setTimeout(resolve, Math.min(pollMs, remaining)));
+    const token = await cfg.cachedToken();
+    if (token != null) return token;
+  }
 
   throw new RefreshLeaseBusyError(actorKey);
 }

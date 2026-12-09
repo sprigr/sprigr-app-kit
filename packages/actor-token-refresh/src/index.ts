@@ -29,6 +29,8 @@
 import { withRefreshLease, type RefreshLeaseConfig } from './refresh-lease';
 
 export {
+  REFRESH_LEASE_MAX_WAIT_MS,
+  REFRESH_LEASE_POLL_MS,
   REFRESH_LEASE_TTL_MS,
   REFRESH_LEASE_WAIT_MS,
   RefreshLeaseBusyError,

@@ -96,9 +96,11 @@ return refreshLatch.run(key, () => doRefresh(env, actor, tokens), {
 ```
 
 A caller that loses the lease NEVER redeems. It re-reads the store, returns
-a still-usable cached token immediately, otherwise takes one bounded
-`REFRESH_LEASE_WAIT_MS` wait and re-reads, otherwise throws
-`RefreshLeaseBusyError`. Catch that and rethrow it as your app's
+a still-usable cached token immediately, otherwise re-reads every
+`pollMs` (250 ms) until the winner's token lands, and throws
+`RefreshLeaseBusyError` once `maxWaitMs` (6 s) or the caller's `deadline`
+passes, whichever comes first. Pass your dispatch `deadline` so the wait
+never outlives your budget. Catch that and rethrow it as your app's
 **transient** auth error, never its terminal / not-connected one: the actor
 is connected, a sibling invocation is simply mid-rotation.
 
