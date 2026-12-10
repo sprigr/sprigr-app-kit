@@ -200,6 +200,21 @@ export interface InboxSendV1Result {
   message_id?: string;
   internet_message_id?: string;
   thread_id?: string;
+  /** Set with `write_applied: true` and `note` when the mail went but the
+   *  provider's answer could not be read. The outcome alone is not read as
+   *  sent; only `write_applied: true` is (sprigr-team#16124). */
+  outcome?: 'write_applied_unconfirmed';
+  /** The mail went out and only the provider's answer was lost. The platform
+   *  takes this as evidence the mail was sent and never re-sends it, so never
+   *  set it on a failure or a guess: a send that failed, or that may or may
+   *  not have gone, is not this. */
+  write_applied?: true;
+  /** Set with `outcome: 'write_applied_unconfirmed'` and `write_applied: true`
+   *  when the mail went but the provider's answer could not be read. Say what
+   *  is unknown and tell the person to check the Sent folder (or the
+   *  provider's sent list) before sending again: that check is what stops a
+   *  second copy going out. It is shown to them as is. */
+  note?: string;
 }
 
 /** Your connection record, as far as the owner check needs it. */
