@@ -1147,6 +1147,24 @@ export type { JobDirective, JobStepArgs, SprigrJobsApi, SprigrJobsListResult, Sp
 export { ListPageError, listPage, withPage } from './list-page';
 export type { ListPageWire, PageInfo } from './list-page';
 
+// sprigr-app-kit#358: wait on a queued collections ingest (task_status op).
+export {
+  collectionTaskStatus,
+  waitForCollectionTask,
+  MAX_TASK_WAIT_MS,
+  DEFAULT_TASK_POLL_INTERVAL_MS,
+  MIN_TASK_POLL_INTERVAL_MS,
+} from './collection-task';
+export type {
+  CollectionTaskStatus,
+  CollectionTaskStatusReply,
+  CollectionIngestQueued,
+  CollectionTaskArgs,
+  CollectionTaskStatusOptions,
+  WaitForCollectionTaskArgs,
+  CollectionTaskWaitResult,
+} from './collection-task';
+
 // sprigr-team decision 0408: the manifest `setup` block for the guided setup on Home.
 export { SETUP_SLOTS, validateSetup } from './setup';
 export type {
