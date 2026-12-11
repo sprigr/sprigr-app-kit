@@ -1,8 +1,23 @@
 # Keeps the commit-SHA pins in .github/workflows current (sprigr-apps#2643):
 # pinned actions don't move on their own, so without this they go stale.
+# npm entries added for sprigr/sprigr-team#14926: the root pnpm workspace and
+# examples/mock-warehouse, which has its own package-lock.json.
 version: 2
 updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+
+  - package-ecosystem: npm
+    directories:
+      - "/"
+      - "/examples/mock-warehouse"
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 10
+    groups:
+      minor-and-patch:
+        update-types: ["minor", "patch"]
+    cooldown:
+      default-days: 3
