@@ -928,6 +928,19 @@ The channel must start with your slug in snake case plus `_`. Append refuses an 
 
 **4. Connect without OAuth** (an API token or app password pasted on your page): after validating the credential, call `connectComplete(env, { viewer_token: request.headers.get('X-Sprigr-Viewer'), account, identities })` from the page's POST route, and file the connection under the returned `actor_key`. The platform takes the user only from that signed token. Check `existing_mailboxes` and ask before backfilling a mailbox another app already syncs. Call `connectDisconnect` when a connection is removed or its credential dies.
 
+## 6d. Computed figures say what they covered
+
+Any tool answer that sums, counts or averages over rows it read carries `complete: boolean` and `rows_counted: number`. Add `cap: number` when a limit applied and `error` when a read failed. A model that is handed a bare total states it as the whole answer, so the answer has to say what the total covered.
+
+```ts
+return { balance_due: 1240.5, complete: false, rows_counted: 500, cap: 500 };
+```
+
+- **A failed or cut-short read is `complete: false`, never a zero.** The simPRO customer summary is the example: a failed invoice fetch used to read as "nothing owing". Now `balance_due` is answered with `complete` and `rows_counted`, so a failed fetch says it is incomplete.
+- **A page that cannot know its total says so.** Return `isLastPage` (the Atlassian JSM request search reads it from the API) or `total: null`. Never report the page size as the total.
+- **A read that runs out of time returns a `resume` token that carries the running totals.** The next call continues from the token and the final call answers for the whole range with `complete: true`. A tool never tells the model to add partial results: the tool does the adding, because a model summing pages by hand drops one. The product-count and `get_summary` resume tokens in the private cavewire-admin app are the pattern: the token carries the running totals, and the final call answers for the whole range.
+- **The reader states what it was told.** An agent that gets `complete: false` (or a `cap`, a `resume` token or `total: null`) states the figure as partial, and follows the `resume` token to the end before giving a final number.
+
 ## 7. Local dev
 
 The kit's CLI dev harness (`sprigr app dev --dir apps/<slug>`, CLI >= 0.2.0, Node >= 22.5) runs your **tool handlers and the entire OAuth callback loop** against a local SQLite-backed copy of your per-install D1 - before any publish, no Sprigr account needed. What it **cannot** run is the platform host object: every `env.SPRIGR.*` method throws locally, and webhook/schedule dispatch plus the build pipeline only exist on the platform. So the final shakedown is still: publish, install, click through.
