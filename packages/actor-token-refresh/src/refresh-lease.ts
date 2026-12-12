@@ -39,21 +39,23 @@ import type { D1Like, D1RunResult } from './types';
 export const REFRESH_LEASE_TTL_MS = 30_000;
 
 /**
- * The longest a loser polls for the winner's token, and only when its cached
- * token is genuinely dead. Above the slowest simPRO refresh in 30 days of
- * prod (5.4 s; p50 1.35 s) and well under the lease TTL. A caller inside
- * the 5 s action-dispatch budget passes its `deadline`, which wins.
+ * The longest a loser that passed its `deadline` polls for the winner's
+ * token, when its cached token is genuinely dead. Longer than a slow
+ * provider refresh, well under the lease TTL; the deadline wins when sooner.
  */
 export const REFRESH_LEASE_MAX_WAIT_MS = 6_000;
+
+/**
+ * The wait for a loser that passed no `deadline`: the pre-0.1.2 bound, so a
+ * consumer that bumps without opting in keeps its old budget.
+ */
+export const REFRESH_LEASE_NO_DEADLINE_WAIT_MS = 500;
 
 /** How often a loser re-reads the cached token while it waits. */
 export const REFRESH_LEASE_POLL_MS = 250;
 
-/**
- * @deprecated Use `REFRESH_LEASE_MAX_WAIT_MS`. A single 500 ms wait failed
- * every loser of a burst, because refreshes take longer (sprigr-team#18051).
- */
-export const REFRESH_LEASE_WAIT_MS = REFRESH_LEASE_MAX_WAIT_MS;
+/** @deprecated Use `REFRESH_LEASE_NO_DEADLINE_WAIT_MS`; same value. */
+export const REFRESH_LEASE_WAIT_MS = REFRESH_LEASE_NO_DEADLINE_WAIT_MS;
 
 /**
  * A refresh for this actor is already in flight in another invocation, and
@@ -102,7 +104,10 @@ export interface RefreshLeaseConfig<T> {
   onContended?: () => void | Promise<void>;
   /** Override for tests. Defaults to `REFRESH_LEASE_TTL_MS`. */
   ttlMs?: number;
-  /** Longest a loser polls for the winner's token. Defaults to `REFRESH_LEASE_MAX_WAIT_MS`. */
+  /**
+   * Longest a loser polls for the winner's token. Defaults to
+   * `REFRESH_LEASE_MAX_WAIT_MS` with a `deadline`, else `REFRESH_LEASE_NO_DEADLINE_WAIT_MS`.
+   */
   maxWaitMs?: number;
   /** @deprecated Alias for `maxWaitMs`; `maxWaitMs` wins when both are set. */
   waitMs?: number;
@@ -235,11 +240,11 @@ export async function releaseRefreshLease(
  *      this is the common case: `REFRESH_BUFFER_MS` starts a refresh five
  *      minutes before actual expiry, so when the winner takes the lease
  *      the cached token is normally still good for minutes.
- *   2. Otherwise the token is genuinely dead. One bounded wait, re-read
- *      once, return it if usable.
- *   3. Otherwise throw `RefreshLeaseBusyError`, retryably. Blocking on the
- *      winner would blow the dispatch budget, which is what this design
- *      refuses to do.
+ *   2. Otherwise the token is genuinely dead. Re-read every `pollMs` and
+ *      return it once usable. A caller that passed its `deadline` polls
+ *      until that or `maxWaitMs`, whichever is sooner; one that passed none
+ *      stops at the old 500 ms, so it never outlives a budget it never named.
+ *   3. Otherwise throw `RefreshLeaseBusyError`, retryably.
  *
  * FAILS OPEN. A lease is a race narrower, not an availability dependency:
  * if the acquire throws (a D1 blip, or an install that has not applied the
@@ -287,7 +292,8 @@ async function tokenWhileAnotherCallerRefreshes<T>(
   actorKey: string,
   cfg: RefreshLeaseConfig<T>,
 ): Promise<T> {
-  const maxWaitMs = cfg.maxWaitMs ?? cfg.waitMs ?? REFRESH_LEASE_MAX_WAIT_MS;
+  const maxWaitMs =
+    cfg.maxWaitMs ?? cfg.waitMs ?? (cfg.deadline ? REFRESH_LEASE_MAX_WAIT_MS : REFRESH_LEASE_NO_DEADLINE_WAIT_MS);
   const pollMs = Math.max(1, cfg.pollMs ?? REFRESH_LEASE_POLL_MS);
   const stopAt = Math.min(Date.now() + maxWaitMs, cfg.deadline?.at ?? Infinity);
 
