@@ -172,8 +172,15 @@ All on the decision 0030 field types (`string | number | date | boolean`). The h
 | `cancel` | write | `{ source_request_ref, reason }` | `{ status, reason? }` |
 | `split` | write | `{ source_request_ref, lines: [{ source_line_ref, quantity }] }` | `{ status, new_source_request_ref?, reason? }` |
 | `set_stock_level` | write | `{ source_location_ref, sku, on_hand }` | `{ status, reason? }` |
+| `set_stock_levels` | write | `{ source_location_ref, items: [{ sku, on_hand }] }` (at most 250) | `{ results: [{ sku, status, reason?, inventory_item_ref? }] }` (1.10.0, optional; each item acked on its own) |
 | `add_note` | write | `{ source_ref, note, tags?: string[] }` | `{ status }` |
+| `set_barcode` | write | `{ sku, barcode, source_ref? }` | `{ ok, variant_ref?, applied?, reason? }` (1.3.0, optional; `reason` required when `ok` is false) |
 | `update_address` | write | `{ source_ref, ship_to: address, reason? }` | `{ status, reason? }` (1.4.0; PARTIAL update, only supplied fields change) |
+| `reject_cancellation` | write | `{ source_request_ref, reason? }` | `{ status, reason? }` (1.5.0, optional) |
+| `set_customs_value` | write | `{ sku, customs_value_minor, customs_currency, source_ref? }` | `{ ok, variant_ref?, applied?, reason? }` (1.6.0, optional) |
+| `get_stock_level` | read | `{ source_location_ref, sku }` | `{ found, on_hand?, reason? }` (1.7.0, optional) |
+| `get_variants` | read | `{ skus: string[] }` (at most 100) | `{ variants: [{ sku, found, barcode?, title?, variant_ref?, reason? }] }` (1.9.0, optional; read live) |
+| `get_stock_levels` | read | `{ source_location_ref, skus: string[] }` (at most 250) | `{ results: [{ sku, found, on_hand?, reason? }] }` (1.14.0, optional) |
 | `variants_by_sku_prefix` | read | `{ prefixes: string[] }` (1 to 50, each at least 3 characters) | `{ results: [{ prefix, variants: [{ sku, title?, barcode? }], truncated? }] }` (1.12.0, optional; at most 100 variants per prefix; no events) |
 
 Events (the adapter emits; the hub subscribes):
@@ -239,7 +246,7 @@ The hub never names an adapter slug in code. It lists providers with `env.SPRIGR
 
 ## 6. Versioning
 
-`1.0.0` is the first published version of both. Adding an optional input field, an output field or an event is a minor. Removing or renaming an op, removing or narrowing a field, or making an input required is a new major. Adapters pin `version: '1.0.0'` in their `provides` tags and the hub requires `^1`.
+`1.0.0` is the first published version of both. Adding an optional input field, an output field or an event is a minor. Removing or renaming an op, removing or narrowing a field, or making an input required is a new major. Adapters pin `version: '1.0.0'` in their `provides` tags and the hub requires `^1`. The conformance manifest check also accepts an order source pinning a 1.0.0 op at any later exact 1.x.y, and an op added after 1.0.0 at the version that added it or later.
 
 ## 7. Clarifications (binding, added after the first implementer pass)
 
