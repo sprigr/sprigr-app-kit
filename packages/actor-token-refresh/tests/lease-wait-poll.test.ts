@@ -5,6 +5,10 @@
  * of a simPRO burst: every simPRO refresh in 30 days of prod took longer
  * than that (p50 1.35 s, max 5.4 s), so the losers got `lease_busy`.
  *
+ * Only a caller that passes its deadline gets the longer poll; one that
+ * passes none keeps the old 500 ms bound, so a consumer bumping this
+ * package without opting in still settles inside its old budget.
+ *
  * The lease is held by a sibling isolate for the whole test: the fake D1
  * refuses every acquire, which is what a live row looks like from here.
  */
@@ -74,8 +78,20 @@ describe('a lease loser polls for the winner\'s token (sprigr-team#18051)', () =
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
 
-  it('returns the winner\'s token when the refresh takes 1.5 s, a typical simPRO redemption', async () => {
+  it('a caller with no deadline keeps the old 500 ms bound, even when the winner lands later', async () => {
     const { outcome, refresh } = startLoser(cfg({ cachedToken: persistedAfter(1_500) }));
+
+    await vi.advanceTimersByTimeAsync(10_000);
+
+    expect(outcome.error).toBeInstanceOf(RefreshLeaseBusyError);
+    expect(outcome.settledAfterMs).toBeGreaterThanOrEqual(500);
+    expect(outcome.settledAfterMs).toBeLessThan(750);
+    expect(refresh).not.toHaveBeenCalled();
+  });
+
+  it('returns the winner\'s token when the refresh takes 1.5 s, a typical simPRO redemption', async () => {
+    const deadline = { at: Date.now() + 25_000 };
+    const { outcome, refresh } = startLoser(cfg({ cachedToken: persistedAfter(1_500), deadline }));
 
     await vi.advanceTimersByTimeAsync(10_000);
 
@@ -85,7 +101,8 @@ describe('a lease loser polls for the winner\'s token (sprigr-team#18051)', () =
   });
 
   it('returns as soon as the token lands, not at the cap', async () => {
-    const { outcome } = startLoser(cfg({ cachedToken: persistedAfter(1_500), pollMs: 250 }));
+    const deadline = { at: Date.now() + 25_000 };
+    const { outcome } = startLoser(cfg({ cachedToken: persistedAfter(1_500), pollMs: 250, deadline }));
 
     await vi.advanceTimersByTimeAsync(10_000);
 
