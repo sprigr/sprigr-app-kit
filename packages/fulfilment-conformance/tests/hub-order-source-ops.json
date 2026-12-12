@@ -1,0 +1,773 @@
+{
+  "source": "sprigr/sprigr-apps apps/fulfilment-hub/sprigr-app.json interfaces[0] on staging",
+  "version": "1.14.0",
+  "ops": [
+    {
+      "name": "describe",
+      "effects": "read",
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "adapter_slug": {
+            "type": "string"
+          },
+          "channel": {
+            "type": "string"
+          },
+          "capabilities": {
+            "type": "object",
+            "properties": {
+              "supports_hold": {
+                "type": "boolean"
+              },
+              "supports_split": {
+                "type": "boolean"
+              },
+              "supports_cancel": {
+                "type": "boolean"
+              },
+              "supports_stock_write": {
+                "type": "boolean"
+              },
+              "request_model": {
+                "type": "string",
+                "enum": [
+                  "fulfilment_orders",
+                  "orders"
+                ]
+              },
+              "supports_pre_submit_hold": {
+                "type": "boolean",
+                "description": "True when this adapter emits source.order.routed and honours `hold` on a request that is still unsubmitted. False, or absent, means the consumer only ever sees a request after it is submitted."
+              },
+              "supports_cancel_after_ship": {
+                "type": "boolean",
+                "description": "True when cancel_order on an order whose shipment was already written back undoes that shipment in the selling system. False, or absent, means the hub never sends a cancel after write-back."
+              }
+            }
+          }
+        },
+        "required": [
+          "adapter_slug",
+          "capabilities"
+        ]
+      }
+    },
+    {
+      "name": "list_locations",
+      "effects": "read",
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "locations": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "source_location_ref": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "country": {
+                  "type": "string"
+                },
+                "active": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "source_location_ref"
+              ]
+            }
+          }
+        },
+        "required": [
+          "locations"
+        ]
+      }
+    },
+    {
+      "name": "register_location",
+      "effects": "write",
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "accepted",
+              "rejected",
+              "error"
+            ],
+            "description": "accepted means applied; error is transient and the hub retries it; rejected is terminal."
+          },
+          "source_location_ref": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "status"
+        ]
+      }
+    },
+    {
+      "name": "get_order",
+      "effects": "read",
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "found": {
+            "type": "boolean"
+          },
+          "order": {
+            "type": "object",
+            "properties": {
+              "order_id": {
+                "type": "string",
+                "description": "Left empty by the adapter: the hub assigns it."
+              },
+              "source_adapter": {
+                "type": "string"
+              },
+              "source_ref": {
+                "type": "string"
+              },
+              "source_number": {
+                "type": "string"
+              },
+              "channel": {
+                "type": "string"
+              },
+              "status": {
+                "type": "string"
+              },
+              "placed_at": {
+                "type": "string",
+                "description": "ISO 8601 UTC."
+              },
+              "currency": {
+                "type": "string",
+                "description": "ISO 4217."
+              },
+              "total_minor": {
+                "type": "number",
+                "description": "Integer minor units."
+              },
+              "customer_email": {
+                "type": "string"
+              },
+              "ship_to_json": {
+                "type": "string"
+              },
+              "tags_json": {
+                "type": "string"
+              },
+              "hold_reason": {
+                "type": "string"
+              },
+              "updated_at": {
+                "type": "string",
+                "description": "ISO 8601 UTC."
+              },
+              "shipping_minor": {
+                "type": "number",
+                "description": "Integer minor units: what the buyer was charged for shipping on this order, before any discount. 0 when the order shipped free."
+              },
+              "discount_minor": {
+                "type": "number",
+                "description": "Integer minor units, NON-NEGATIVE: the total discount applied to the order. 0 when nothing was discounted."
+              },
+              "source_platform": {
+                "type": "string",
+                "description": "The selling platform this order came from, lower case, e.g. \"shopify\", \"magento\", \"amazon\". Usually equal to `channel`; it is separate because `channel` is the brand's own word for a sales channel and a provider that has to name the platform to its partner API needs the platform."
+              },
+              "source_store": {
+                "type": "string",
+                "description": "The store this order was placed in, as the selling system identifies it: the myshopify subdomain, the Magento store code, the marketplace seller id. Empty when the source has one store and no handle for it."
+              }
+            }
+          },
+          "lines": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "order_id": {
+                  "type": "string"
+                },
+                "line_id": {
+                  "type": "string"
+                },
+                "current_quantity": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "What the line stands at after an edit at the selling system, 0 when removed. Optional since 1.13.0: absent when the source does not say, never filled with the ordered quantity."
+                },
+                "source_line_ref": {
+                  "type": "string"
+                },
+                "sku": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                },
+                "quantity": {
+                  "type": "number",
+                  "description": "Integer."
+                },
+                "unit_price_minor": {
+                  "type": "number",
+                  "description": "Integer minor units."
+                },
+                "currency": {
+                  "type": "string"
+                },
+                "requires_shipping": {
+                  "type": "boolean"
+                },
+                "barcode": {
+                  "type": "string",
+                  "description": "The variant's scannable barcode: GTIN, EAN or UPC. Empty when the store holds none for the variant. A provider whose partner API requires one rejects the line rather than sending an empty value."
+                }
+              }
+            }
+          }
+        },
+        "required": [
+          "found"
+        ]
+      }
+    },
+    {
+      "name": "accept_request",
+      "effects": "write",
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "accepted",
+              "rejected",
+              "error"
+            ],
+            "description": "accepted means applied; error is transient and the hub retries it; rejected is terminal."
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "status"
+        ]
+      }
+    },
+    {
+      "name": "reject_request",
+      "effects": "write",
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "accepted",
+              "rejected",
+              "error"
+            ],
+            "description": "accepted means applied; error is transient and the hub retries it; rejected is terminal."
+          }
+        },
+        "required": [
+          "status"
+        ]
+      }
+    },
+    {
+      "name": "mark_shipped",
+      "effects": "write",
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "accepted",
+              "rejected",
+              "error"
+            ],
+            "description": "accepted means applied; error is transient and the hub retries it; rejected is terminal."
+          },
+          "source_fulfilment_ref": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "status"
+        ]
+      }
+    },
+    {
+      "name": "hold",
+      "effects": "write",
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "accepted",
+              "rejected",
+              "error"
+            ],
+            "description": "accepted means applied; error is transient and the hub retries it; rejected is terminal."
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "status"
+        ]
+      }
+    },
+    {
+      "name": "release",
+      "effects": "write",
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "accepted",
+              "rejected",
+              "error"
+            ],
+            "description": "accepted means applied; error is transient and the hub retries it; rejected is terminal."
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "status"
+        ]
+      }
+    },
+    {
+      "name": "cancel",
+      "effects": "write",
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "accepted",
+              "rejected",
+              "error"
+            ],
+            "description": "accepted means applied; error is transient and the hub retries it; rejected is terminal."
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "status"
+        ]
+      }
+    },
+    {
+      "name": "split",
+      "effects": "write",
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "accepted",
+              "rejected",
+              "error"
+            ],
+            "description": "accepted means applied; error is transient and the hub retries it; rejected is terminal."
+          },
+          "new_source_request_ref": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "status"
+        ]
+      }
+    },
+    {
+      "name": "set_stock_level",
+      "effects": "write",
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "accepted",
+              "rejected",
+              "error"
+            ],
+            "description": "accepted means applied; error is transient and the hub retries it; rejected is terminal."
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "status"
+        ]
+      }
+    },
+    {
+      "name": "set_stock_levels",
+      "effects": "write",
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "results": {
+            "type": "array",
+            "description": "One per input item.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "sku": {
+                  "type": "string"
+                },
+                "status": {
+                  "type": "string",
+                  "enum": [
+                    "accepted",
+                    "rejected",
+                    "error"
+                  ],
+                  "description": "Per item. accepted means applied; error is transient and the hub retries that item; rejected is terminal."
+                },
+                "reason": {
+                  "type": "string"
+                },
+                "inventory_item_ref": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "sku",
+                "status"
+              ]
+            }
+          }
+        },
+        "required": [
+          "results"
+        ]
+      }
+    },
+    {
+      "name": "add_note",
+      "effects": "write",
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "accepted",
+              "rejected",
+              "error"
+            ],
+            "description": "accepted means applied; error is transient and the hub retries it; rejected is terminal."
+          }
+        },
+        "required": [
+          "status"
+        ]
+      }
+    },
+    {
+      "name": "set_barcode",
+      "effects": "write",
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "description": "True when the variant now carries this barcode, whether or not this call was the one that wrote it."
+          },
+          "variant_ref": {
+            "type": "string",
+            "description": "The source's own id for the variant that was written. Opaque to the hub."
+          },
+          "applied": {
+            "type": "boolean",
+            "description": "True when this call CHANGED the variant. False when it already carried the same barcode."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why it was refused. Required whenever `ok` is false; it is shown to the operator verbatim."
+          }
+        },
+        "required": [
+          "ok"
+        ]
+      }
+    },
+    {
+      "name": "update_address",
+      "effects": "write",
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "accepted",
+              "rejected",
+              "error"
+            ]
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "status"
+        ]
+      }
+    },
+    {
+      "name": "reject_cancellation",
+      "effects": "write",
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "accepted",
+              "rejected",
+              "error"
+            ],
+            "description": "accepted means applied; error is transient and the hub retries it; rejected is terminal."
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "status"
+        ]
+      }
+    },
+    {
+      "name": "set_customs_value",
+      "effects": "write",
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "description": "True when the variant now carries this customs value, whether or not this call was the one that wrote it."
+          },
+          "variant_ref": {
+            "type": "string",
+            "description": "The source's own id for the variant that was written. Opaque to the hub."
+          },
+          "applied": {
+            "type": "boolean",
+            "description": "True when this call CHANGED the variant. False when it already carried the same value and currency."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why it was refused. Required whenever `ok` is false; it is shown to the operator verbatim."
+          }
+        },
+        "required": [
+          "ok"
+        ]
+      }
+    },
+    {
+      "name": "get_stock_level",
+      "effects": "read",
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "found": {
+            "type": "boolean",
+            "description": "False when there is no single level for this SKU at this location."
+          },
+          "on_hand": {
+            "type": "number",
+            "description": "Integer. The level as set_stock_level's `on_hand` defines it. Present when found is true."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why it was not found, for the log."
+          }
+        },
+        "required": [
+          "found"
+        ]
+      }
+    },
+    {
+      "name": "get_stock_levels",
+      "effects": "read",
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "results": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "sku": {
+                  "type": "string"
+                },
+                "found": {
+                  "type": "boolean",
+                  "description": "False when there is no single level for this SKU at this location."
+                },
+                "on_hand": {
+                  "type": "number",
+                  "description": "Integer. The level as set_stock_level's `on_hand` defines it. Present when found is true."
+                },
+                "reason": {
+                  "type": "string",
+                  "description": "Why it was not found, for the log."
+                }
+              },
+              "required": [
+                "sku",
+                "found"
+              ]
+            }
+          }
+        },
+        "required": [
+          "results"
+        ]
+      }
+    },
+    {
+      "name": "get_variants",
+      "effects": "read",
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "variants": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "sku": {
+                  "type": "string"
+                },
+                "found": {
+                  "type": "boolean",
+                  "description": "False when no single variant carries this SKU."
+                },
+                "barcode": {
+                  "type": "string",
+                  "description": "The variant's scannable GTIN, EAN or UPC. Omitted when it has none."
+                },
+                "title": {
+                  "type": "string",
+                  "description": "The product and variant title, as an order line would carry it."
+                },
+                "variant_ref": {
+                  "type": "string",
+                  "description": "The selling system's own variant reference."
+                },
+                "reason": {
+                  "type": "string",
+                  "description": "Why it was not found (sku_not_found, sku_ambiguous: ...), for the log."
+                }
+              },
+              "required": [
+                "sku",
+                "found"
+              ]
+            }
+          }
+        },
+        "required": [
+          "variants"
+        ]
+      }
+    },
+    {
+      "name": "variants_by_sku_prefix",
+      "effects": "read",
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "results": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "prefix": {
+                  "type": "string"
+                },
+                "variants": {
+                  "type": "array",
+                  "maxItems": 100,
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "sku": {
+                        "type": "string"
+                      },
+                      "title": {
+                        "type": "string"
+                      },
+                      "barcode": {
+                        "type": "string",
+                        "description": "The variant's scannable GTIN, EAN or UPC. Omitted when it has none."
+                      }
+                    },
+                    "required": [
+                      "sku"
+                    ]
+                  }
+                },
+                "truncated": {
+                  "type": "boolean",
+                  "description": "True when the selling system returned only part of the matching variants."
+                }
+              },
+              "required": [
+                "prefix",
+                "variants"
+              ]
+            }
+          }
+        },
+        "required": [
+          "results"
+        ]
+      }
+    }
+  ]
+}

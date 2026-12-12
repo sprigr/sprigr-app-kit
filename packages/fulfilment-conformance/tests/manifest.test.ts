@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { ORDER_SOURCE_OPS } from '../src/contract';
 import { checkAdapterManifest } from '../src/manifest';
 import { formatReport } from '../src/report';
 import { providerManifest } from './fixtures';
@@ -203,6 +204,84 @@ describe('checkAdapterManifest', () => {
 
   it('still passes an order source that does not claim variants_by_sku_prefix', () => {
     const report = checkAdapterManifest(sourceManifest(), 'order_source', { allowUnclaimedOps: SOURCE_UNCLAIMED });
+    expect(failed(report), formatReport(report)).toEqual([]);
+  });
+
+  // A real order source (the Shopify adapter) pins every op at the hub's
+  // current minor, 1.0.0 ops included. The hub accepts ^1.
+  const SOURCE_EMITS = ['source.order.created', 'source.request.submitted'];
+  function fullSourceManifest(
+    pin: (op: string) => unknown,
+    claims: (op: string) => boolean = () => true,
+  ): Record<string, unknown> {
+    const SOURCE_OPS = ORDER_SOURCE_OPS.map((o) => o.name).filter(claims);
+    const writes = new Set(ORDER_SOURCE_OPS.filter((o) => o.effects === 'write').map((o) => o.name));
+    return {
+      metadata: { slug: 'tiny-src' },
+      tools: SOURCE_OPS.map((op) => ({
+        name: `tiny_src_${op}`,
+        handler: 'src/handlers/source.ts',
+        ...(writes.has(op) ? { effects: 'write' } : {}),
+      })),
+      cross_tenant_tools: SOURCE_OPS.map((op) => ({
+        tool_name: `tiny_src_${op}`,
+        resource_type: 'orders',
+        action: writes.has(op) ? 'write' : 'read',
+        description: `op ${op}`,
+        input_schema: { type: 'object', properties: {} },
+        provides: { interface: 'fulfilment-hub/order_source', op, version: pin(op) },
+      })),
+      events: { emits: SOURCE_EMITS.map((name) => ({ name })) },
+    };
+  }
+
+  it('passes an order source pinning every op it has at 1.12.0 (the Shopify shape)', () => {
+    const minor = (v: string) => Number(v.split('.')[1]);
+    const exists = (op: string) => minor(ORDER_SOURCE_OPS.find((o) => o.name === op)!.optionalSince ?? '1.0.0') <= 12;
+    const report = checkAdapterManifest(fullSourceManifest(() => '1.12.0', exists), 'order_source');
+    expect(failed(report), formatReport(report)).toEqual([]);
+  });
+
+  it('passes an order source pinning every 1.0.0 op at exactly 1.0.0', () => {
+    const report = checkAdapterManifest(
+      fullSourceManifest((op) => ORDER_SOURCE_OPS.find((o) => o.name === op)!.optionalSince ?? '1.0.0'),
+      'order_source',
+    );
+    expect(failed(report), formatReport(report)).toEqual([]);
+  });
+
+  it('fails a 1.0.0 op pinned below 1.0.0, outside 1.x, as a range, or as a non-string', () => {
+    for (const v of ['0.9.0', '2.0.0', '1.x', '^1', '1.2', 1, null, undefined]) {
+      const report = checkAdapterManifest(
+        fullSourceManifest((op) => (op === 'describe' ? v : '1.14.0')),
+        'order_source',
+      );
+      expect(failed(report), String(v)).toEqual(['provides.describe.version']);
+    }
+  });
+
+  it('still demands the exact 1.0.0 pin from a fulfilment provider', () => {
+    const m = providerManifest();
+    (m.cross_tenant_tools as { provides: { version: string } }[])[0]!.provides.version = '1.12.0';
+    expect(failed(checkAdapterManifest(m, 'fulfilment_provider'))).toEqual(['provides.describe.version']);
+  });
+
+  it('fails an optionalSince op pinned below its version', () => {
+    const report = checkAdapterManifest(
+      fullSourceManifest((op) => (op === 'get_stock_levels' ? '1.13.0' : '1.14.0')),
+      'order_source',
+    );
+    expect(failed(report)).toEqual(['provides.get_stock_levels.version']);
+  });
+
+  it('passes an order source that claims none of the optional ops', () => {
+    const optional = new Set(ORDER_SOURCE_OPS.filter((o) => o.optionalSince).map((o) => o.name));
+    const m = fullSourceManifest(() => '1.0.0');
+    m.tools = (m.tools as { name: string }[]).filter((t) => !optional.has(t.name.replace('tiny_src_', '')));
+    m.cross_tenant_tools = (m.cross_tenant_tools as { tool_name: string }[]).filter(
+      (t) => !optional.has(t.tool_name.replace('tiny_src_', '')),
+    );
+    const report = checkAdapterManifest(m, 'order_source');
     expect(failed(report), formatReport(report)).toEqual([]);
   });
 
