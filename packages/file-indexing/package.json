@@ -30,7 +30,7 @@
     "@sprigr/apps-app-sdk-latest": "npm:@sprigr/apps-app-sdk@0.15.1",
     "sql.js": "1.14.2",
     "typescript": "^5.6.0",
-    "vitest": "^2.0.0"
+    "vitest": "^4.1.11"
   },
   "license": "MIT",
   "repository": {
