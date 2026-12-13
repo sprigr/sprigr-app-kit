@@ -39,12 +39,23 @@ import type { D1Like, D1RunResult } from './types';
 export const REFRESH_LEASE_TTL_MS = 30_000;
 
 /**
- * The single bounded wait a loser takes, and only when its cached token is
- * genuinely dead. Action dispatch runs against a per-app 5 second budget,
- * so this stays an order of magnitude under it. In the common case the
- * loser waits zero.
+ * The longest a loser that passed its `deadline` polls for the winner's
+ * token, when its cached token is genuinely dead. Longer than a slow
+ * provider refresh, well under the lease TTL; the deadline wins when sooner.
  */
-export const REFRESH_LEASE_WAIT_MS = 500;
+export const REFRESH_LEASE_MAX_WAIT_MS = 6_000;
+
+/**
+ * The wait for a loser that passed no `deadline`: the pre-0.1.2 bound, so a
+ * consumer that bumps without opting in keeps its old budget.
+ */
+export const REFRESH_LEASE_NO_DEADLINE_WAIT_MS = 500;
+
+/** How often a loser re-reads the cached token while it waits. */
+export const REFRESH_LEASE_POLL_MS = 250;
+
+/** @deprecated Use `REFRESH_LEASE_NO_DEADLINE_WAIT_MS`; same value. */
+export const REFRESH_LEASE_WAIT_MS = REFRESH_LEASE_NO_DEADLINE_WAIT_MS;
 
 /**
  * A refresh for this actor is already in flight in another invocation, and
@@ -93,8 +104,20 @@ export interface RefreshLeaseConfig<T> {
   onContended?: () => void | Promise<void>;
   /** Override for tests. Defaults to `REFRESH_LEASE_TTL_MS`. */
   ttlMs?: number;
-  /** Override for tests. Defaults to `REFRESH_LEASE_WAIT_MS`. */
+  /**
+   * Longest a loser polls for the winner's token. Defaults to
+   * `REFRESH_LEASE_MAX_WAIT_MS` with a `deadline`, else `REFRESH_LEASE_NO_DEADLINE_WAIT_MS`.
+   */
+  maxWaitMs?: number;
+  /** @deprecated Alias for `maxWaitMs`; `maxWaitMs` wins when both are set. */
   waitMs?: number;
+  /** Poll interval while waiting. Defaults to `REFRESH_LEASE_POLL_MS`. */
+  pollMs?: number;
+  /**
+   * The caller's own deadline (epoch ms), e.g. `@sprigr/apps-fetch-budget`'s
+   * `Deadline`. The loser gives up at whichever comes first: this or `maxWaitMs`.
+   */
+  deadline?: { readonly at: number };
   /** Prefix for the diagnostic warnings, e.g. `[simpro-tokens]`. */
   logLabel?: string;
 }
@@ -217,11 +240,11 @@ export async function releaseRefreshLease(
  *      this is the common case: `REFRESH_BUFFER_MS` starts a refresh five
  *      minutes before actual expiry, so when the winner takes the lease
  *      the cached token is normally still good for minutes.
- *   2. Otherwise the token is genuinely dead. One bounded wait, re-read
- *      once, return it if usable.
- *   3. Otherwise throw `RefreshLeaseBusyError`, retryably. Blocking on the
- *      winner would blow the dispatch budget, which is what this design
- *      refuses to do.
+ *   2. Otherwise the token is genuinely dead. Re-read every `pollMs` and
+ *      return it once usable. A caller that passed its `deadline` polls
+ *      until that or `maxWaitMs`, whichever is sooner; one that passed none
+ *      stops at the old 500 ms, so it never outlives a budget it never named.
+ *   3. Otherwise throw `RefreshLeaseBusyError`, retryably.
  *
  * FAILS OPEN. A lease is a race narrower, not an availability dependency:
  * if the acquire throws (a D1 blip, or an install that has not applied the
@@ -269,13 +292,21 @@ async function tokenWhileAnotherCallerRefreshes<T>(
   actorKey: string,
   cfg: RefreshLeaseConfig<T>,
 ): Promise<T> {
+  const maxWaitMs =
+    cfg.maxWaitMs ?? cfg.waitMs ?? (cfg.deadline ? REFRESH_LEASE_MAX_WAIT_MS : REFRESH_LEASE_NO_DEADLINE_WAIT_MS);
+  const pollMs = Math.max(1, cfg.pollMs ?? REFRESH_LEASE_POLL_MS);
+  const stopAt = Math.min(Date.now() + maxWaitMs, cfg.deadline?.at ?? Infinity);
+
   const immediate = await cfg.cachedToken();
   if (immediate != null) return immediate;
 
-  await new Promise((resolve) => setTimeout(resolve, cfg.waitMs ?? REFRESH_LEASE_WAIT_MS));
-
-  const afterWait = await cfg.cachedToken();
-  if (afterWait != null) return afterWait;
+  for (;;) {
+    const remaining = stopAt - Date.now();
+    if (remaining <= 0) break;
+    await new Promise((resolve) => setTimeout(resolve, Math.min(pollMs, remaining)));
+    const token = await cfg.cachedToken();
+    if (token != null) return token;
+  }
 
   throw new RefreshLeaseBusyError(actorKey);
 }
