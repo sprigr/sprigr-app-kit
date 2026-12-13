@@ -36,7 +36,10 @@ export interface RestoreSpec<P, T = Record<string, unknown>> {
   /**
    * Rebuild or write back, through the PINNED connection. May return
    * `{ ok: false, error }` or throw; both become `restore_failed` and the
-   * before-image is kept. A successful result may carry `notRestored`
+   * before-image is kept. Set `writeMayHaveApplied: true` on the result, or
+   * on the thrown error, when the write may have landed (a timeout or drop
+   * after send, a 5xx): that answers `write_outcome_unknown` instead.
+   * A successful result may carry `notRestored`
    * (overrides the spec's static one, for a replay that only learns what it
    * could not write back while writing) and `extra`, spread into the success
    * payload for app-specific disclosure the model should read (a list of
@@ -51,6 +54,8 @@ export interface RestoreResult {
   ok: boolean;
   newId?: string;
   error?: string;
+  /** On a failure: the restore may have applied, so its outcome is unknown. */
+  writeMayHaveApplied?: boolean;
   notRestored?: string;
   extra?: Record<string, unknown>;
   /**
@@ -87,9 +92,12 @@ export interface UndoApplyOptions<E, P = E> {
 
 export type UndoApplyResult =
   | { ok: true; resource: string; original_id: string; connection: string | null; new_id: string | null; fidelity: UndoFidelity; not_restored?: string; note: string; [extra: string]: unknown }
-  | { ok: false; error: string; note: string };
+  | { ok: false; error: string; note: string; write_may_have_applied?: true };
 
-/** Run the reversal. Every failure names what it was and states that nothing changed. */
+/**
+ * Run the reversal. Every failure names what it was and states that nothing
+ * changed, except `write_outcome_unknown`, which says the restore may have applied.
+ */
 export async function runUndoApply<E, P = E>(args: ToolArgs, opts: UndoApplyOptions<E, P>): Promise<UndoApplyResult> {
   const ref = typeof args.ref === 'string' ? args.ref.trim() : '';
   if (!ref) return { ok: false, error: 'missing_ref', note: 'No before-image reference was supplied. Nothing was changed.' };
@@ -146,11 +154,23 @@ export async function runUndoApply<E, P = E>(args: ToolArgs, opts: UndoApplyOpti
   try {
     result = (await spec.restore(pinned, before, row)) ?? { ok: true };
   } catch (err) {
-    result = { ok: false, error: String(err) };
+    const mayHaveApplied = (err as { writeMayHaveApplied?: unknown } | null)?.writeMayHaveApplied === true;
+    result = { ok: false, error: String(err), ...(mayHaveApplied ? { writeMayHaveApplied: true } : {}) };
   }
   if (!result.ok) {
     // Leave the before-image in place: the platform has marked its token
     // spent, but a human may still want to see what was held.
+    if (result.writeMayHaveApplied === true) {
+      // "Refused, nothing restored" here would invite a second, manual restore.
+      return {
+        ok: false,
+        error: 'write_outcome_unknown',
+        write_may_have_applied: true,
+        note:
+          `The ${spec.resource} ${row.original_id} may have been restored: ${result.error ?? 'unknown error'}. ` +
+          'Read it back before restoring it again.',
+      };
+    }
     return {
       ok: false,
       error: 'restore_failed',
