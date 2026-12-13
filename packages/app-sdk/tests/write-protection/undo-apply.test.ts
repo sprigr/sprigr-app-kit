@@ -125,3 +125,43 @@ describe('0.8.5: note suffix and array guard', () => {
     expect(restore).not.toHaveBeenCalled();
   });
 });
+
+describe('a restore whose outcome is unknown (sprigr-app-kit#320)', () => {
+  function withRestore(restore: () => Promise<unknown>) {
+    const journal = { loadBefore: vi.fn(async () => ({ entity: 'e', original_id: 'P1', connection: 'm1', before: { title: 'A' } }) as never), dropBefore: vi.fn(async () => {}) };
+    const opts = { env: {}, journal, specs: { e: { resource: 'product', fidelity: 'full' as const, restore: restore as never } }, pin: (e: object) => e };
+    return { opts, journal };
+  }
+
+  it('a result marked writeMayHaveApplied answers write_outcome_unknown, never "refused"', async () => {
+    const { opts, journal } = withRestore(async () => ({ ok: false, error: 'timed out after send', writeMayHaveApplied: true }));
+    const r = await runUndoApply({ ref: 'cap_1' }, opts);
+    expect(r).toMatchObject({ ok: false, error: 'write_outcome_unknown', write_may_have_applied: true });
+    expect((r as { note: string }).note).toMatch(/may have been restored/);
+    expect((r as { note: string }).note).not.toMatch(/Nothing was restored/);
+    expect(journal.dropBefore).not.toHaveBeenCalled();
+  });
+
+  it('a thrown error carrying writeMayHaveApplied answers the same', async () => {
+    const { opts, journal } = withRestore(async () => {
+      throw Object.assign(new Error('POST dropped after send'), { writeMayHaveApplied: true });
+    });
+    const r = await runUndoApply({ ref: 'cap_1' }, opts);
+    expect(r).toMatchObject({ ok: false, error: 'write_outcome_unknown', write_may_have_applied: true });
+    expect((r as { note: string }).note).toMatch(/POST dropped after send/);
+    expect(journal.dropBefore).not.toHaveBeenCalled();
+  });
+
+  it('a plain refusal or throw stays restore_failed with no outcome flag', async () => {
+    const refusals = [
+      async () => ({ ok: false, error: '422' }),
+      async () => ({ ok: false, error: '422', writeMayHaveApplied: false }),
+      async () => { throw new Error('422'); },
+    ];
+    for (const restore of refusals) {
+      const r = await runUndoApply({ ref: 'cap_1' }, withRestore(restore).opts);
+      expect(r).toMatchObject({ ok: false, error: 'restore_failed' });
+      expect(r).not.toHaveProperty('write_may_have_applied');
+    }
+  });
+});

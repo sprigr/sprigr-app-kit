@@ -79,8 +79,8 @@ importers:
         specifier: 1.20.2
         version: 1.20.2(next@15.5.28(react-dom@19.0.0(react@19.0.0))(react@19.0.0))(wrangler@4.114.0(@cloudflare/workers-types@5.20260724.1))
       '@sprigr/apps-app-sdk':
-        specifier: 0.15.1
-        version: 0.15.1
+        specifier: 0.61.0
+        version: 0.61.0
       '@sprigr/apps-d1-kv':
         specifier: 0.2.0
         version: 0.2.0
@@ -345,6 +345,15 @@ importers:
         specifier: ^2.0.0
         version: 2.1.9(@types/node@22.20.1)(jsdom@30.1.3(@noble/hashes@1.8.0))(terser@5.16.9)
 
+  packages/buying-core:
+    devDependencies:
+      typescript:
+        specifier: ^5.6.0
+        version: 5.9.3
+      vitest:
+        specifier: ^2.0.0
+        version: 2.1.9(@types/node@22.20.1)(jsdom@30.1.3(@noble/hashes@1.8.0))(terser@5.16.9)
+
   packages/d1-kv:
     devDependencies:
       '@cloudflare/workers-types':
@@ -562,6 +571,15 @@ importers:
         specifier: ^2.0.0
         version: 2.1.9(@types/node@22.20.1)(jsdom@30.1.3(@noble/hashes@1.8.0))(terser@5.16.9)
 
+  packages/reporting-core:
+    devDependencies:
+      typescript:
+        specifier: ^5.6.0
+        version: 5.9.3
+      vitest:
+        specifier: ^2.0.0
+        version: 2.1.9(@types/node@22.20.1)(jsdom@30.1.3(@noble/hashes@1.8.0))(terser@5.16.9)
+
   packages/sync-cursor:
     devDependencies:
       '@cloudflare/workers-types':
@@ -612,6 +630,18 @@ importers:
         version: 2.1.9(@types/node@22.20.1)(jsdom@30.1.3(@noble/hashes@1.8.0))(terser@5.16.9)
 
   packages/undo-journal:
+    devDependencies:
+      '@cloudflare/workers-types':
+        specifier: ^4.20240909.0
+        version: 4.20260702.1
+      typescript:
+        specifier: ^5.6.0
+        version: 5.9.3
+      vitest:
+        specifier: ^2.0.0
+        version: 2.1.9(@types/node@22.20.1)(jsdom@30.1.3(@noble/hashes@1.8.0))(terser@5.16.9)
+
+  packages/vendor-simulator:
     devDependencies:
       '@cloudflare/workers-types':
         specifier: ^4.20240909.0
@@ -2478,7 +2508,9 @@ packages:
   '@smithy/core@3.29.8':
     resolution: {integrity: sha512-rpCbCV+TimOBi3VLNBMmtTvgfOWcFIEAru3+TFlG87SL2F+te4jOnnNR+cf3uR4eJ5Qf4LnT80fqnBKgPRS6zA==}
     engines: {node: '>=18.0.0'}
-    deprecated: Deprecated due to a bug in custom logger data redaction. See https://github.com/aws/aws-sdk-js-v3/issues/8393.
+    deprecated: |-
+      Deprecated due to a bug in custom logger data redaction. Upgrade to the latest version. If you used a custom logger with this
+        version, review your logs and rotate any credentials or other secrets. See https://github.com/aws/aws-sdk-js-v3/issues/8393.
 
   '@smithy/credential-provider-imds@4.4.13':
     resolution: {integrity: sha512-X+2HNZhWi5i3rJsCas0LPf6fTQUaKyJ40zd8aTO/bwpRfpU3biYaqLr7C1WMibL7PVKJalpi1PyybjGPNoHC8Q==}
@@ -2647,6 +2679,10 @@ packages:
 
   '@sprigr/apps-app-sdk@0.18.0':
     resolution: {integrity: sha512-zB4zz28rdXTh0a/28QVyl1B10xLAUiOt/hSkqpsKiKWKr9hpB+Sm6r4BKIKzG0NuMlkMsH0UTZt/5kKLnpB8ew==}
+    hasBin: true
+
+  '@sprigr/apps-app-sdk@0.61.0':
+    resolution: {integrity: sha512-d1M6lus/CrvqlqX4klaWflfI7xytNoY2+I7lKDweRUHor90DNuZfXtMrfICG6hwQto8OFolOsG4sS3cQaGVXyA==}
     hasBin: true
 
   '@sprigr/apps-d1-kv@0.2.0':
@@ -3904,6 +3940,7 @@ packages:
 
   tldts-core@7.4.20:
     resolution: {integrity: sha512-C630TWXZCZmLq0F2bW4QqwnaaxCQ/svpAqvJwnC4JvgEM5ohhBnGsEzTLSOXcN+xjz+kEaHS5uoWIw2klnqd0A==}
+    deprecated: Partial release, see https://github.com/remusao/tldts/issues/2735. Use >=7.4.22.
 
   tldts@7.4.19:
     resolution: {integrity: sha512-48dH6aSpQnpbzDUc4vIQZ1VjB8tkK+e8c1yx05/SZK+rkssgjEOlxDd/yU8/a4vGYQ9vRgJr9dwMq9TJ0b3X2Q==}
@@ -5977,6 +6014,8 @@ snapshots:
   '@sprigr/apps-app-sdk@0.15.1': {}
 
   '@sprigr/apps-app-sdk@0.18.0': {}
+
+  '@sprigr/apps-app-sdk@0.61.0': {}
 
   '@sprigr/apps-d1-kv@0.2.0': {}
 

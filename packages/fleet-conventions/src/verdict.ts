@@ -203,8 +203,11 @@ export function isUnactionableRuling(body: string): boolean {
 }
 
 /** Anchored "this body opens as a reviewer comment" test. Same prefix the FORM
- *  pattern anchors on, without requiring the verdict line to follow. */
-const REVIEWER_ANCHOR_RE = /^(?:<!--\s*verdict\s+sha=[^>]*-->\s*\n?)?\s*(?:#{1,6}\s*)?[*_]*\[tech-lead-reviewer\]/i;
+ *  pattern anchors on, without requiring the verdict line to follow. Also
+ *  admits a lane reviewer's own tag (`[tech-lead-reviewer-apps]` etc.), which
+ *  no reader accepts, so the post-time checks refuse that verdict instead of
+ *  letting it post invisible (sprigr-team#14736). */
+const REVIEWER_ANCHOR_RE = /^(?:<!--\s*verdict\s+sha=[^>]*-->\s*\n?)?\s*(?:#{1,6}\s*)?[*_]*\[tech-lead-reviewer(?:-[a-z0-9]+)*\]/i;
 
 /** How far into a body a `VERDICT:` line still counts as this comment's own
  *  ruling attempt rather than a quotation buried in prose. */
@@ -283,9 +286,18 @@ function withoutMarkdownCode(body: string): string {
  * reviewer-anchored body with a `VERDICT:` ANYWHERE: that re-introduces the
  * deep-quote regression the window was added to prevent. The marker clause
  * catches every observed #12926 case without it.)
+ *
+ * A body that OPENS with the machine marker (`VERDICT_MARKER_STRIP_RE`, the
+ * position the CI gate re-derives) is refused without the reviewer anchor:
+ * only a verdict starts that way, so failing the form there means invisible.
+ * sprigr-apps#5281: sprigr-app-kit#299 comment 6907882728 put the receipt
+ * between the marker and `[tech-lead-reviewer] VERDICT:`, missed the anchor,
+ * posted, and the review-gate then found "no verdict". The readers stay
+ * literal (sprigr-team#14736); this only refuses the post.
  */
 export function wouldPostInvisibleVerdict(body: string): boolean {
   if (TECH_LEAD_VERDICT_FORM_RE.test(body)) return false;
+  if (VERDICT_MARKER_STRIP_RE.test(body)) return true;
   if (!REVIEWER_ANCHOR_RE.test(body)) return false;
   if (VERDICT_MARKER_RE.test(withoutMarkdownCode(body))) return true;
   return isMalformedVerdictPost(body);
