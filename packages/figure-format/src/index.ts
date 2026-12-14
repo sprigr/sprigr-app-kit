@@ -4,8 +4,8 @@
  * both outputs are already in front of users:
  *
  * - App formats (`number`, `integer`, `currency`, `percent_fraction`) are the
- *   sprigr-analytics grid's `figureText`: Intl en-AU, rounded by the engine on
- *   the stored double (1.005 is "1"), "-0" kept as Intl prints it.
+ *   sprigr-analytics grid's `figureText`: Intl en-AU, rounded by the engine from
+ *   the shortest decimal (10000.005 is "10,000.01"), "-0" kept as Intl prints it.
  * - Ledger formats (`number_ledger`, `aud`, `percent`, `date`, `duration`,
  *   `text`) are sprigr-team's figures-ledger `formatFigureValue`: its own
  *   EPSILON half-up rounding, and "-" only when the rounded value is not zero.
