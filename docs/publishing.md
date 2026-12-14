@@ -10,6 +10,7 @@ Every package under `packages/` publishes to npm, so apps (internal and external
 | `@sprigr/apps-sync-cursor` | |
 | `@sprigr/apps-dedup-latch` | |
 | `@sprigr/apps-fleet-conventions` | Pure functions, no runtime deps. Shared with sprigr-team's `@sprigr/team-shared`. |
+| `@sprigr/apps-figure-format` | Pure functions, no runtime deps. The analytics grid's and the figures ledger's number formats. |
 | `@sprigr/apps-fetch-budget` | |
 | `@sprigr/apps-acl-identity-link` | Structural types, no runtime deps. |
 | `@sprigr/apps-undo-journal` | |
