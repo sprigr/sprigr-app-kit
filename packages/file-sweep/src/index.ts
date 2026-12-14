@@ -9,7 +9,7 @@
  *     files: env.SPRIGR.files,
  *     prefixes: ['read_file/'],
  *     classify: (key) => (OFFLOAD_KEY.test(key) ? 'read_file' : null),
- *     isExpired: (uploadedMs, startedAt) => uploadedMs + LIFE_MS < startedAt,
+ *     isExpired: (uploadedMs, asOf) => uploadedMs + LIFE_MS < asOf,   // asOf: this tick's time
  *     mode: 'delete',
  *     walkId: new Date().toISOString().slice(0, 10),
  *     state: { read: () => getSetting(db, KEY), write: (raw) => setSetting(db, KEY, raw) },
@@ -36,6 +36,8 @@ export type {
   FileSweepResult,
   FileSweepState,
   FileSweepStateStore,
+  FileSweepStopReason,
+  RolledOverWalk,
   SweepFileEntry,
   SweepFilesApi,
   Tally,
