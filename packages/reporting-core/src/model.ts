@@ -135,8 +135,10 @@ export const MODEL_PROBLEMS = [
   'formula_cycle', 'bad_fiscal_month', 'bad_week_start', 'bad_date', 'period_range_inverted',
   'rollup_dimension_not_on_stream', 'rollup_measure_unknown', 'rollup_measure_not_additive',
   'reserved_table_name', 'reserved_name', 'stream_filter_invalid', 'stream_filter_not_on_stream',
-  'history_invalid', 'history_dimension_not_on_stream', 'history_on_flow_stream',
+  'history_invalid', 'history_dimension_not_on_stream', 'history_on_flow_stream', 'label_too_long',
 ] as const;
+/** The longest label a model holds, counted after trimming. A longer one is a problem, never cut (#340). */
+export const MAX_LABEL_LENGTH = 120;
 export type ModelProblemReason = (typeof MODEL_PROBLEMS)[number];
 
 export interface ModelProblem { reason: ModelProblemReason; path: string; detail: string }
@@ -190,7 +192,12 @@ export function validateModel(input: unknown): ModelValidation {
     bad('reserved_table_name', path, `"${name}" is a name the compiler gives a stage of its statement, so the table would not be read`);
     return null;
   };
-  const label = (v: unknown, fallback: string): string => (typeof v === 'string' && v.trim() !== '' ? v.trim().slice(0, 120) : fallback);
+  const label = (v: unknown, fallback: string, path: string): string => {
+    if (typeof v !== 'string' || v.trim() === '') return fallback;
+    const text = v.trim();
+    if (text.length > MAX_LABEL_LENGTH) bad('label_too_long', `${path}.label`, `a label is at most ${MAX_LABEL_LENGTH} characters and this one is ${text.length}`);
+    return text;
+  };
   const unique = (seen: Set<string>, k: string, path: string): boolean => {
     if (seen.has(k)) { bad('duplicate_key', path, `"${k}" is used twice`); return false; }
     seen.add(k);
@@ -205,7 +212,7 @@ export function validateModel(input: unknown): ModelValidation {
     if (!isRec(raw)) { bad('missing_field', path, 'a dimension must be an object'); return; }
     const k = key(raw.key, `${path}.key`);
     if (k === null || !unique(dimKeys, k, `${path}.key`)) return;
-    const dim: ModelDimension = { key: k, label: label(raw.label, k), properties: [] };
+    const dim: ModelDimension = { key: k, label: label(raw.label, k, path), properties: [] };
     if (raw.table !== undefined) {
       const table = tableName(raw.table, `${path}.table`);
       const code = ident(raw.code, `${path}.code`);
@@ -221,7 +228,7 @@ export function validateModel(input: unknown): ModelValidation {
       const pk = key(rawProp.key, `${propPath}.key`);
       const column = ident(rawProp.column, `${propPath}.column`);
       if (pk === null || column === null || !unique(propKeys, pk, `${propPath}.key`)) return;
-      dim.properties.push({ key: pk, label: label(rawProp.label, pk), column });
+      dim.properties.push({ key: pk, label: label(rawProp.label, pk, propPath), column });
     });
     if (raw.via !== undefined && raw.via !== null) {
       if (!isRec(raw.via)) { bad('missing_field', `${path}.via`, 'via must be an object'); } else {
@@ -337,7 +344,7 @@ export function validateModel(input: unknown): ModelValidation {
       const ck = key(rawCol.key, `${colPath}.key`);
       const col = ident(rawCol.column, `${colPath}.column`);
       if (ck === null || col === null || !unique(columnKeys, ck, `${colPath}.key`)) return;
-      columns.push({ key: ck, label: label(rawCol.label, ck), column: col });
+      columns.push({ key: ck, label: label(rawCol.label, ck, colPath), column: col });
     });
     const rollups: ModelRollup[] = [];
     const rollupKeys = new Set<string>();
@@ -363,7 +370,7 @@ export function validateModel(input: unknown): ModelValidation {
       });
       rollups.push({ key: rk, table: rollupTable, date: rollupDate, dimension_keys: kept, measure_columns });
     });
-    const stream: ModelStream = { key: k, label: label(raw.label, k), table, date, dimension_keys, columns, rollups };
+    const stream: ModelStream = { key: k, label: label(raw.label, k, path), table, date, dimension_keys, columns, rollups };
     if (raw.where !== undefined && raw.where !== null) {
       const where = streamFilter(raw.where, `${path}.where`, 0, dimension_keys);
       if (where !== null) stream.where = where;
@@ -394,14 +401,14 @@ export function validateModel(input: unknown): ModelValidation {
     if (hasFormula === hasAgg) { bad('measure_shape', path, 'a measure is either an agg over a column or a formula, not both and not neither'); return; }
     if (hasFormula) {
       if (typeof raw.formula !== 'string') { bad('formula_invalid', `${path}.formula`, 'a formula must be text'); return; }
-      measures.push({ key: k, label: label(raw.label, k), formula: raw.formula, format });
+      measures.push({ key: k, label: label(raw.label, k, path), formula: raw.formula, format });
       return;
     }
     if (!(MEASURE_AGGS as readonly unknown[]).includes(raw.agg)) { bad('unknown_agg', `${path}.agg`, `agg must be one of ${MEASURE_AGGS.join(', ')}`); return; }
     const agg = raw.agg as MeasureAgg;
     const stream = raw.stream === undefined ? defaultStream : raw.stream;
     if (typeof stream !== 'string' || !streamKeys.has(stream)) { bad('unknown_stream', `${path}.stream`, `no stream "${String(stream)}"`); return; }
-    const measure: ModelBaseMeasure = { key: k, label: label(raw.label, k), agg, stream, format, snapshot: raw.snapshot === true };
+    const measure: ModelBaseMeasure = { key: k, label: label(raw.label, k, path), agg, stream, format, snapshot: raw.snapshot === true };
     if (raw.column !== undefined || agg !== 'count') {
       const column = ident(raw.column, `${path}.column`);
       if (column === null) return;
@@ -481,7 +488,7 @@ export function validateModel(input: unknown): ModelValidation {
     const { from, to } = raw;
     if (!isIsoDate(from) || !isIsoDate(to)) { bad('bad_date', path, 'from and to must be YYYY-MM-DD'); return; }
     if (to < from) { bad('period_range_inverted', path, 'to is before from'); return; }
-    custom.push({ key: k, label: label(raw.label, k), from, to });
+    custom.push({ key: k, label: label(raw.label, k, path), from, to });
   });
 
   if (problems.length > 0) return { ok: false, problems };
