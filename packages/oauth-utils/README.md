@@ -155,3 +155,9 @@ sends a dead refresh token a second time. Set
 `ProviderConfig.shouldRetryRefresh(err)` and return false to throw at once.
 The error is thrown as it is and does not count toward the invalid_grant
 streak. A gate that throws counts as "retry".
+
+Once the gate returns false, the caller owns the final verdict: the error
+still has `terminal: false`, and the three-strikes invalid_grant escalation
+never runs for that install. Set the gate only where your own code turns
+the refusal into a reconnect (as actor-connections does from
+`classifyRefreshError`).

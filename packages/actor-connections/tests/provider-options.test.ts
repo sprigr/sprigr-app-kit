@@ -344,3 +344,148 @@ describe('GitHub-shaped refusals sent with a 200 (oauth-utils 0.6.1)', () => {
     expect((err as Error).name).toBe('AppCredentialsError');
   });
 });
+
+describe('reporting older connections only when they are alive (0.1.4)', () => {
+  async function seed(c: ReturnType<typeof makeConnections>, env: TestEnv) {
+    fakeAcme();
+    await connectAs(c, env, ALICE, 'code-alice');
+    await c.personal.tokenStore(env).delete('u:usr_alice:state_reported');
+  }
+  const bridge = () => vi.fn(async () => ({ ok: true, changed: true }));
+
+  it('skips a row whose last refresh failed, and reports it once it recovers', async () => {
+    const reportState = bridge();
+    const c = makeConnections();
+    const env = makeEnv();
+    await seed(c, env);
+    await c.rows(env).markRefreshFailed('u:usr_alice', 'invalid_grant');
+    env.SPRIGR = { connect: { reportState } };
+    expect(await c.reportUnreported(env)).toBe(0);
+    await c.rows(env).markRefreshed('u:usr_alice');
+    expect(await c.reportUnreported(env)).toBe(1);
+    expect(reportState).toHaveBeenCalledTimes(1);
+  });
+
+  it('skips a row with no refresh token stored', async () => {
+    const reportState = bridge();
+    const c = makeConnections();
+    const env = makeEnv();
+    await seed(c, env);
+    await c.personal.tokenStore(env).delete('u:usr_alice:refresh_token');
+    env.SPRIGR = { connect: { reportState } };
+    expect(await c.reportUnreported(env)).toBe(0);
+    expect(reportState).not.toHaveBeenCalled();
+  });
+
+  it('reports a row whose access token never expires and that stores no refresh token, as status() does', async () => {
+    const reportState = bridge();
+    const c = makeConnections();
+    const env = makeEnv();
+    await seed(c, env);
+    await c.personal.tokenStore(env).delete('u:usr_alice:refresh_token');
+    await c.personal.tokenStore(env).put('u:usr_alice:expires_at', 'never');
+    env.SPRIGR = { connect: { reportState } };
+    expect(await c.run.status(env, ALICE)).toMatchObject({ connected: true });
+    expect(reportState).toHaveBeenCalledTimes(1);
+    expect(reportState).toHaveBeenLastCalledWith('u:usr_alice', { connected: true, label: 'Alice' });
+  });
+
+  it('asks the app (hooks.reportable, or a one-off filter)', async () => {
+    const reportState = bridge();
+    const reportable = vi.fn(async () => false);
+    const c = makeConnections({ hooks: { reportable } });
+    const env = makeEnv();
+    await seed(c, env);
+    env.SPRIGR = { connect: { reportState } };
+    expect(await c.reportUnreported(env)).toBe(0);
+    expect(reportable).toHaveBeenCalledWith(env, expect.objectContaining({ actor_key: 'u:usr_alice' }));
+    const c2 = makeConnections();
+    expect(await c2.reportUnreported(env, { filter: () => false })).toBe(0);
+    expect(reportState).not.toHaveBeenCalled();
+  });
+
+  it('labels from display_name, email, then account_id, or the app\'s hook', async () => {
+    const reportState = bridge();
+    const c = makeConnections();
+    const env = makeEnv();
+    await seed(c, env);
+    await env.DB.prepare('UPDATE acme_connections SET display_name = NULL, email = NULL WHERE actor_key = ?').bind('u:usr_alice').run();
+    env.SPRIGR = { connect: { reportState } };
+    await c.reportUnreported(env);
+    expect(reportState).toHaveBeenLastCalledWith('u:usr_alice', { connected: true, label: 'acct-alice' });
+    await c.personal.tokenStore(env).delete('u:usr_alice:state_reported');
+    const c2 = makeConnections({ hooks: { reportLabel: async () => 'Alice at Acme' } });
+    await c2.reportUnreported(env);
+    expect(reportState).toHaveBeenLastCalledWith('u:usr_alice', { connected: true, label: 'Alice at Acme' });
+  });
+
+  it('falls back to display_name, email, then account_id when the label hook returns null', async () => {
+    const reportState = bridge();
+    const c = makeConnections({ hooks: { reportLabel: async () => null } });
+    const env = makeEnv();
+    await seed(c, env);
+    env.SPRIGR = { connect: { reportState } };
+    await c.reportUnreported(env);
+    expect(reportState).toHaveBeenLastCalledWith('u:usr_alice', { connected: true, label: 'Alice' });
+  });
+});
+
+describe('a refusal the provider reads as final is sent once (0.1.4)', () => {
+  // A bare invalid_grant (no description) is non-terminal in oauth-utils:
+  // the rotation-race signature it retries once.
+  function bareInvalidGrant(acme: ReturnType<typeof fakeAcme>) {
+    const real = acme.impl.getMockImplementation()!;
+    acme.impl.mockImplementation(async (input, init) => {
+      if (String(input).endsWith('/oauth/token')) {
+        acme.calls.push({ url: String(input) } as never);
+        return new Response(JSON.stringify({ error: 'invalid_grant' }), { status: 400, headers: { 'content-type': 'application/json' } });
+      }
+      return real(input, init);
+    });
+  }
+
+  it('no jittered retry of a dead refresh token', async () => {
+    const acme = fakeAcme();
+    const c = makeConnections({}, { classifyRefreshError: (e) => (e.errorCode === 'invalid_grant' ? 'lost' : undefined) });
+    const env = makeEnv();
+    await connectAs(c, env, ALICE, 'code-alice');
+    await expireAlice(c, env);
+    bareInvalidGrant(acme);
+    const before = acme.tokenCalls().length;
+    const err = await c.getAccessToken(env, ALICE).catch((e: unknown) => e);
+    expect(isNotConnectedError(err)).toBe(true);
+    expect(acme.tokenCalls().length - before).toBe(1);
+  });
+
+  it('without a classifier the retry stays', async () => {
+    const acme = fakeAcme();
+    const c = makeConnections();
+    const env = makeEnv();
+    await connectAs(c, env, ALICE, 'code-alice');
+    await expireAlice(c, env);
+    bareInvalidGrant(acme);
+    const before = acme.tokenCalls().length;
+    await c.getAccessToken(env, ALICE).catch(() => {});
+    expect(acme.tokenCalls().length - before).toBe(2);
+  });
+});
+
+describe('a GitHub-shaped refusal at the code exchange (oauth-utils 0.6.1)', () => {
+  it('a 200 bad_verification_code fails the connect and stores nothing', async () => {
+    const acme = fakeAcme();
+    const real = acme.impl.getMockImplementation()!;
+    acme.impl.mockImplementation(async (input, init) => {
+      const body = typeof init?.body === 'string' ? new URLSearchParams(init.body) : init?.body instanceof URLSearchParams ? init.body : null;
+      if (String(input).endsWith('/oauth/token') && body?.get('grant_type') === 'authorization_code') {
+        return new Response(JSON.stringify({ error: 'bad_verification_code', error_description: 'The code passed is incorrect or expired.' }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return real(input, init);
+    });
+    const c = makeConnections();
+    const env = makeEnv();
+    const { callback } = await connectAs(c, env, ALICE, 'code-alice');
+    expect(callback).toMatchObject({ ok: false });
+    expect(await c.rows(env).get('u:usr_alice')).toBeNull();
+    expect(await c.personal.tokenStore(env).get('u:usr_alice:access_token')).toBeNull();
+  });
+});

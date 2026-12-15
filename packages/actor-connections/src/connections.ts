@@ -19,7 +19,7 @@ import {
   type ExecutionContextLike,
   type OAuthState,
 } from '@sprigr/apps-app-sdk';
-import { exchangeAuthCode, type AuthCodeResponse, type ProviderConfig } from '@sprigr/apps-oauth-utils';
+import { exchangeAuthCode, type AuthCodeResponse, type OAuthError, type ProviderConfig } from '@sprigr/apps-oauth-utils';
 import { makeOAuthCompletions, makeOAuthRefusals, makePendingOAuthStore } from '@sprigr/apps-pending-oauth';
 import { agentBindRefusal, bouncerRedirectUri, buildAuthorizeUrl, isSharedAgentCaller, newPkce, reportConnectionState, reportLabel, resolveUrl, type ConnectionStateReport, type BouncerEnv } from './oauth';
 import { connectionRows, parseSettings, type ConnectionRows } from './store';
@@ -42,6 +42,7 @@ import type {
   ConnectionRow,
   ConnectionSettings,
   PendingState,
+  RefreshVerdict,
   RevokeOutcome,
   TableNames,
   ToolAnswer,
@@ -173,7 +174,13 @@ export function createActorConnections<Env extends object>(config: ActorConnecti
       clientId: creds.clientId,
       clientSecret: creds.clientSecret,
       ...(provider.tokenAuth ? { clientAuth: provider.tokenAuth } : {}),
+      ...(provider.classifyRefreshError ? { shouldRetryRefresh: (err: OAuthError) => noRetryVerdicts(provider.classifyRefreshError!(err)) } : {}),
     };
+  }
+
+  /** Retry a non-terminal refusal unless the provider reads it as final. */
+  function noRetryVerdicts(verdict: RefreshVerdict): boolean {
+    return verdict !== 'lost' && verdict !== 'app_credentials';
   }
 
   const refreshTimeoutMs = config.refreshTimeoutMs ?? REFRESH_TIMEOUT_MS;
@@ -209,14 +216,23 @@ export function createActorConnections<Env extends object>(config: ActorConnecti
    * reportState. Once per connection (a marker beside its tokens); a no-op
    * when the bridge has no reportState, so it is tried again later.
    */
-  async function reportOnce(env: Env, key: string, row?: ConnectionRow | null): Promise<boolean> {
+  async function reportOnce(env: Env, key: string, row?: ConnectionRow | null, filter?: (row: ConnectionRow) => boolean): Promise<boolean> {
     try {
-      const marker = `${personal.prefix(key)}${REPORTED}`;
+      const p = personal.prefix(key);
       const store = personal.tokenStore(env);
+      const marker = `${p}${REPORTED}`;
       if (await store.get(marker)) return false;
       const r = row ?? (await rows(env).get(key));
       if (!r) return false;
-      const label = reportLabel({ label: r.display_name ?? null, email: r.email ?? null });
+      // Never announce a dead connection as connected. Live is status()'s
+      // test: a refresh token, or an access token that never expires.
+      if (!(await personal.hasRefreshToken(env, key)) && (await personal.tokenExpiry(env, key)) !== 'never') return false;
+      // markRefreshed clears the failure, so any failure here is the latest.
+      if (r.last_refresh_failed_at != null) return false;
+      if (filter && !filter(r)) return false;
+      if (config.hooks?.reportable && !(await config.hooks.reportable(env, r))) return false;
+      const fromHook = config.hooks?.reportLabel ? reportLabel({ label: await config.hooks.reportLabel(env, r) }) : null;
+      const label = fromHook ?? reportLabel({ label: r.display_name ?? null, email: r.email ?? r.account_id ?? null });
       if (!(await reportConnectionState(env, key, { connected: true, label }, logLabel))) return false;
       await store.put(marker, '1');
       return true;
@@ -232,9 +248,9 @@ export function createActorConnections<Env extends object>(config: ActorConnecti
    * from a scheduled tick so they show in the Connections panel without a
    * reconnect. Returns how many were reported.
    */
-  async function reportUnreported(env: Env): Promise<number> {
+  async function reportUnreported(env: Env, opts: { filter?: (row: ConnectionRow) => boolean } = {}): Promise<number> {
     let n = 0;
-    for (const r of await rows(env).list()) if (await reportOnce(env, r.actor_key, r)) n += 1;
+    for (const r of await rows(env).list()) if (await reportOnce(env, r.actor_key, r, opts.filter)) n += 1;
     return n;
   }
 
