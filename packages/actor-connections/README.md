@@ -193,6 +193,35 @@ And on the calls:
   failure first, then the others, so one transient failure does not park the
   admin connection.
 
+## Upgrading
+
+What changes with no option set, so an app bumping its pin knows what it gets.
+
+From 0.1.1 to 0.1.2:
+
+- A refusal for a refresh token another caller already rotated is
+  `RefreshDeferredError`, not a lost connection.
+- Each connection is reported with `reportState` once, on its next refresh or
+  status read. An app coming from 0.1.1 never wrote the marker, so every
+  existing connection is reported one more time; reportState is idempotent.
+  The report runs inside the refresh latch, so a slow platform bridge adds to
+  that one refresh's wait.
+- An empty `scopes` list sends no `scope` parameter.
+- `getBackgroundAccessToken` tries admin rows with no recorded failure first.
+- GitHub's `bad_refresh_token` reads as a lost connection and
+  `incorrect_client_credentials` as the app's credentials.
+- A 200 token reply with no access token is refused, not stored
+  (oauth-utils 0.6.0).
+
+From 0.1.2 to 0.1.3 (oauth-utils 0.6.1):
+
+- Every token request sends `Accept: application/json`; a form-encoded reply
+  is still read.
+- A 2xx token reply carrying an `error` is an `OAuthError` with that code, so
+  GitHub's 200 errors reach `classifyRefreshError` and the codes above.
+- A 200 refresh reply with a new refresh token but no access token stores the
+  new refresh token before it is refused.
+
 ## Not covered
 
 - Several connections per actor (two mailboxes, several companies): one
