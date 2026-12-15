@@ -145,3 +145,13 @@ would, with the code in `errorCode`, so a caller's classification sees it.
 A 200 refresh reply with a new `refresh_token` but no `access_token` is still
 refused, but the new refresh token is stored first, so a provider with
 single-use refresh tokens does not lose the chain.
+
+## Skipping the refresh retry (0.6.2)
+
+`refreshAndPersist` retries a non-terminal failure once, after a short
+jitter, because a bare `invalid_grant` is often a sibling's rotation race.
+When the provider's own reading says the failure is final, that retry only
+sends a dead refresh token a second time. Set
+`ProviderConfig.shouldRetryRefresh(err)` and return false to throw at once.
+The error is thrown as it is and does not count toward the invalid_grant
+streak. A gate that throws counts as "retry".
