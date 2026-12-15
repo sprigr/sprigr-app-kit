@@ -310,3 +310,37 @@ describe('connections made before the app moved onto the package', () => {
     expect(reportState).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('GitHub-shaped refusals sent with a 200 (oauth-utils 0.6.1)', () => {
+  function answer200(acme: ReturnType<typeof fakeAcme>, error: string) {
+    const real = acme.impl.getMockImplementation()!;
+    acme.impl.mockImplementation(async (input, init) => {
+      if (String(input).endsWith('/oauth/token')) {
+        return new Response(JSON.stringify({ error, error_description: 'refused' }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return real(input, init);
+    });
+  }
+
+  it('bad_refresh_token at 200 is a lost connection', async () => {
+    const acme = fakeAcme();
+    const c = makeConnections();
+    const env = makeEnv();
+    await connectAs(c, env, ALICE, 'code-alice');
+    await expireAlice(c, env);
+    answer200(acme, 'bad_refresh_token');
+    const err = await c.getAccessToken(env, ALICE).catch((e: unknown) => e);
+    expect(isNotConnectedError(err)).toBe(true);
+  });
+
+  it('incorrect_client_credentials at 200 is the app\'s credentials', async () => {
+    const acme = fakeAcme();
+    const c = makeConnections();
+    const env = makeEnv();
+    await connectAs(c, env, ALICE, 'code-alice');
+    await expireAlice(c, env);
+    answer200(acme, 'incorrect_client_credentials');
+    const err = await c.getAccessToken(env, ALICE).catch((e: unknown) => e);
+    expect((err as Error).name).toBe('AppCredentialsError');
+  });
+});
