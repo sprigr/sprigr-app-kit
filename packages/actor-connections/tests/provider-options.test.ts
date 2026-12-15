@@ -446,3 +446,23 @@ describe('a refusal the provider reads as final is sent once (0.1.4)', () => {
     expect(acme.tokenCalls().length - before).toBe(2);
   });
 });
+
+describe('a GitHub-shaped refusal at the code exchange (oauth-utils 0.6.1)', () => {
+  it('a 200 bad_verification_code fails the connect and stores nothing', async () => {
+    const acme = fakeAcme();
+    const real = acme.impl.getMockImplementation()!;
+    acme.impl.mockImplementation(async (input, init) => {
+      const body = typeof init?.body === 'string' ? new URLSearchParams(init.body) : init?.body instanceof URLSearchParams ? init.body : null;
+      if (String(input).endsWith('/oauth/token') && body?.get('grant_type') === 'authorization_code') {
+        return new Response(JSON.stringify({ error: 'bad_verification_code', error_description: 'The code passed is incorrect or expired.' }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return real(input, init);
+    });
+    const c = makeConnections();
+    const env = makeEnv();
+    const { callback } = await connectAs(c, env, ALICE, 'code-alice');
+    expect(callback).toMatchObject({ ok: false });
+    expect(await c.rows(env).get('u:usr_alice')).toBeNull();
+    expect(await c.personal.tokenStore(env).get('u:usr_alice:access_token')).toBeNull();
+  });
+});
