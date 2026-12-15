@@ -130,4 +130,18 @@ refresh token is left alone), non-terminal on a code exchange.
 sent) and `fields`, the rest of the token response with `access_token`,
 `refresh_token` and `id_token` removed. Some providers name who signed in only
 there (Gorgias in the id_token, MYOB in `user`). Read what you need from them;
-never persist `fields` whole.
+never persist `fields` whole (only top-level tokens are removed; a nested one, like Slack's `authed_user.access_token`, stays).
+
+## GitHub-shaped token replies (0.6.1)
+
+Every token request sends `Accept: application/json`. A 2xx reply that is
+form-encoded anyway is still read, with `expires_in` and
+`refresh_token_expires_in` as numbers. A 2xx reply that carries an `error`
+field (GitHub answers errors with 200) throws the same `OAuthError` a 4xx
+would, with the code in `errorCode`, so a caller's classification sees it.
+`bad_refresh_token`, `bad_verification_code` and
+`incorrect_client_credentials` read as terminal.
+
+A 200 refresh reply with a new `refresh_token` but no `access_token` is still
+refused, but the new refresh token is stored first, so a provider with
+single-use refresh tokens does not lose the chain.

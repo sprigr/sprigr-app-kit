@@ -6,7 +6,7 @@
  */
 
 import { OAuthError, classifyOAuthError, describeOAuthFailure } from './errors';
-import { nonSecretFields, postTokenRequest } from './token-request';
+import { nonSecretFields, postTokenRequest, readTokenReply } from './token-request';
 import type { AuthCodeResponse, ExchangeOptions, ProviderConfig, TokenStore } from './types';
 
 const REFRESH_TOKEN_KEY = 'refresh_token';
@@ -50,7 +50,7 @@ export async function exchangeAuthCode(
     );
   }
 
-  const data = (await response.json()) as {
+  const data = (await readTokenReply(config, response, 'code exchange')) as {
     access_token?: unknown;
     refresh_token?: string;
     expires_in?: number;

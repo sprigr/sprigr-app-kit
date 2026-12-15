@@ -25,7 +25,7 @@
  */
 
 import { OAuthError, classifyOAuthError, describeOAuthFailure } from './errors';
-import { postTokenRequest } from './token-request';
+import { postTokenRequest, readTokenReply } from './token-request';
 import type { ProviderConfig, TokenStore, TokenResponse } from './types';
 
 const REFRESH_BUFFER_MS = 5 * 60 * 1000;
@@ -135,7 +135,7 @@ export async function refreshOAuthToken(
     );
   }
 
-  const data = (await response.json()) as {
+  const data = (await readTokenReply(config, response, 'token refresh')) as {
     access_token?: unknown;
     expires_in: number;
     token_type?: string;
@@ -143,16 +143,20 @@ export async function refreshOAuthToken(
   };
 
   // A 200 with no access token must not be stored as one: the next call
-  // would send "undefined" as the bearer. Transient, so the caller retries
-  // and the stored refresh token stays as it was.
+  // would send "undefined" as the bearer. Transient, so the caller retries.
+  // If the reply did rotate the refresh token, the old one may already be
+  // spent: the error carries the new one, and refreshAndPersist stores it
+  // before anything retries.
   if (typeof data.access_token !== 'string' || !data.access_token) {
-    throw new OAuthError(
+    const err = new OAuthError(
       config.provider,
       false,
       'transient',
       response.status,
       `${config.provider} token refresh answered ${response.status} with no access_token`,
-    );
+    ) as OAuthError & { newRefreshToken?: string };
+    if (typeof data.refresh_token === 'string' && data.refresh_token) err.newRefreshToken = data.refresh_token;
+    throw err;
   }
 
   return {
@@ -214,6 +218,10 @@ export async function refreshAndPersist(
   try {
     result = await refreshOAuthToken(config, refreshToken);
   } catch (err) {
+    const rotated = (err as { newRefreshToken?: unknown } | null)?.newRefreshToken;
+    if (err instanceof OAuthError && typeof rotated === 'string' && rotated) {
+      await store.put(key(prefix, REFRESH_TOKEN_KEY), rotated);
+    }
     if (!isRetry && err instanceof OAuthError && !err.terminal) {
       // Rotation-race signature — a sibling may have already rotated.
       const jitter =
