@@ -377,6 +377,19 @@ describe('reporting older connections only when they are alive (0.1.4)', () => {
     expect(reportState).not.toHaveBeenCalled();
   });
 
+  it('reports a row whose access token never expires and that stores no refresh token, as status() does', async () => {
+    const reportState = bridge();
+    const c = makeConnections();
+    const env = makeEnv();
+    await seed(c, env);
+    await c.personal.tokenStore(env).delete('u:usr_alice:refresh_token');
+    await c.personal.tokenStore(env).put('u:usr_alice:expires_at', 'never');
+    env.SPRIGR = { connect: { reportState } };
+    expect(await c.run.status(env, ALICE)).toMatchObject({ connected: true });
+    expect(reportState).toHaveBeenCalledTimes(1);
+    expect(reportState).toHaveBeenLastCalledWith('u:usr_alice', { connected: true, label: 'Alice' });
+  });
+
   it('asks the app (hooks.reportable, or a one-off filter)', async () => {
     const reportState = bridge();
     const reportable = vi.fn(async () => false);
@@ -404,6 +417,16 @@ describe('reporting older connections only when they are alive (0.1.4)', () => {
     const c2 = makeConnections({ hooks: { reportLabel: async () => 'Alice at Acme' } });
     await c2.reportUnreported(env);
     expect(reportState).toHaveBeenLastCalledWith('u:usr_alice', { connected: true, label: 'Alice at Acme' });
+  });
+
+  it('falls back to display_name, email, then account_id when the label hook returns null', async () => {
+    const reportState = bridge();
+    const c = makeConnections({ hooks: { reportLabel: async () => null } });
+    const env = makeEnv();
+    await seed(c, env);
+    env.SPRIGR = { connect: { reportState } };
+    await c.reportUnreported(env);
+    expect(reportState).toHaveBeenLastCalledWith('u:usr_alice', { connected: true, label: 'Alice' });
   });
 });
 
