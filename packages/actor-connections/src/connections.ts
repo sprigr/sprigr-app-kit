@@ -6,6 +6,7 @@ import {
   actorKey as actorKeyOf,
   decodeState,
   encodeState,
+  encodeStateWithinEnvelope,
   isNotConnectedError,
   NotConnectedError,
   parseActor,
@@ -23,7 +24,7 @@ import { makeOAuthCompletions, makeOAuthRefusals, makePendingOAuthStore } from '
 import { agentBindRefusal, bouncerRedirectUri, buildAuthorizeUrl, isSharedAgentCaller, newPkce, reportConnectionState, reportLabel, resolveUrl, type ConnectionStateReport, type BouncerEnv } from './oauth';
 import { connectionRows, parseSettings, type ConnectionRows } from './store';
 import { tableNames } from './sql';
-import { tokenSlot, REFRESH_TIMEOUT_MS, type FreshToken, type GetTokenOptions, type TokenSlot } from './tokens';
+import { tokenSlot, REFRESH, REPORTED, REFRESH_TIMEOUT_MS, type FreshToken, type GetTokenOptions, type TokenSlot } from './tokens';
 import {
   connectionLostHint,
   connectToolDescription,
@@ -156,17 +157,23 @@ export function createActorConnections<Env extends object>(config: ActorConnecti
   const rows = (env: Env): ConnectionRows => connectionRows(db(env), tables.connections, { settingsColumn });
   const adminRows = (env: Env): ConnectionRows => connectionRows(db(env), tables.adminConnections, { settingsColumn });
 
-  function clientCreds(env: Env): { clientId: string; clientSecret: string } | null {
-    const clientId = provider.clientId(env);
-    const clientSecret = provider.clientSecret(env);
+  function clientCreds(env: Env, settings: ConnectionSettings = {}): { clientId: string; clientSecret: string } | null {
+    const clientId = provider.clientId(env, settings);
+    const clientSecret = provider.clientSecret(env, settings);
     if (!clientId || clientSecret == null || (clientSecret === '' && !provider.pkce)) return null;
     return { clientId, clientSecret };
   }
 
   function providerConfig(env: Env, settings: ConnectionSettings): ProviderConfig {
-    const creds = clientCreds(env);
+    const creds = clientCreds(env, settings);
     if (!creds) throw new Error(`${logLabel} the ${provider.name} client id or secret is not configured on this install`);
-    return { provider: provider.id, tokenUrl: resolveUrl(provider.tokenUrl, settings), clientId: creds.clientId, clientSecret: creds.clientSecret };
+    return {
+      provider: provider.id,
+      tokenUrl: resolveUrl(provider.tokenUrl, settings),
+      clientId: creds.clientId,
+      clientSecret: creds.clientSecret,
+      ...(provider.tokenAuth ? { clientAuth: provider.tokenAuth } : {}),
+    };
   }
 
   const refreshTimeoutMs = config.refreshTimeoutMs ?? REFRESH_TIMEOUT_MS;
@@ -184,10 +191,52 @@ export function createActorConnections<Env extends object>(config: ActorConnecti
     reconnectRequired: (_env, _k, reason) => new NotConnectedError(reconnectRequiredMessage(names, reason)),
     audit: (env, e) => audit(env, { kind: 'oauth', name: e.name, status: 'error', detail: e.detail, actorKey: e.actorKey }),
     onRefreshed: config.hooks?.onRefreshed,
+    afterUse: async (env, key) => {
+      await reportOnce(env, key);
+    },
     leaseTable: provider.rotatesRefreshToken ? tables.lease : null,
+    leaseTtlMs: provider.refreshLeaseTtlMs,
+    classify: provider.classifyRefreshError,
+    minRefreshBudgetMs: provider.minRefreshBudgetMs,
+    unansweredCooldownMs: provider.unansweredRefreshCooldownMs,
     refreshTimeoutMs,
     logLabel,
   });
+
+  /**
+   * Report a connection the platform has never been told about: one made
+   * before the app moved onto this package, so its connect sent no
+   * reportState. Once per connection (a marker beside its tokens); a no-op
+   * when the bridge has no reportState, so it is tried again later.
+   */
+  async function reportOnce(env: Env, key: string, row?: ConnectionRow | null): Promise<boolean> {
+    try {
+      const marker = `${personal.prefix(key)}${REPORTED}`;
+      const store = personal.tokenStore(env);
+      if (await store.get(marker)) return false;
+      const r = row ?? (await rows(env).get(key));
+      if (!r) return false;
+      const label = reportLabel({ label: r.display_name ?? null, email: r.email ?? null });
+      if (!(await reportConnectionState(env, key, { connected: true, label }, logLabel))) return false;
+      await store.put(marker, '1');
+      return true;
+    } catch (err) {
+      console.warn(`${logLabel} first state report for ${key} failed: ${errMessage(err)}`);
+      return false;
+    }
+  }
+
+  /**
+   * Report every connection the platform has not been told about yet. For
+   * an app that moved onto this package with connections in place: call it
+   * from a scheduled tick so they show in the Connections panel without a
+   * reconnect. Returns how many were reported.
+   */
+  async function reportUnreported(env: Env): Promise<number> {
+    let n = 0;
+    for (const r of await rows(env).list()) if (await reportOnce(env, r.actor_key, r)) n += 1;
+    return n;
+  }
 
   const adminSpec = config.admin;
   const adminSuffix = adminSpec?.tokenSuffix ?? ':admin:';
@@ -211,6 +260,8 @@ export function createActorConnections<Env extends object>(config: ActorConnecti
           ((_env, _k, reason) => new NotConnectedError(`This ${provider.name} admin authorization is no longer valid (${reason}). Call ${tools.connectAdmin} to reconnect it.`)),
         audit: (env, e) => audit(env, { kind: 'oauth', name: e.name, status: 'error', detail: e.detail, actorKey: e.actorKey }),
         leaseTable: provider.rotatesRefreshToken ? tables.lease : null,
+        leaseTtlMs: provider.refreshLeaseTtlMs,
+        classify: provider.classifyRefreshError,
         refreshTimeoutMs,
         logLabel,
       })
@@ -232,14 +283,15 @@ export function createActorConnections<Env extends object>(config: ActorConnecti
   async function mintAuthorizeUrl(
     env: Env,
     actor: Actor,
-    opts: { kind?: 'admin'; settings?: ConnectionSettings; reqUrl?: string | null } = {},
+    opts: { kind?: 'admin'; settings?: ConnectionSettings; reqUrl?: string | null; returnTo?: string | null } = {},
   ): Promise<MintedLink> {
-    const creds = clientCreds(env);
+    const settings = opts.settings ?? {};
+    const creds = clientCreds(env, settings);
     if (!creds) throw new Error(`${logLabel} the ${provider.name} client id or secret is not configured on this install`);
     const csrf = randomHex(16);
     const iat = Date.now();
     const pkce = provider.pkce ? await newPkce() : null;
-    const settings = opts.settings ?? {};
+    const returnTo = opts.returnTo?.trim() || undefined;
     await pendingStore(env).store({
       csrf,
       actorPlatformUserId: actor.platformUserId ?? null,
@@ -248,6 +300,7 @@ export function createActorConnections<Env extends object>(config: ActorConnecti
       ...(opts.kind ? { kind: opts.kind } : {}),
       ...(pkce ? { codeVerifier: pkce.verifier } : {}),
       ...(Object.keys(settings).length ? { settings } : {}),
+      ...(returnTo ? { returnTo } : {}),
     });
     await pendingStore(env).trimExpired().catch(() => {});
     await completions(env).trimExpired().catch(() => {});
@@ -255,12 +308,37 @@ export function createActorConnections<Env extends object>(config: ActorConnecti
     const url = buildAuthorizeUrl(provider, {
       clientId: creds.clientId,
       redirectUri: redirectUri(env, opts.reqUrl),
-      state: encodeState({ installId: (env as Env0).INSTALL_ID ?? 'unknown', csrf, iat }),
+      state: authorizeState(env, csrf, iat, returnTo),
       scopes: opts.kind === 'admin' && adminSpec ? adminSpec.scopes : provider.scopes,
       settings,
       codeChallenge: pkce?.challenge,
     });
     return { url, csrf, expiresAt: iat + pendingTtlMs };
+  }
+
+  /**
+   * The state on the authorize URL: the install and the csrf, plus returnTo
+   * for the bouncer when there is one. A returnTo too long for the platform
+   * to sign is left out of the state whole (the pending row still has it),
+   * so the person lands on the install's dashboard rather than a cut URL.
+   */
+  function authorizeState(env: Env, csrf: string, iat: number, returnTo: string | undefined): string {
+    const installId = (env as Env0).INSTALL_ID ?? 'unknown';
+    if (!returnTo) return encodeState({ installId, csrf, iat });
+    return encodeStateWithinEnvelope({ installId, csrf, iat, returnTo }, { installId, appSlug: config.appSlug ?? provider.id }).state;
+  }
+
+  /** Connect args shared by the connect and admin connect tools. */
+  function connectArgs(args: unknown): { settings: ConnectionSettings; returnTo: string | null } | { error: string; hint?: string } {
+    const a = (args ?? {}) as Record<string, unknown>;
+    let settings: ConnectionSettings = {};
+    if (provider.settings?.fromConnectArgs) {
+      const s = provider.settings.fromConnectArgs(a);
+      if ('error' in s && typeof s.error === 'string') return { error: s.error, hint: (s as { hint?: string }).hint };
+      settings = s as ConnectionSettings;
+    }
+    const returnTo = typeof a.return_to === 'string' && a.return_to.trim() ? a.return_to.trim() : null;
+    return { settings, returnTo };
   }
 
   /** The connect tool: `(args, env) => { ok, result: ConnectResult }`. */
@@ -270,7 +348,10 @@ export function createActorConnections<Env extends object>(config: ActorConnecti
     if (!actor || !key) {
       return { ok: false, error: 'no_caller_identity', hint: 'The platform did not stamp a caller on this call. Retry from an agent conversation.', status: 412 };
     }
-    if (!clientCreds(env)) {
+    const parsed = connectArgs(args);
+    if ('error' in parsed) return { ok: false, error: parsed.error, hint: parsed.hint, status: 400 };
+    const { settings, returnTo } = parsed;
+    if (!clientCreds(env, settings)) {
       return {
         ok: false,
         error: 'app_credentials_missing',
@@ -278,13 +359,7 @@ export function createActorConnections<Env extends object>(config: ActorConnecti
         status: 412,
       };
     }
-    let settings: ConnectionSettings = {};
-    if (provider.settings?.fromConnectArgs) {
-      const s = provider.settings.fromConnectArgs((args ?? {}) as Record<string, unknown>);
-      if ('error' in s && typeof s.error === 'string') return { ok: false, error: s.error, hint: (s as { hint?: string }).hint, status: 400 };
-      settings = s as ConnectionSettings;
-    }
-    const link = await mintAuthorizeUrl(env, actor, { settings });
+    const link = await mintAuthorizeUrl(env, actor, { settings, returnTo });
     if (config.hooks?.onConnectStarted) {
       await config.hooks.onConnectStarted(env, actor, key).catch((err: unknown) => {
         console.warn(`${logLabel} connect-started hook failed for ${key}: ${errMessage(err)}`);
@@ -308,19 +383,32 @@ export function createActorConnections<Env extends object>(config: ActorConnecti
     };
   }
 
-  async function readAccountSafe(env: Env, accessToken: string, settings: ConnectionSettings, fetchImpl?: typeof fetch): Promise<AccountInfo | null> {
+  async function readAccountSafe(env: Env, grant: AuthCodeResponse, settings: ConnectionSettings, fetchImpl?: typeof fetch): Promise<AccountInfo | null> {
     try {
-      return await provider.readAccount(accessToken, { env, fetch: fetchImpl ?? fetch, settings });
+      return await provider.readAccount(grant.accessToken, { env, fetch: fetchImpl ?? fetch, settings, grant });
     } catch (err) {
       console.warn(`${logLabel} reading the signed-in account after the exchange failed: ${errMessage(err)}`);
       return null;
     }
   }
 
-  async function revokeGrant(env: Env, accessToken: string, timeoutMs: number, fetchImpl?: typeof fetch, settings: ConnectionSettings = {}): Promise<RevokeOutcome | 'skipped'> {
+  /**
+   * Revoke a grant at the provider with the token `provider.revokeWith`
+   * names. No such token means there is nothing left to revoke.
+   */
+  async function revokeGrant(
+    env: Env,
+    tokens: { accessToken: string | null; refreshToken: string | null },
+    actorKey: string | null,
+    timeoutMs: number,
+    fetchImpl?: typeof fetch,
+    settings: ConnectionSettings = {},
+  ): Promise<RevokeOutcome | 'skipped'> {
     if (!provider.revoke) return 'skipped';
+    const token = provider.revokeWith === 'refresh_token' ? tokens.refreshToken : tokens.accessToken;
+    if (!token) return 'already_invalid';
     try {
-      return await provider.revoke(accessToken, { env, fetch: fetchImpl ?? fetch, settings, timeoutMs });
+      return await provider.revoke(token, { env, fetch: fetchImpl ?? fetch, settings, timeoutMs, actorKey, refreshToken: tokens.refreshToken });
     } catch {
       return 'failed';
     }
@@ -332,7 +420,7 @@ export function createActorConnections<Env extends object>(config: ActorConnecti
     if (!pending.actorPlatformUserId) return { ok: false, reason: 'admin_connection_needs_a_person' };
     const key = `u:${pending.actorPlatformUserId}`;
     const settings = { ...(pending.settings ?? {}) };
-    const account = await readAccountSafe(env, grant.accessToken, settings, deps.fetchImpl);
+    const account = await readAccountSafe(env, grant, settings, deps.fetchImpl);
     await admin.persistGrant(env, key, grant);
     await adminRows(env).upsert({
       actorKey: key,
@@ -343,7 +431,7 @@ export function createActorConnections<Env extends object>(config: ActorConnecti
     });
     await completions(env).record(pending.csrf);
     await audit(env, { kind: 'oauth', name: `${tools.callback}`, status: 'ok', detail: JSON.stringify({ admin: true, email: account?.email ?? null }), actorKey: key });
-    return { ok: true, admin: true, email: account?.email ?? null };
+    return { ok: true, admin: true, email: account?.email ?? null, ...(pending.returnTo ? { returnTo: pending.returnTo } : {}) };
   }
 
   /**
@@ -407,14 +495,14 @@ export function createActorConnections<Env extends object>(config: ActorConnecti
         return r.ok ? r : await refuse(r as CallbackResult & { ok: false });
       }
 
-      const account = await readAccountSafe(env, grant.accessToken, settings, deps.fetchImpl);
+      const account = await readAccountSafe(env, grant, settings, deps.fetchImpl);
 
       if (pending.actorAgentId && !pending.actorPlatformUserId) {
         const refusal = await agentBindRefusal(env, provider.name, pending.actorAgentId, account?.email ?? null);
         if (refusal) {
           // Nothing is stored, and the grant we will not keep is revoked so
           // it does not linger in the person's connected apps.
-          await revokeGrant(env, grant.accessToken, 10_000, deps.fetchImpl, settings);
+          await revokeGrant(env, { accessToken: grant.accessToken, refreshToken: grant.refreshToken }, null, 10_000, deps.fetchImpl, settings);
           await audit(env, {
             kind: 'oauth',
             name: 'agent_bind_refused',
@@ -442,7 +530,9 @@ export function createActorConnections<Env extends object>(config: ActorConnecti
       await completions(env).record(pending.csrf);
       // The person's own grant is back: lift the hold its loss opened.
       await reportConnectionRestored(env as never, key);
-      await reportConnectionState(env, key, { connected: true, label: reportLabel(account) }, logLabel);
+      if (await reportConnectionState(env, key, { connected: true, label: reportLabel(account) }, logLabel)) {
+        await personal.tokenStore(env).put(`${personal.prefix(key)}${REPORTED}`, '1').catch(() => {});
+      }
 
       const extra = (await afterConnect?.({ env, actor, actorKey: key, account, previous, grant, pending, settings, connectedAt, deps })) || {};
       await audit(env, {
@@ -452,7 +542,13 @@ export function createActorConnections<Env extends object>(config: ActorConnecti
         detail: JSON.stringify({ email: account?.email ?? null, ...(extra.auditDetail ?? {}) }),
         actorKey: key,
       });
-      return { ok: true, email: account?.email ?? null, account_id: account?.id ?? null, ...(extra.result ?? {}) };
+      return {
+        ok: true,
+        email: account?.email ?? null,
+        account_id: account?.id ?? null,
+        ...(pending.returnTo ? { returnTo: pending.returnTo } : {}),
+        ...(extra.result ?? {}),
+      };
     } catch (err) {
       const reason = errMessage(err);
       await audit(env, { kind: 'oauth', name: tools.callback, status: 'error', detail: reason });
@@ -492,8 +588,18 @@ export function createActorConnections<Env extends object>(config: ActorConnecti
     let outcome: RevokeOutcome | 'skipped' = 'skipped';
     if (provider.revoke) {
       try {
-        const fresh = await slot.getAccessToken(env, key, { timeoutMs: opts.refreshTimeoutMs ?? 8_000 });
-        outcome = await revokeGrant(env, fresh.accessToken, opts.revokeTimeoutMs ?? 10_000, opts.fetchImpl, parseSettings(row.settings));
+        const settings = parseSettings(row.settings);
+        const revokeTimeoutMs = opts.revokeTimeoutMs ?? 10_000;
+        const refreshToken = await slot.tokenStore(env).get(`${slot.prefix(key)}${REFRESH}`);
+        if (provider.revokeWith === 'refresh_token') {
+          // Revoking by refresh token needs no refresh first.
+          outcome = await revokeGrant(env, { accessToken: null, refreshToken }, key, revokeTimeoutMs, opts.fetchImpl, settings);
+        } else {
+          const fresh = await slot.getAccessToken(env, key, { timeoutMs: opts.refreshTimeoutMs ?? 8_000 });
+          // Read again: a rotating provider replaced it in that refresh.
+          const current = await slot.tokenStore(env).get(`${slot.prefix(key)}${REFRESH}`);
+          outcome = await revokeGrant(env, { accessToken: fresh.accessToken, refreshToken: current ?? refreshToken }, key, revokeTimeoutMs, opts.fetchImpl, settings);
+        }
       } catch (err) {
         // A refresh refused for good means the grant is already gone: the end state a revoke wants.
         outcome = gone(err) ? 'already_invalid' : 'failed';
@@ -533,6 +639,7 @@ export function createActorConnections<Env extends object>(config: ActorConnecti
     if (!row || (!(await personal.hasRefreshToken(env, key)) && (await personal.tokenExpiry(env, key)) !== 'never')) {
       return { connected: false, summary: `Not connected. Call ${tools.connect} and send the user the link it returns.` };
     }
+    await reportOnce(env, key, row);
     const granted = (row.scopes_granted ?? '').split(/\s+/).filter(Boolean);
     const out: Record<string, unknown> = {
       connected: true,
@@ -608,12 +715,16 @@ export function createActorConnections<Env extends object>(config: ActorConnecti
   /**
    * The admin connection background work runs on (schedules, webhooks,
    * indexing), where no caller exists: the most recently refreshed admin
-   * connection with no recorded refresh failure. Never used for an
-   * agent-facing call, which resolves its own caller's connection.
+   * connection, trying those with no recorded refresh failure first. One
+   * that failed is still tried after them, because a transient failure (a
+   * provider 5xx) is recorded too and must not park the connection until
+   * someone reconnects it. Never used for an agent-facing call, which
+   * resolves its own caller's connection.
    */
   async function getBackgroundAccessToken(env: Env, opts?: GetTokenOptions): Promise<FreshToken & { actorKey: string }> {
     if (!admin) throw new NotConnectedError(`${provider.name} has no admin connection kind in this app.`);
-    const list = (await adminRows(env).list()).filter((r) => !r.last_refresh_error).reverse();
+    const all = (await adminRows(env).list()).reverse();
+    const list = [...all.filter((r) => !r.last_refresh_error), ...all.filter((r) => r.last_refresh_error)];
     for (const r of list) {
       try {
         return { ...(await admin.getAccessToken(env, r.actor_key, opts)), actorKey: r.actor_key };
@@ -624,13 +735,19 @@ export function createActorConnections<Env extends object>(config: ActorConnecti
     throw new NotConnectedError(`No working ${provider.name} admin connection is held on this install. Ask an admin to call ${tools.connectAdmin}.`);
   }
 
-  /** The admin connect tool, for an `actorTool`. A person only: never an unbound agent. */
-  async function connectAdmin(env: Env, actor: Actor) {
+  /**
+   * The admin connect tool, for an `actorTool`. A person only: never an
+   * unbound agent. Takes the same connect args as the connect tool
+   * (settings, `return_to`).
+   */
+  async function connectAdmin(env: Env, actor: Actor, args?: unknown) {
     if (!admin) throw new Error(`${provider.name} has no admin connection kind in this app.`);
     if (!actor.platformUserId) {
       throw new Error(`A ${provider.name} admin connection belongs to a person, so an agent that is not working for a signed-in person cannot hold one.`);
     }
-    const link = await mintAuthorizeUrl(env, actor, { kind: 'admin' });
+    const parsed = connectArgs(args);
+    if ('error' in parsed) throw new Error(parsed.hint ? `${parsed.error}: ${parsed.hint}` : parsed.error);
+    const link = await mintAuthorizeUrl(env, actor, { kind: 'admin', settings: parsed.settings, returnTo: parsed.returnTo });
     const existing = await adminRows(env).get(actorKeyOf(actor)!).catch(() => null);
     return {
       authorize_url: link.url,
@@ -662,6 +779,7 @@ export function createActorConnections<Env extends object>(config: ActorConnecti
     getBackgroundAccessToken,
     disconnectActor,
     disconnectAdmin,
+    reportUnreported,
     reportState: (env: Env, key: string, report: ConnectionStateReport) => reportConnectionState(env, key, report, logLabel),
     hints: {
       notConnected: notConnectedHint(names),
@@ -686,7 +804,7 @@ export function createActorConnections<Env extends object>(config: ActorConnecti
         [tools.disconnect]: wrap.actorTool((env: Env, actor: Actor) => disconnect(env, actor)) as never,
         on_actor_retired: (args: unknown, env: Env) => onActorRetired(env, parseActorRetiredArgs(args)),
       };
-      if (admin) h[tools.connectAdmin] = wrap.actorTool((env: Env, actor: Actor) => connectAdmin(env, actor)) as never;
+      if (admin) h[tools.connectAdmin] = wrap.actorTool((env: Env, actor: Actor, args: unknown) => connectAdmin(env, actor, args)) as never;
       return h;
     },
   };

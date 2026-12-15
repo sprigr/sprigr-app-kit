@@ -140,8 +140,63 @@ store the app's own admin row), and `AccountInfo.columns` for extra columns on
 the connection row. The pieces behind the handlers are exported too
 (`run.*`, `disconnectActor`, `mintAuthorizeUrl`, `personal`, `admin`, `rows`).
 
+## Provider options (0.1.2)
+
+Each is optional; leaving it out keeps the behaviour above.
+
+- `tokenAuth: 'basic'`: the client authenticates at the token endpoint with
+  an HTTP Basic header instead of body fields (Klaviyo, Gorgias).
+- `revokeWith: 'refresh_token'`: `revoke` gets the stored refresh token, with
+  no refresh first (Xero, Asana). Either way its `ctx` carries `actorKey` and
+  `refreshToken`, and a refused agent bind revokes the new grant the same way.
+- `classifyRefreshError(err)`: read a refused refresh the provider's way.
+  Return `'lost'` (the person reconnects; Atlassian's 403
+  `unauthorized_client`), `'app_credentials'`, `'transient'`, or undefined for
+  the default.
+- `refreshLeaseTtlMs`: how long one refresh holds the durable lease, which is
+  also how long a redemption that never answered blocks the next one, for
+  single-use refresh tokens.
+- `minRefreshBudgetMs` and `unansweredRefreshCooldownMs`, the guards for
+  single-use refresh tokens (simPRO, sprigr-apps#4765; 5 s and 5 min there).
+  A refresh is not started with less than `minRefreshBudgetMs` left before
+  `getAccessToken`'s `deadline`. After a redemption that got no answer
+  (network error, abort), the stored refresh token is left alone for
+  `unansweredRefreshCooldownMs`. Either way a usable cached token is served,
+  else `RefreshDeferredError` (retryable, not a lost connection). Separately,
+  a refusal for a refresh token another caller already rotated is
+  `RefreshDeferredError` too, never a lost connection.
+- `clientId(env, settings)` and `clientSecret(env, settings)` get the
+  connection's settings, for a key pair per environment.
+- `scopes: []` sends no `scope` parameter.
+- `readAccount(token, ctx)`: on a connect `ctx.grant` is the exchanged grant,
+  with `idToken` and `fields` (the token response minus the tokens), for a
+  provider that names who signed in only there.
+
+And on the calls:
+
+- The connect and admin connect tools take `return_to`. It is kept on the
+  pending row, put in the state for the bouncer (left out whole when too long
+  for the platform to sign), and the callback answers `returnTo`. The admin
+  connect takes the same settings args as the connect tool. Set
+  `config.appSlug` when the marketplace slug is not the provider id.
+- `getAccessToken(env, actor, { ctx })`: with the execution context, a
+  refresh that outlives the caller's wait runs on under `waitUntil` until its
+  tokens are stored. Every `FreshToken` now carries `expiresAt`.
+- Connections made before the app moved onto this package were never
+  reported with `reportState`. Each is reported once (a marker beside its
+  tokens) on its next refresh or status read, and `reportUnreported(env)`
+  reports them all: call it from a scheduled tick after the upgrade.
+- GitHub's `bad_refresh_token` reads as a lost connection and
+  `incorrect_client_credentials` as the app's credentials (oauth-utils 0.6.1
+  surfaces them; GitHub sends them with a 200).
+- `getBackgroundAccessToken` tries admin connections with no recorded refresh
+  failure first, then the others, so one transient failure does not park the
+  admin connection.
+
 ## Not covered
 
-- Token endpoints that need HTTP Basic client auth: `oauth-utils` posts
-  `client_id` and `client_secret` in the body.
+- Several connections per actor (two mailboxes, several companies): one
+  actor key holds one connection, because the key is what the platform
+  reports, disconnects and retires. An app that needs more keeps its own rows
+  and uses the helpers (`agentBindRefusal`, `reportConnectionState`).
 - Migrating an old install-wide token: the per-user moves are a clean break.
