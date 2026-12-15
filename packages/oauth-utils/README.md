@@ -113,3 +113,21 @@ URL with `code_challenge_method=S256`, and send the verifier as
 has connects in flight, a pending row from before the change has no verifier:
 exchange it without one, or refuse it with a "start again" message, but never
 send an empty `code_verifier`.
+
+## HTTP Basic client auth, and what else a grant carries (0.6.0)
+
+`ProviderConfig.clientAuth: 'basic'` sends the client id and secret as an
+HTTP Basic `Authorization` header (each part form-encoded first, per RFC 6749
+section 2.3.1) and leaves them out of the body, on the code exchange and on
+every refresh. The default, `'body'`, posts them as form fields as before.
+Klaviyo and Gorgias accept Basic only.
+
+A token endpoint that answers 200 with no `access_token` is refused with an
+`OAuthError` instead of being stored: transient on a refresh (the stored
+refresh token is left alone), non-terminal on a code exchange.
+
+`exchangeAuthCode` also returns `idToken` (the OpenID Connect `id_token`, when
+sent) and `fields`, the rest of the token response with `access_token`,
+`refresh_token` and `id_token` removed. Some providers name who signed in only
+there (Gorgias in the id_token, MYOB in `user`). Read what you need from them;
+never persist `fields` whole.

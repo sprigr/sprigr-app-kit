@@ -6,6 +6,7 @@
  */
 
 import { OAuthError, classifyOAuthError, describeOAuthFailure } from './errors';
+import { nonSecretFields, postTokenRequest } from './token-request';
 import type { AuthCodeResponse, ExchangeOptions, ProviderConfig, TokenStore } from './types';
 
 const REFRESH_TOKEN_KEY = 'refresh_token';
@@ -25,19 +26,11 @@ export async function exchangeAuthCode(
   code: string,
   opts: ExchangeOptions,
 ): Promise<AuthCodeResponse> {
-  const body = new URLSearchParams({
+  const response = await postTokenRequest(config, {
     grant_type: 'authorization_code',
     code,
     redirect_uri: opts.redirectUri,
-    client_id: config.clientId,
-    client_secret: config.clientSecret,
     ...(opts.extra ?? {}),
-  });
-
-  const response = await fetch(config.tokenUrl, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body,
   });
 
   if (!response.ok) {
@@ -58,12 +51,25 @@ export async function exchangeAuthCode(
   }
 
   const data = (await response.json()) as {
-    access_token: string;
+    access_token?: unknown;
     refresh_token?: string;
     expires_in?: number;
     token_type?: string;
     scope?: string;
-  };
+    id_token?: unknown;
+  } & Record<string, unknown>;
+
+  // A 200 with no access token is not a grant. Storing it would leave a
+  // connection that fails every call with no sign of why.
+  if (typeof data.access_token !== 'string' || !data.access_token) {
+    throw new OAuthError(
+      config.provider,
+      false,
+      'unknown',
+      response.status,
+      `${config.provider} code exchange answered ${response.status} with no access_token`,
+    );
+  }
 
   if (!data.refresh_token && !opts.allowNoRefreshToken) {
     throw new Error(
@@ -78,6 +84,8 @@ export async function exchangeAuthCode(
     // Granted-scope echo (space-separated). Present on Google and most
     // spec-compliant providers; absent elsewhere, so it stays optional.
     ...(typeof data.scope === 'string' && data.scope.length > 0 ? { scope: data.scope } : {}),
+    ...(typeof data.id_token === 'string' && data.id_token ? { idToken: data.id_token } : {}),
+    fields: nonSecretFields(data),
   };
 }
 

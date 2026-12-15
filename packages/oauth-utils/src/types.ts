@@ -43,6 +43,18 @@ export interface AuthCodeResponse {
    * requested: the user may have granted a narrower set.
    */
   scope?: string;
+  /**
+   * The OpenID Connect `id_token`, when the provider sends one. Some
+   * providers name the person behind a grant only here (Gorgias), so an
+   * app reads the signed-in account from its claims.
+   */
+  idToken?: string;
+  /**
+   * The rest of the token response, with `access_token`, `refresh_token`
+   * and `id_token` removed. Some providers put who signed in here (MYOB's
+   * `user`). Never persist it whole: it is provider-controlled.
+   */
+  fields?: Record<string, unknown>;
 }
 
 /** Provider configuration the refresh helpers need. */
@@ -74,6 +86,13 @@ export interface ProviderConfig {
    * `ctx.waitUntil` until it has persisted.
    */
   timeoutMs?: number;
+  /**
+   * How the client authenticates at the token endpoint. 'body' (the
+   * default) posts `client_id` and `client_secret` as form fields; 'basic'
+   * sends them as an HTTP Basic Authorization header and leaves them out of
+   * the body (Klaviyo, Gorgias).
+   */
+  clientAuth?: 'body' | 'basic';
 }
 
 /** Extra body params some providers require beyond the spec. */
