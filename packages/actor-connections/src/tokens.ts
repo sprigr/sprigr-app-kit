@@ -51,8 +51,14 @@ export function isAppCredentialsError(err: unknown): err is AppCredentialsError 
 }
 
 /** The app's own credentials refused, as AppCredentialsError; anything else unchanged. */
+/** Codes that mean the app's own client is refused (GitHub's `incorrect_client_credentials`). */
+const APP_CREDENTIAL_CODES = new Set(['invalid_client', 'unauthorized_client', 'incorrect_client_credentials']);
+
+/** Codes that mean this person's grant is gone (GitHub's `bad_refresh_token`). */
+const LOST_GRANT_CODES = new Set(['invalid_grant', 'bad_refresh_token']);
+
 export function appCredentialsOr(err: unknown): unknown {
-  return err instanceof OAuthError && (err.errorCode === 'invalid_client' || err.errorCode === 'unauthorized_client')
+  return err instanceof OAuthError && APP_CREDENTIAL_CODES.has(err.errorCode)
     ? new AppCredentialsError(err)
     : err;
 }
@@ -164,7 +170,7 @@ export function tokenSlot<Env>(spec: TokenSlotSpec<Env>): TokenSlot<Env> {
         // The grant itself is gone: the platform asks a person to reconnect
         // and holds this actor's triggered workflows (decisions 0388, 0404).
         // Inside the latch, so callers sharing one refresh send one report.
-        if (spec.reportLost && (verdict === 'lost' || err.errorCode === 'invalid_grant')) {
+        if (spec.reportLost && (verdict === 'lost' || LOST_GRANT_CODES.has(err.errorCode))) {
           await reportConnectionLost(env as never, actorKey);
           await spec.onLost?.(env, actorKey).catch(() => {});
         }
