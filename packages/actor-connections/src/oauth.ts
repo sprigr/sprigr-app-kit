@@ -40,14 +40,16 @@ export interface AuthorizeUrlArgs {
   codeChallenge?: string;
 }
 
-/** The provider's authorize URL. `scope` is always explicit. */
+/** The provider's authorize URL. `scope` is explicit whenever there are scopes. */
 export function buildAuthorizeUrl<Env>(provider: Pick<ProviderSpec<Env>, 'authorizeUrl' | 'authorizeParams' | 'scopeSeparator'>, args: AuthorizeUrlArgs): string {
   const url = new URL(resolveUrl(provider.authorizeUrl, args.settings ?? {}));
   url.searchParams.set('client_id', args.clientId);
   url.searchParams.set('response_type', 'code');
   url.searchParams.set('redirect_uri', args.redirectUri);
   for (const [k, v] of Object.entries(provider.authorizeParams ?? {})) url.searchParams.set(k, v);
-  url.searchParams.set('scope', args.scopes.join(provider.scopeSeparator ?? ' '));
+  // No scopes: no scope parameter. An empty `scope=` is refused by some
+  // providers, and a provider with fixed scopes takes none.
+  if (args.scopes.length) url.searchParams.set('scope', args.scopes.join(provider.scopeSeparator ?? ' '));
   url.searchParams.set('state', args.state);
   if (args.codeChallenge) {
     url.searchParams.set('code_challenge', args.codeChallenge);

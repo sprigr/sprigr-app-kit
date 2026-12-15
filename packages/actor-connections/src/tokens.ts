@@ -19,7 +19,7 @@ import { makeD1TokenStore } from '@sprigr/apps-d1-kv';
 import { ActorRefreshLatch, REFRESH_BUFFER_MS, RefreshJoinTimeoutError, RefreshLeaseBusyError } from '@sprigr/apps-actor-token-refresh';
 import type { ConnectionRows } from './store';
 import { parseSettings } from './store';
-import type { ConnectionRow, ConnectionSettings } from './types';
+import type { ConnectionRow, ConnectionSettings, RefreshVerdict } from './types';
 
 export const ACCESS = 'access_token';
 export const REFRESH = 'refresh_token';
@@ -77,6 +77,8 @@ function withTimeout<T>(p: Promise<T>, ms: number, message: string): Promise<T> 
 export interface FreshToken<Row extends ConnectionRow = ConnectionRow> {
   accessToken: string;
   connection: Row;
+  /** When the access token expires: epoch ms, 'never', or null when unknown. For a caller that caches it. */
+  expiresAt: number | 'never' | null;
 }
 
 export interface GetTokenOptions {
@@ -86,6 +88,13 @@ export interface GetTokenOptions {
   timeoutMs?: number;
   /** The dispatch deadline, for the refresh lease's wait. */
   deadline?: { readonly at: number };
+  /**
+   * The invocation's execution context. With it, a refresh that outlives
+   * the caller's wait keeps running under `waitUntil` until the new tokens
+   * are stored. Pass it for a provider with single-use refresh tokens: a
+   * redemption cut off after the provider rotated loses the only valid one.
+   */
+  ctx?: { waitUntil(p: Promise<unknown>): void };
 }
 
 export interface TokenSlotSpec<Env> {
@@ -106,6 +115,10 @@ export interface TokenSlotSpec<Env> {
   onRefreshed?(env: Env, actorKey: string, accessToken: string): Promise<unknown>;
   /** Durable lease table, for providers that rotate refresh tokens. */
   leaseTable?: string | null;
+  /** How long one refresh holds the lease. Default actor-token-refresh's. */
+  leaseTtlMs?: number;
+  /** The provider's own reading of a refused refresh. */
+  classify?(err: OAuthError): RefreshVerdict;
   refreshTimeoutMs: number;
   logLabel: string;
 }
@@ -141,14 +154,17 @@ export function tokenSlot<Env>(spec: TokenSlotSpec<Env>): TokenSlot<Env> {
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       await rows.markRefreshFailed(actorKey, message).catch(() => {});
-      if (err instanceof OAuthError && err.terminal) {
+      const verdict = err instanceof OAuthError ? spec.classify?.(err) : undefined;
+      if (verdict === 'transient') throw err;
+      if (err instanceof OAuthError && (err.terminal || verdict === 'lost' || verdict === 'app_credentials')) {
         await spec.audit(env, { name: spec.name === 'personal' ? 'token_refresh' : `${spec.name}_token_refresh`, detail: message, actorKey });
-        const appCreds = appCredentialsOr(err);
+        if (verdict === 'app_credentials') throw new AppCredentialsError(err);
+        const appCreds = verdict === 'lost' ? err : appCredentialsOr(err);
         if (appCreds !== err) throw appCreds;
         // The grant itself is gone: the platform asks a person to reconnect
         // and holds this actor's triggered workflows (decisions 0388, 0404).
         // Inside the latch, so callers sharing one refresh send one report.
-        if (spec.reportLost && err.errorCode === 'invalid_grant') {
+        if (spec.reportLost && (verdict === 'lost' || err.errorCode === 'invalid_grant')) {
           await reportConnectionLost(env as never, actorKey);
           await spec.onLost?.(env, actorKey).catch(() => {});
         }
@@ -167,15 +183,24 @@ export function tokenSlot<Env>(spec: TokenSlotSpec<Env>): TokenSlot<Env> {
     return accessToken;
   }
 
-  async function cachedIfUsable(env: Env, actorKey: string, buffer: number): Promise<string | null> {
+  function parseExpiry(raw: string | null): number | 'never' | null {
+    if (raw === 'never') return 'never';
+    const n = raw ? Number(raw) : NaN;
+    return Number.isFinite(n) ? n : null;
+  }
+
+  async function cachedWithExpiry(env: Env, actorKey: string, buffer: number): Promise<{ token: string; expiresAt: number | 'never' } | null> {
     const s = store(env);
     const p = spec.prefix(actorKey);
     const cached = await s.get(`${p}${ACCESS}`);
-    const expiresRaw = await s.get(`${p}${EXPIRES}`);
-    if (!cached) return null;
-    if (expiresRaw === 'never') return cached;
-    const expiresAt = expiresRaw ? Number(expiresRaw) : 0;
-    return Number.isFinite(expiresAt) && expiresAt - Date.now() > buffer ? cached : null;
+    const expiresAt = parseExpiry(await s.get(`${p}${EXPIRES}`));
+    if (!cached || expiresAt == null) return null;
+    if (expiresAt === 'never') return { token: cached, expiresAt };
+    return expiresAt - Date.now() > buffer ? { token: cached, expiresAt } : null;
+  }
+
+  async function cachedIfUsable(env: Env, actorKey: string, buffer: number): Promise<string | null> {
+    return (await cachedWithExpiry(env, actorKey, buffer))?.token ?? null;
   }
 
   return {
@@ -203,10 +228,7 @@ export function tokenSlot<Env>(spec: TokenSlotSpec<Env>): TokenSlot<Env> {
       return !!(await store(env).get(`${spec.prefix(actorKey)}${REFRESH}`));
     },
     async tokenExpiry(env, actorKey) {
-      const raw = await store(env).get(`${spec.prefix(actorKey)}${EXPIRES}`);
-      if (raw === 'never') return 'never';
-      const n = raw ? Number(raw) : NaN;
-      return Number.isFinite(n) ? n : null;
+      return parseExpiry(await store(env).get(`${spec.prefix(actorKey)}${EXPIRES}`));
     },
     async getAccessToken(env, actorKey, opts = {}) {
       const rows = spec.rows(env);
@@ -217,12 +239,12 @@ export function tokenSlot<Env>(spec: TokenSlotSpec<Env>): TokenSlot<Env> {
       if (!(await s.get(`${p}${REFRESH}`))) {
         // A non-expiring grant has no refresh token: its access token is the connection.
         const never = (await s.get(`${p}${EXPIRES}`)) === 'never' ? await s.get(`${p}${ACCESS}`) : null;
-        if (never) return { accessToken: never, connection };
+        if (never) return { accessToken: never, connection, expiresAt: 'never' };
         throw await spec.notConnected(env, actorKey);
       }
       if (!opts.force) {
-        const cached = await cachedIfUsable(env, actorKey, REFRESH_BUFFER_MS);
-        if (cached) return { accessToken: cached, connection };
+        const cached = await cachedWithExpiry(env, actorKey, REFRESH_BUFFER_MS);
+        if (cached) return { accessToken: cached.token, connection, expiresAt: cached.expiresAt };
       }
 
       const settings = parseSettings(connection.settings);
@@ -233,6 +255,7 @@ export function tokenSlot<Env>(spec: TokenSlotSpec<Env>): TokenSlot<Env> {
             table: spec.leaseTable,
             logLabel: spec.logLabel,
             deadline: opts.deadline,
+            ...(spec.leaseTtlMs != null ? { ttlMs: spec.leaseTtlMs } : {}),
             // Usable RIGHT NOW: the buffer decides when to start a refresh, not whether a token works.
             cachedToken: () => cachedIfUsable(env, actorKey, 0),
           }
@@ -240,8 +263,12 @@ export function tokenSlot<Env>(spec: TokenSlotSpec<Env>): TokenSlot<Env> {
       const what = spec.name === 'personal' ? 'token refresh' : `${spec.name} token refresh`;
       let accessToken: string;
       try {
+        const run = latch.run(`${spec.name}:${actorKey}`, () => redeem(env, actorKey, settings), lease);
+        // The timeout below bounds only the caller's wait. Under waitUntil
+        // the redemption itself runs on until its tokens are stored.
+        if (opts.ctx) opts.ctx.waitUntil(run.catch(() => {}));
         accessToken = await withTimeout(
-          latch.run(`${spec.name}:${actorKey}`, () => redeem(env, actorKey, settings), lease),
+          run,
           timeoutMs,
           `${spec.logLabel} ${what} exceeded ${timeoutMs}ms`,
         );
@@ -251,7 +278,11 @@ export function tokenSlot<Env>(spec: TokenSlotSpec<Env>): TokenSlot<Env> {
         }
         throw withoutLatchKey(err, what, spec.logLabel);
       }
-      return { accessToken, connection: (await rows.get(actorKey)) ?? connection };
+      return {
+        accessToken,
+        connection: (await rows.get(actorKey)) ?? connection,
+        expiresAt: parseExpiry(await s.get(`${p}${EXPIRES}`)),
+      };
     },
   };
 }

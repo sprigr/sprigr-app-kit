@@ -3,7 +3,7 @@
  */
 
 import type { Actor, D1Like } from '@sprigr/apps-app-sdk';
-import type { AuthCodeResponse } from '@sprigr/apps-oauth-utils';
+import type { AuthCodeResponse, OAuthError } from '@sprigr/apps-oauth-utils';
 
 /** How a revoke at the provider ended. */
 export type RevokeOutcome = 'revoked' | 'already_invalid' | 'failed';
@@ -32,6 +32,36 @@ export interface ProviderContext<Env> {
   settings: ConnectionSettings;
 }
 
+/** What `readAccount` gets besides the access token. */
+export interface ReadAccountContext<Env> extends ProviderContext<Env> {
+  /**
+   * The grant just exchanged, on a connect only (absent on a status
+   * `verify`). For a provider that names who signed in only in the token
+   * response: `grant.idToken` (OpenID Connect) or `grant.fields` (the
+   * response's other fields, tokens removed).
+   */
+  grant?: AuthCodeResponse;
+}
+
+/** What `revoke` gets besides the token it revokes. */
+export interface RevokeContext<Env> extends ProviderContext<Env> {
+  timeoutMs: number;
+  /** The actor whose grant this is; null for a grant refused before it was stored. */
+  actorKey: string | null;
+  /** The stored or just-granted refresh token, when there is one. */
+  refreshToken: string | null;
+}
+
+/**
+ * How to read a refresh the token endpoint refused, when the default reading
+ * is wrong for this provider:
+ * - 'lost': the person's grant is gone; report it lost and ask them to reconnect.
+ * - 'app_credentials': the app's own client id or secret is refused (AppCredentialsError).
+ * - 'transient': retry later; nothing is reported.
+ * - undefined: the default (oauth-utils' classification).
+ */
+export type RefreshVerdict = 'lost' | 'app_credentials' | 'transient' | undefined;
+
 export interface ProviderSpec<Env> {
   /** Short id: oauth-utils' provider id and the bouncer path segment (`/<id>/oauth/callback`). */
   id: string;
@@ -41,7 +71,7 @@ export interface ProviderSpec<Env> {
   authorizeUrl: string | ((settings: ConnectionSettings) => string);
   /** The token endpoint, or a function of the connection settings. */
   tokenUrl: string | ((settings: ConnectionSettings) => string);
-  /** Scopes the per-person connect requests. Always sent explicitly. */
+  /** Scopes the per-person connect requests. Sent explicitly; an empty list sends no `scope` at all. */
   scopes: readonly string[];
   /** Joins `scopes`. Default a space. */
   scopeSeparator?: string;
@@ -49,9 +79,19 @@ export interface ProviderSpec<Env> {
   pkce?: boolean;
   /** Extra authorize parameters (`token_access_type=offline`, `prompt=consent`, `audience`). */
   authorizeParams?: Record<string, string>;
-  clientId(env: Env): string | undefined;
+  /**
+   * The client id. `settings` are the connection's (empty when there are
+   * none yet), for a provider with a key pair per environment.
+   */
+  clientId(env: Env, settings: ConnectionSettings): string | undefined;
   /** Empty string for a public PKCE client. */
-  clientSecret(env: Env): string | undefined;
+  clientSecret(env: Env, settings: ConnectionSettings): string | undefined;
+  /**
+   * How the client authenticates at the token endpoint: 'body' (default)
+   * posts client_id and client_secret as form fields, 'basic' sends an HTTP
+   * Basic header (Klaviyo, Gorgias).
+   */
+  tokenAuth?: 'body' | 'basic';
   /** The provider issues non-expiring access tokens and no refresh token. */
   allowNoRefreshToken?: boolean;
   /**
@@ -59,14 +99,33 @@ export interface ProviderSpec<Env> {
    * durable cross-invocation refresh lease (needs the lease table).
    */
   rotatesRefreshToken?: boolean;
-  /** Read the signed-in account with a fresh access token. */
-  readAccount(accessToken: string, ctx: ProviderContext<Env>): Promise<AccountInfo>;
   /**
-   * Revoke the grant at the provider. Gets a FRESH access token (refreshed
-   * first when stale, because revoking an expired token revokes nothing).
+   * How long one refresh holds the durable lease, in ms (default 30 s, from
+   * actor-token-refresh). A redemption that never answered keeps the lease
+   * this long, so it is also the wait before a single-use refresh token is
+   * tried again.
+   */
+  refreshLeaseTtlMs?: number;
+  /** Read the signed-in account with a fresh access token. */
+  readAccount(accessToken: string, ctx: ReadAccountContext<Env>): Promise<AccountInfo>;
+  /**
+   * Which token `revoke` is given. 'access_token' (default): a FRESH access
+   * token, refreshed first when stale, because revoking an expired token
+   * revokes nothing. 'refresh_token': the stored refresh token, with no
+   * refresh first (Xero, Asana revoke the grant by its refresh token).
+   */
+  revokeWith?: 'access_token' | 'refresh_token';
+  /**
+   * Revoke the grant at the provider, given the token `revokeWith` names.
    * Optional: without it a disconnect only forgets the tokens.
    */
-  revoke?(accessToken: string, ctx: ProviderContext<Env> & { timeoutMs: number }): Promise<RevokeOutcome>;
+  revoke?(token: string, ctx: RevokeContext<Env>): Promise<RevokeOutcome>;
+  /**
+   * Read a refused refresh the provider's own way. Atlassian answers a dead
+   * refresh token with 403 `unauthorized_client`, which by default reads as
+   * the app's credentials; return 'lost' for it.
+   */
+  classifyRefreshError?(err: OAuthError): RefreshVerdict;
   /** Per-connection settings. */
   settings?: {
     /**
@@ -100,6 +159,8 @@ export interface PendingState {
   /** PKCE verifier, when the provider uses PKCE. Never leaves this table. */
   codeVerifier?: string;
   settings?: ConnectionSettings;
+  /** Where the bouncer sends the person after the callback; also in the state. */
+  returnTo?: string;
 }
 
 export interface TableNames {
@@ -166,6 +227,8 @@ export interface ActorConnectionsConfig<Env> {
   tables?: Partial<TableNames>;
   /** The install database. Default `env.DB`. */
   db?(env: Env): D1Like;
+  /** The app's marketplace slug, signed into the state envelope. Default the provider id. */
+  appSlug?: string;
   /** The install's token KEK. A missing key refuses writes rather than storing cleartext. */
   kek(env: Env): string | undefined;
   /** Tool names, for hints and audit rows. Defaults `<id>_connect` and so on. */
