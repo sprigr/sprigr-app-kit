@@ -50,8 +50,9 @@ export interface AuthCodeResponse {
    */
   idToken?: string;
   /**
-   * The rest of the token response, with `access_token`, `refresh_token`
-   * and `id_token` removed. Some providers put who signed in here (MYOB's
+   * The rest of the token response, with the top-level `access_token`,
+   * `refresh_token` and `id_token` removed (a nested token, like Slack's
+   * `authed_user.access_token`, is still there). Some providers put who signed in here (MYOB's
    * `user`). Never persist it whole: it is provider-controlled.
    */
   fields?: Record<string, unknown>;

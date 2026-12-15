@@ -78,7 +78,7 @@ export async function readTokenReply(
   return data ?? {};
 }
 
-/** The reply's fields other than the tokens themselves, for reading who signed in. */
+/** The reply's top-level fields other than the tokens themselves, for reading who signed in. */
 export function nonSecretFields(data: Record<string, unknown>): Record<string, unknown> {
   const { access_token: _a, refresh_token: _r, id_token: _i, ...rest } = data;
   return rest;

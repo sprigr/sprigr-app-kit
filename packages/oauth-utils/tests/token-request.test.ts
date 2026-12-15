@@ -121,3 +121,19 @@ describe('GitHub-shaped replies', () => {
     expect(res).toMatchObject({ accessToken: 'at', refreshToken: 'rt', expiresIn: 28800 });
   });
 });
+
+describe('a 200 with a rotated refresh token but no access token', () => {
+  it('keeps the new refresh token, so the retry presents it', async () => {
+    const seen: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (_u: string, init: RequestInit) => {
+      seen.push(new URLSearchParams(String(init.body)).get('refresh_token')!);
+      return seen.length === 1
+        ? new Response(JSON.stringify({ refresh_token: 'rt-new' }), { status: 200 })
+        : new Response(JSON.stringify({ access_token: 'at', refresh_token: 'rt-newer', expires_in: 60 }), { status: 200 });
+    }));
+    const s = store({ refresh_token: 'rt-old' });
+    expect(await refreshAndPersist(body, s, '', false)).toBe('at');
+    expect(seen).toEqual(['rt-old', 'rt-new']);
+    expect(s.data.refresh_token).toBe('rt-newer');
+  });
+});
