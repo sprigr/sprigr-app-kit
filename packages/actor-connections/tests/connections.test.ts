@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { isNotConnectedError, type ActorRetired } from '@sprigr/apps-app-sdk';
-import { connectToolDescription } from '../src';
+import { connectToolDescription, reportLabel, REPORT_LABEL_MAX } from '../src';
 import { call, fakeAcme, makeConnections, makeEnv, type TestEnv } from './fixture';
 
 const ALICE = { platformUserId: 'usr_alice' };
@@ -93,7 +93,22 @@ describe('callback', () => {
     const env = makeEnv({ SPRIGR: { connect: { restored, reportState } } });
     await connectAs(makeConnections(), env, ALICE, 'code-alice');
     expect(restored).toHaveBeenCalledWith('u:usr_alice');
-    expect(reportState).toHaveBeenCalledWith('u:usr_alice', expect.objectContaining({ state: 'connected', account: expect.objectContaining({ email: 'alice@example.com' }) }));
+    expect(reportState).toHaveBeenCalledWith('u:usr_alice', { connected: true, label: 'Alice' });
+  });
+
+  it('a reportState that throws neither fails the connect nor the disconnect', async () => {
+    fakeAcme();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const reportState = vi.fn(async () => { throw new Error('404 actor_not_in_company'); });
+    const c = makeConnections();
+    const env = makeEnv({ SPRIGR: { connect: { reportState } } });
+    await connectAs(c, env, ALICE, 'code-alice');
+    expect(await c.rows(env).get('u:usr_alice')).not.toBeNull();
+    expect(await c.run.disconnect(env, ALICE)).toMatchObject({ was_connected: true });
+    expect(await c.rows(env).get('u:usr_alice')).toBeNull();
+    expect(reportState).toHaveBeenCalledTimes(2);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('actor_not_in_company'));
+    warn.mockRestore();
   });
 
   describe('agent bind', () => {
@@ -229,7 +244,7 @@ describe('disconnect and retirement', () => {
     expect(acme.calls.some((x) => x.url.endsWith('/oauth/revoke'))).toBe(true);
     expect(await c.rows(env).get('u:usr_alice')).toBeNull();
     expect(await c.rows(env).get('u:usr_bob')).not.toBeNull();
-    expect(reportState).toHaveBeenCalledWith('u:usr_alice', { state: 'disconnected' });
+    expect(reportState).toHaveBeenCalledWith('u:usr_alice', { connected: false });
   });
 
   it('retirement purges only that actor\'s rows and tokens', async () => {
@@ -289,5 +304,25 @@ describe('admin connection', () => {
     const env = makeEnv();
     await connectAs(c, env, ALICE, 'code-alice');
     expect(await c.getBackgroundAccessToken(env).catch((e: unknown) => isNotConnectedError(e))).toBe(true);
+  });
+});
+
+describe('reportLabel', () => {
+  it('uses the label, else the email, cut to the platform limit', () => {
+    expect(reportLabel({ label: 'Alice', email: 'a@x' })).toBe('Alice');
+    expect(reportLabel({ label: '  ', email: 'a@x' })).toBe('a@x');
+    expect(reportLabel(null)).toBeNull();
+    expect(reportLabel({ label: 'x'.repeat(400) })).toHaveLength(REPORT_LABEL_MAX);
+  });
+});
+
+describe('persistGrant', () => {
+  it('a grant with no refresh token drops the previous one', async () => {
+    const c = makeConnections();
+    const env = makeEnv();
+    await c.personal.persistGrant(env, 'u:usr_alice', { accessToken: 'a1', refreshToken: 'r1', expiresIn: 3600 } as never);
+    expect(await c.personal.hasRefreshToken(env, 'u:usr_alice')).toBe(true);
+    await c.personal.persistGrant(env, 'u:usr_alice', { accessToken: 'a2', expiresIn: 3600 } as never);
+    expect(await c.personal.hasRefreshToken(env, 'u:usr_alice')).toBe(false);
   });
 });

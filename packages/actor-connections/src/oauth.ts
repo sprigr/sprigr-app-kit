@@ -87,12 +87,22 @@ export function isSharedAgentCaller(actor: Actor | undefined): boolean {
 /** `env.SPRIGR.connect`, as far as this package uses it. Every verb is optional. */
 export interface ConnectBridge {
   checkAgentBind?(agentId: string, email: string): Promise<{ allowed?: boolean; reason?: string; detail?: string } | null | undefined>;
-  reportState?(actorKey: string, state: ConnectionStateReport): Promise<unknown>;
+  reportState?(actorKey: string, report: ConnectionStateReport): Promise<{ ok: true; changed: boolean } | unknown>;
 }
 
+/** What `env.SPRIGR.connect.reportState` takes. The platform refuses a label over 320 characters. */
 export interface ConnectionStateReport {
-  state: 'connected' | 'disconnected';
-  account?: { id: string | null; email: string | null; label: string | null };
+  connected: boolean;
+  label?: string | null;
+}
+
+/** The longest label the platform's reportState accepts. */
+export const REPORT_LABEL_MAX = 320;
+
+/** The label to report for an account: its label, else its email, cut to the platform's limit. */
+export function reportLabel(account: { label?: string | null; email?: string | null } | null | undefined): string | null {
+  const label = account?.label?.trim() || account?.email?.trim() || null;
+  return label ? label.slice(0, REPORT_LABEL_MAX) : null;
 }
 
 export function connectBridge(env: unknown): ConnectBridge | undefined {
@@ -119,13 +129,16 @@ export async function agentBindRefusal(env: unknown, providerName: string, agent
 
 /**
  * Tell the platform an actor's connection state changed, when the bridge
- * offers `reportState`. A no-op when it does not; never throws.
+ * offers `reportState`. A no-op when it does not. Never throws: the platform
+ * throws on a non-2xx answer, and a failed report must not fail a connect or
+ * disconnect, so it is caught and logged.
  */
 export async function reportConnectionState(env: unknown, actorKey: string, report: ConnectionStateReport, logLabel = '[actor-connections]'): Promise<boolean> {
   const bridge = connectBridge(env);
   if (typeof bridge?.reportState !== 'function') return false;
   try {
-    await bridge.reportState(actorKey, report);
+    const label = report.label == null ? report.label : report.label.slice(0, REPORT_LABEL_MAX);
+    await bridge.reportState(actorKey, label === undefined ? { connected: report.connected } : { connected: report.connected, label });
     return true;
   } catch (err) {
     console.warn(`${logLabel} connection state report for ${actorKey} failed: ${err instanceof Error ? err.message : String(err)}`);

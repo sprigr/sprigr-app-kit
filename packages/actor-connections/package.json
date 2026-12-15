@@ -1,6 +1,6 @@
 {
   "name": "@sprigr/apps-actor-connections",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Per-person and per-agent OAuth connections for Sprigr apps: connect, callback, sealed per-actor tokens, refresh, status, disconnect and actor retirement, from one provider config.",
   "type": "module",
   "main": "./dist/index.js",
