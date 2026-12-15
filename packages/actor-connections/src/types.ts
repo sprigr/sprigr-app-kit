@@ -266,6 +266,16 @@ export interface ActorConnectionsConfig<Env> {
     afterConnect?(event: ConnectedEvent<Env>): Promise<{ result?: Record<string, unknown>; auditDetail?: Record<string, unknown> } | void>;
     /** After every successful refresh of a personal token. Best-effort. */
     onRefreshed?(env: Env, actorKey: string, accessToken: string): Promise<unknown>;
+    /**
+     * Whether a connection made before the app moved onto this package may
+     * be reported as connected (simPRO: not marked revoked in its own
+     * column). On top of the default test: a refresh token is stored and
+     * no refresh has failed since the last success. A row
+     * this refuses is not marked, so it is reported once it recovers.
+     */
+    reportable?(env: Env, row: ConnectionRow): boolean | Promise<boolean>;
+    /** The label such a connection is reported with. Default: display_name, email, then account_id. */
+    reportLabel?(env: Env, row: ConnectionRow): string | null | Promise<string | null>;
   };
 }
 
