@@ -150,6 +150,12 @@ export interface AdminSlotSpec<Env> {
    * `persistGrant` for the tokens.
    */
   onCallback?(env: Env, pending: PendingState, grant: AuthCodeResponse, deps: CallbackDeps): Promise<CallbackResult>;
+  /** The error for a caller holding no admin connection. Default a NotConnectedError naming the admin connect tool. */
+  notConnected?(env: Env, actorKey: string): Error | Promise<Error>;
+  /** The error when the provider refuses the admin grant for good. */
+  reconnectRequired?(env: Env, actorKey: string, reason: string): Error;
+  /** True for the two errors above, so a disconnect reads them as "already gone". Default isNotConnectedError. */
+  isNotConnected?(err: unknown): boolean;
 }
 
 export interface ActorConnectionsConfig<Env> {
@@ -175,14 +181,14 @@ export interface ActorConnectionsConfig<Env> {
   admin?: AdminSlotSpec<Env>;
   hooks?: {
     /** After the connect tool minted a link, before it answers. Never throws out. */
-    onConnectStarted?(env: Env, actor: Actor, actorKey: string): Promise<void>;
+    onConnectStarted?(env: Env, actor: Actor, actorKey: string): Promise<unknown>;
     /**
      * After the grant and row are stored and the completion recorded.
      * Return extra result fields and extra audit detail.
      */
     afterConnect?(event: ConnectedEvent<Env>): Promise<{ result?: Record<string, unknown>; auditDetail?: Record<string, unknown> } | void>;
     /** After every successful refresh of a personal token. Best-effort. */
-    onRefreshed?(env: Env, actorKey: string, accessToken: string): Promise<void>;
+    onRefreshed?(env: Env, actorKey: string, accessToken: string): Promise<unknown>;
   };
 }
 

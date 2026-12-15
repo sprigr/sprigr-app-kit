@@ -103,7 +103,7 @@ export interface TokenSlotSpec<Env> {
   reconnectRequired(env: Env, actorKey: string, reason: string): Error;
   audit(env: Env, entry: { name: string; detail: string; actorKey: string }): Promise<void>;
   onLost?(env: Env, actorKey: string): Promise<void>;
-  onRefreshed?(env: Env, actorKey: string, accessToken: string): Promise<void>;
+  onRefreshed?(env: Env, actorKey: string, accessToken: string): Promise<unknown>;
   /** Durable lease table, for providers that rotate refresh tokens. */
   leaseTable?: string | null;
   refreshTimeoutMs: number;

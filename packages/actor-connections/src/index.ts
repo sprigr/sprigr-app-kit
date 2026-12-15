@@ -9,7 +9,7 @@
  */
 
 export { createActorConnections, DEFAULT_PENDING_TTL_MS, KEEP_ON_FAILED_REVOKE_UNTIL } from './connections';
-export type { ActorConnections, ConnectResult, MintedLink, DisconnectOutcome, DisconnectOptions, ActorRetiredOutcome } from './connections';
+export type { ActorConnections, CallbackHooks, ConnectResult, MintedLink, DisconnectOutcome, DisconnectOptions, ActorRetiredOutcome } from './connections';
 
 export { tokenSlot, AppCredentialsError, isAppCredentialsError, appCredentialsOr, withoutLatchKey, REFRESH_TIMEOUT_MS, TOKEN_FIELDS } from './tokens';
 export type { TokenSlot, TokenSlotSpec, FreshToken, GetTokenOptions } from './tokens';

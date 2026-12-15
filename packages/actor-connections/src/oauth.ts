@@ -41,7 +41,7 @@ export interface AuthorizeUrlArgs {
 }
 
 /** The provider's authorize URL. `scope` is always explicit. */
-export function buildAuthorizeUrl<Env>(provider: ProviderSpec<Env>, args: AuthorizeUrlArgs): string {
+export function buildAuthorizeUrl<Env>(provider: Pick<ProviderSpec<Env>, 'authorizeUrl' | 'authorizeParams' | 'scopeSeparator'>, args: AuthorizeUrlArgs): string {
   const url = new URL(resolveUrl(provider.authorizeUrl, args.settings ?? {}));
   url.searchParams.set('client_id', args.clientId);
   url.searchParams.set('response_type', 'code');

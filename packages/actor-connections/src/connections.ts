@@ -90,6 +90,15 @@ export interface ActorRetiredOutcome {
   admin?: { was_connected: boolean; revoke: RevokeOutcome | 'skipped'; kept: boolean };
 }
 
+/**
+ * Callback hooks passed per call, for an app whose hooks live in handler
+ * modules its config module cannot import. They win over the config's.
+ */
+export interface CallbackHooks<Env> {
+  afterConnect?: NonNullable<ActorConnectionsConfig<Env>['hooks']>['afterConnect'];
+  adminCallback?: NonNullable<ActorConnectionsConfig<Env>['admin']>['onCallback'];
+}
+
 /** From this delivery of on_actor_retired on, an unconfirmed revoke no longer keeps the connection. */
 export const KEEP_ON_FAILED_REVOKE_UNTIL = 4;
 
@@ -194,9 +203,12 @@ export function createActorConnections<Env extends object>(config: ActorConnecti
         // The admin grant shares the person's actor key: a report would hold
         // their own triggers while their own grant still works.
         reportLost: false,
-        notConnected: () => new NotConnectedError(`No ${provider.name} admin connection is held by this caller. Call ${tools.connectAdmin} and send the admin the link it returns.`),
-        reconnectRequired: (_env, _k, reason) =>
-          new NotConnectedError(`This ${provider.name} admin authorization is no longer valid (${reason}). Call ${tools.connectAdmin} to reconnect it.`),
+        notConnected:
+          adminSpec.notConnected ??
+          (() => new NotConnectedError(`No ${provider.name} admin connection is held by this caller. Call ${tools.connectAdmin} and send the admin the link it returns.`)),
+        reconnectRequired:
+          adminSpec.reconnectRequired ??
+          ((_env, _k, reason) => new NotConnectedError(`This ${provider.name} admin authorization is no longer valid (${reason}). Call ${tools.connectAdmin} to reconnect it.`)),
         audit: (env, e) => audit(env, { kind: 'oauth', name: e.name, status: 'error', detail: e.detail, actorKey: e.actorKey }),
         leaseTable: provider.rotatesRefreshToken ? tables.lease : null,
         refreshTimeoutMs,
@@ -340,7 +352,9 @@ export function createActorConnections<Env extends object>(config: ActorConnecti
    * code is exchanged. The pending row, never the state blob, says who is
    * connecting and which kind of connection it is.
    */
-  async function oauthCallback(args: unknown, env: Env, deps: CallbackDeps = {}): Promise<CallbackResult> {
+  async function oauthCallback(args: unknown, env: Env, deps: CallbackDeps = {}, hooks: CallbackHooks<Env> = {}): Promise<CallbackResult> {
+    const afterConnect = hooks.afterConnect ?? config.hooks?.afterConnect;
+    const adminCallback = hooks.adminCallback ?? adminSpec?.onCallback;
     const a = (args ?? {}) as { code?: unknown; redirectUri?: unknown; state?: unknown } & Record<string, unknown>;
     let refuse: ((r: CallbackResult & { ok: false }) => Promise<CallbackResult & { ok: false }>) | null = null;
     try {
@@ -389,7 +403,7 @@ export function createActorConnections<Env extends object>(config: ActorConnecti
       });
 
       if (pending.kind === 'admin') {
-        const r = adminSpec?.onCallback ? await adminSpec.onCallback(env, pending, grant, deps) : await defaultAdminCallback(env, pending, grant, deps);
+        const r = adminCallback ? await adminCallback(env, pending, grant, deps) : await defaultAdminCallback(env, pending, grant, deps);
         return r.ok ? r : await refuse(r as CallbackResult & { ok: false });
       }
 
@@ -430,7 +444,7 @@ export function createActorConnections<Env extends object>(config: ActorConnecti
       await reportConnectionRestored(env as never, key);
       await reportConnectionState(env, key, { state: 'connected', account: account ? { id: account.id, email: account.email, label: account.label } : undefined }, logLabel);
 
-      const extra = (await config.hooks?.afterConnect?.({ env, actor, actorKey: key, account, previous, grant, pending, settings, connectedAt, deps })) || {};
+      const extra = (await afterConnect?.({ env, actor, actorKey: key, account, previous, grant, pending, settings, connectedAt, deps })) || {};
       await audit(env, {
         kind: 'oauth',
         name: tools.callback,
@@ -458,7 +472,7 @@ export function createActorConnections<Env extends object>(config: ActorConnecti
 
   async function disconnectAdmin(env: Env, key: string, opts: DisconnectOptions = {}): Promise<DisconnectOutcome> {
     if (!admin) return { row: null, outcome: 'skipped', kept: false };
-    return disconnectSlot(env, key, admin, adminRows(env), false, opts);
+    return disconnectSlot(env, key, admin, adminRows(env), false, opts, adminSpec?.isNotConnected);
   }
 
   async function disconnectSlot(
@@ -468,6 +482,7 @@ export function createActorConnections<Env extends object>(config: ActorConnecti
     slotRows: ConnectionRows,
     report: boolean,
     opts: DisconnectOptions,
+    gone: (err: unknown) => boolean = isNotConnectedError,
   ): Promise<DisconnectOutcome> {
     const row = await slotRows.get(key);
     if (!row) {
@@ -481,7 +496,7 @@ export function createActorConnections<Env extends object>(config: ActorConnecti
         outcome = await revokeGrant(env, fresh.accessToken, opts.revokeTimeoutMs ?? 10_000, opts.fetchImpl, parseSettings(row.settings));
       } catch (err) {
         // A refresh refused for good means the grant is already gone: the end state a revoke wants.
-        outcome = isNotConnectedError(err) ? 'already_invalid' : 'failed';
+        outcome = gone(err) ? 'already_invalid' : 'failed';
       }
     }
     if (outcome === 'failed' && opts.keepOnFailedRevoke) return { row, outcome, kept: true };
@@ -603,7 +618,7 @@ export function createActorConnections<Env extends object>(config: ActorConnecti
       try {
         return { ...(await admin.getAccessToken(env, r.actor_key, opts)), actorKey: r.actor_key };
       } catch (err) {
-        if (!isNotConnectedError(err)) throw err;
+        if (!(adminSpec?.isNotConnected ?? isNotConnectedError)(err)) throw err;
       }
     }
     throw new NotConnectedError(`No working ${provider.name} admin connection is held on this install. Ask an admin to call ${tools.connectAdmin}.`);
