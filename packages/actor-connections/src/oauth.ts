@@ -1,0 +1,134 @@
+/**
+ * Authorize URLs, the bouncer redirect URI, PKCE and the agent-bind gate.
+ */
+
+import { resolveOAuthBouncerBase, type Actor } from '@sprigr/apps-app-sdk';
+import { codeChallengeS256, newCodeVerifier } from '@sprigr/apps-oauth-utils';
+import type { ConnectionSettings, ProviderSpec, RevokeOutcome } from './types';
+
+/** The env fields the bouncer URL is resolved from. */
+export interface BouncerEnv {
+  SPRIGR_PLATFORM_BASE?: string;
+  OAUTH_BOUNCER_BASE?: string;
+}
+
+/**
+ * The bouncer callback for this environment. Shared by the connect tool, an
+ * `/oauth/start` route and the callback's fallback, so the authorize URL and
+ * the code exchange always name the same redirect_uri.
+ */
+export function bouncerRedirectUri(providerId: string, env: BouncerEnv, reqUrl?: string | null): string {
+  const base = resolveOAuthBouncerBase({
+    reqUrl: reqUrl ?? null,
+    platformBase: env.SPRIGR_PLATFORM_BASE ?? null,
+    override: typeof env.OAUTH_BOUNCER_BASE === 'string' && /^https?:\/\//.test(env.OAUTH_BOUNCER_BASE) ? env.OAUTH_BOUNCER_BASE : null,
+  });
+  return `${base}/${providerId}/oauth/callback`;
+}
+
+export function resolveUrl(u: string | ((s: ConnectionSettings) => string), settings: ConnectionSettings): string {
+  return typeof u === 'function' ? u(settings) : u;
+}
+
+export interface AuthorizeUrlArgs {
+  clientId: string;
+  redirectUri: string;
+  state: string;
+  scopes: readonly string[];
+  settings?: ConnectionSettings;
+  /** PKCE challenge, when the provider uses PKCE. */
+  codeChallenge?: string;
+}
+
+/** The provider's authorize URL. `scope` is always explicit. */
+export function buildAuthorizeUrl<Env>(provider: Pick<ProviderSpec<Env>, 'authorizeUrl' | 'authorizeParams' | 'scopeSeparator'>, args: AuthorizeUrlArgs): string {
+  const url = new URL(resolveUrl(provider.authorizeUrl, args.settings ?? {}));
+  url.searchParams.set('client_id', args.clientId);
+  url.searchParams.set('response_type', 'code');
+  url.searchParams.set('redirect_uri', args.redirectUri);
+  for (const [k, v] of Object.entries(provider.authorizeParams ?? {})) url.searchParams.set(k, v);
+  url.searchParams.set('scope', args.scopes.join(provider.scopeSeparator ?? ' '));
+  url.searchParams.set('state', args.state);
+  if (args.codeChallenge) {
+    url.searchParams.set('code_challenge', args.codeChallenge);
+    url.searchParams.set('code_challenge_method', 'S256');
+  }
+  return url.toString();
+}
+
+export async function newPkce(): Promise<{ verifier: string; challenge: string }> {
+  const verifier = newCodeVerifier();
+  return { verifier, challenge: await codeChallengeS256(verifier) };
+}
+
+/**
+ * A revoke that POSTs the token as a Bearer header (Dropbox's
+ * auth/token/revoke shape). A 401 on a fresh token means the provider no
+ * longer knows the grant, which is the end state a revoke wants.
+ */
+export function bearerRevoker(url: string): (accessToken: string, ctx: { fetch: typeof fetch; timeoutMs: number }) => Promise<RevokeOutcome> {
+  return async (accessToken, ctx) => {
+    try {
+      const res = await ctx.fetch(url, { method: 'POST', headers: { Authorization: `Bearer ${accessToken}` }, signal: AbortSignal.timeout(ctx.timeoutMs) });
+      if (res.ok) return 'revoked';
+      if (res.status === 401) return 'already_invalid';
+      return 'failed';
+    } catch {
+      return 'failed';
+    }
+  };
+}
+
+/** An agent with no bound person: a shared agent calling as itself. */
+export function isSharedAgentCaller(actor: Actor | undefined): boolean {
+  return !!actor?.agentId && !actor.platformUserId;
+}
+
+/** `env.SPRIGR.connect`, as far as this package uses it. Every verb is optional. */
+export interface ConnectBridge {
+  checkAgentBind?(agentId: string, email: string): Promise<{ allowed?: boolean; reason?: string; detail?: string } | null | undefined>;
+  reportState?(actorKey: string, state: ConnectionStateReport): Promise<unknown>;
+}
+
+export interface ConnectionStateReport {
+  state: 'connected' | 'disconnected';
+  account?: { id: string | null; email: string | null; label: string | null };
+}
+
+export function connectBridge(env: unknown): ConnectBridge | undefined {
+  return (env as { SPRIGR?: { connect?: ConnectBridge } } | undefined)?.SPRIGR?.connect;
+}
+
+/**
+ * The connect-time agent-bind gate: a person's account may only be bound to
+ * an AGENT when the platform says so. Fails closed: no address, no bridge,
+ * or a throw all refuse. Returns the refusal reason, or null when allowed.
+ */
+export async function agentBindRefusal(env: unknown, providerName: string, agentId: string, email: string | null): Promise<string | null> {
+  if (!email) return `could not read which ${providerName} account signed in, so the agent bind cannot be checked`;
+  const bridge = connectBridge(env);
+  if (typeof bridge?.checkAgentBind !== 'function') return 'the platform agent-bind check is not available on this install yet';
+  try {
+    const decision = await bridge.checkAgentBind(agentId, email);
+    if (decision?.allowed === true) return null;
+    return decision?.detail ?? decision?.reason ?? `a person's ${providerName} can only be connected to that person`;
+  } catch {
+    return 'the platform agent-bind check failed, so the bind was refused';
+  }
+}
+
+/**
+ * Tell the platform an actor's connection state changed, when the bridge
+ * offers `reportState`. A no-op when it does not; never throws.
+ */
+export async function reportConnectionState(env: unknown, actorKey: string, report: ConnectionStateReport, logLabel = '[actor-connections]'): Promise<boolean> {
+  const bridge = connectBridge(env);
+  if (typeof bridge?.reportState !== 'function') return false;
+  try {
+    await bridge.reportState(actorKey, report);
+    return true;
+  } catch (err) {
+    console.warn(`${logLabel} connection state report for ${actorKey} failed: ${err instanceof Error ? err.message : String(err)}`);
+    return false;
+  }
+}
