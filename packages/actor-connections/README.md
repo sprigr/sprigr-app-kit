@@ -224,13 +224,15 @@ From 0.1.2 to 0.1.3 (oauth-utils 0.6.1):
 
 From 0.1.3 to 0.1.4 (oauth-utils 0.6.2):
 
-- A connection is reported as connected only while a refresh token is
-  stored and no refresh has failed since the last success. A skipped
+- A connection is reported as connected only while status() reads it as
+  connected (a refresh token is stored, or its access token never expires)
+  and no refresh has failed since the last success. A skipped
   connection is reported once it recovers. `hooks.reportable(env, row)` adds
   the app's own test (simPRO: not revoked), and
   `reportUnreported(env, { filter })` takes a one-off one.
 - The report's label falls back from display_name to email to account_id.
-  `hooks.reportLabel(env, row)` supplies the app's own.
+  `hooks.reportLabel(env, row)` supplies the app's own; a null from it takes
+  the same fallback.
 - With `classifyRefreshError` set, a refusal it reads as 'lost' or
   'app_credentials' is sent once: oauth-utils no longer retries it after its
   jitter, and it does not count toward the invalid_grant streak. A provider

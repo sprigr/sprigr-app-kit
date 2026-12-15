@@ -224,16 +224,15 @@ export function createActorConnections<Env extends object>(config: ActorConnecti
       if (await store.get(marker)) return false;
       const r = row ?? (await rows(env).get(key));
       if (!r) return false;
-      // Never announce a dead connection as connected: no refresh token, or
-      // a refresh that failed and has not succeeded since.
-      if (!(await store.get(`${p}${REFRESH}`))) return false;
+      // Never announce a dead connection as connected. Live is status()'s
+      // test: a refresh token, or an access token that never expires.
+      if (!(await personal.hasRefreshToken(env, key)) && (await personal.tokenExpiry(env, key)) !== 'never') return false;
       // markRefreshed clears the failure, so any failure here is the latest.
       if (r.last_refresh_failed_at != null) return false;
       if (filter && !filter(r)) return false;
       if (config.hooks?.reportable && !(await config.hooks.reportable(env, r))) return false;
-      const label = config.hooks?.reportLabel
-        ? reportLabel({ label: await config.hooks.reportLabel(env, r) })
-        : reportLabel({ label: r.display_name ?? null, email: r.email ?? r.account_id ?? null });
+      const fromHook = config.hooks?.reportLabel ? reportLabel({ label: await config.hooks.reportLabel(env, r) }) : null;
+      const label = fromHook ?? reportLabel({ label: r.display_name ?? null, email: r.email ?? r.account_id ?? null });
       if (!(await reportConnectionState(env, key, { connected: true, label }, logLabel))) return false;
       await store.put(marker, '1');
       return true;
