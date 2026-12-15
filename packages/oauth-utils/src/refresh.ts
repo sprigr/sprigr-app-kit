@@ -193,6 +193,15 @@ export async function getValidAccessToken(
   return refreshAndPersist(config, store, prefix, /* isRetry */ false);
 }
 
+/** The provider's retry gate; a gate that throws counts as "retry". */
+function safeShouldRetry(config: ProviderConfig, err: OAuthError): boolean {
+  try {
+    return config.shouldRetryRefresh!(err) !== false;
+  } catch {
+    return true;
+  }
+}
+
 /**
  * Read the stored refresh_token, exchange it, persist the new tokens.
  * Exported so test code and explicit "refresh now" handlers can drive it.
@@ -221,6 +230,9 @@ export async function refreshAndPersist(
     const rotated = (err as { newRefreshToken?: unknown } | null)?.newRefreshToken;
     if (err instanceof OAuthError && typeof rotated === 'string' && rotated) {
       await store.put(key(prefix, REFRESH_TOKEN_KEY), rotated);
+    }
+    if (err instanceof OAuthError && !err.terminal && config.shouldRetryRefresh && !safeShouldRetry(config, err)) {
+      throw err;
     }
     if (!isRetry && err instanceof OAuthError && !err.terminal) {
       // Rotation-race signature — a sibling may have already rotated.

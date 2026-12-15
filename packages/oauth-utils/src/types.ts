@@ -94,6 +94,14 @@ export interface ProviderConfig {
    * the body (Klaviyo, Gorgias).
    */
   clientAuth?: 'body' | 'basic';
+  /**
+   * Asked before the one jittered retry of a non-terminal refresh failure
+   * (a bare `invalid_grant` is the usual case). Return false when the
+   * provider's own reading says the failure is final, so a dead refresh
+   * token is not sent a second time. The error is then thrown as it is,
+   * without counting toward the invalid_grant streak. Unset: always retry.
+   */
+  shouldRetryRefresh?(err: import('./errors').OAuthError): boolean;
 }
 
 /** Extra body params some providers require beyond the spec. */

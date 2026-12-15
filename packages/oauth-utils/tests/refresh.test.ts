@@ -344,3 +344,34 @@ describe('sprigr/sprigr-apps#560: raw provider body never reaches OAuthError.mes
     expect(err.terminal).toBe(true);
   });
 });
+
+describe('shouldRetryRefresh', () => {
+  function refusing() {
+    const fetchMock = vi.fn(async () =>
+      new Response(JSON.stringify({ error: 'invalid_grant' }), { status: 400, headers: { 'content-type': 'application/json' } }),
+    );
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+    return fetchMock;
+  }
+
+  it('sends a dead refresh token once when the gate says the failure is final', async () => {
+    const fetchMock = refusing();
+    const store = makeStore({ refresh_token: 'rt-dead' });
+    const gate = vi.fn(() => false);
+    const err = await refreshAndPersist({ ...config, shouldRetryRefresh: gate }, store, '', false).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(OAuthError);
+    expect((err as OAuthError).errorCode).toBe('invalid_grant');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(gate).toHaveBeenCalledTimes(1);
+    expect(store._data.invalid_grant_streak).toBeUndefined();
+  });
+
+  it('retries once as before when the gate says retry, or throws', async () => {
+    for (const shouldRetryRefresh of [() => true, () => { throw new Error('boom'); }]) {
+      const fetchMock = refusing();
+      const store = makeStore({ refresh_token: 'rt' });
+      await refreshAndPersist({ ...config, shouldRetryRefresh }, store, '', false).catch(() => {});
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    }
+  });
+});
