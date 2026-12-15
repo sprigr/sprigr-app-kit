@@ -25,6 +25,7 @@
  */
 
 import { OAuthError, classifyOAuthError, describeOAuthFailure } from './errors';
+import { postTokenRequest } from './token-request';
 import type { ProviderConfig, TokenStore, TokenResponse } from './types';
 
 const REFRESH_BUFFER_MS = 5 * 60 * 1000;
@@ -105,21 +106,15 @@ export async function refreshOAuthToken(
   config: ProviderConfig,
   refreshToken: string,
 ): Promise<TokenResponse> {
-  const response = await fetch(config.tokenUrl, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({
-      grant_type: 'refresh_token',
-      refresh_token: refreshToken,
-      client_id: config.clientId,
-      client_secret: config.clientSecret,
-    }),
+  const response = await postTokenRequest(
+    config,
+    { grant_type: 'refresh_token', refresh_token: refreshToken },
     // Unset by default, which keeps the unbounded behaviour; see
     // ProviderConfig.timeoutMs. Covers the rotation-race retry too: that path
     // re-enters this function through refreshAndPersist's recursive call, so
     // it gets its own fresh bound.
-    signal: config.timeoutMs != null ? AbortSignal.timeout(config.timeoutMs) : undefined,
-  });
+    config.timeoutMs != null ? AbortSignal.timeout(config.timeoutMs) : undefined,
+  );
 
   if (!response.ok) {
     const errorBody = await response.text();
@@ -141,11 +136,24 @@ export async function refreshOAuthToken(
   }
 
   const data = (await response.json()) as {
-    access_token: string;
+    access_token?: unknown;
     expires_in: number;
     token_type?: string;
     refresh_token?: string;
   };
+
+  // A 200 with no access token must not be stored as one: the next call
+  // would send "undefined" as the bearer. Transient, so the caller retries
+  // and the stored refresh token stays as it was.
+  if (typeof data.access_token !== 'string' || !data.access_token) {
+    throw new OAuthError(
+      config.provider,
+      false,
+      'transient',
+      response.status,
+      `${config.provider} token refresh answered ${response.status} with no access_token`,
+    );
+  }
 
   return {
     accessToken: data.access_token,
