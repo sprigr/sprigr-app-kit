@@ -333,8 +333,8 @@ importers:
         specifier: 0.2.3
         version: 0.2.3
       '@sprigr/apps-oauth-utils':
-        specifier: 0.5.0
-        version: 0.5.0
+        specifier: 0.6.0
+        version: 0.6.0
       '@sprigr/apps-pending-oauth':
         specifier: 0.2.0
         version: 0.2.0
@@ -2755,8 +2755,8 @@ packages:
   '@sprigr/apps-oauth-utils@0.3.0':
     resolution: {integrity: sha512-Y2Z7j0nTDHBXcIm5GS6mqAl8kWXwKIlltuNFyZbPGHMq5OfjmF2DP8Nn3LdZ0RZxz6S1n5nOO56uYtMtI1CQdA==}
 
-  '@sprigr/apps-oauth-utils@0.5.0':
-    resolution: {integrity: sha512-rRpxsFam7RBrziML130GK/Tyo3C0V9duYMHHdVY2/yiM2pTwdE4Eamf4OHsqR6FdLUB/d3daTqzmZzqozs+o8g==}
+  '@sprigr/apps-oauth-utils@0.6.0':
+    resolution: {integrity: sha512-zua4hnW43lAmzi0YohZGSonh0HDI98V1kCBtyiCfg/LlZim4XBmlMTtt16K9hZWxooa8gur1rtF5l25KxKRF5A==}
 
   '@sprigr/apps-pending-oauth@0.2.0':
     resolution: {integrity: sha512-NbWLKnOLOb+eBbO4QKEh3rDiOH7XnRcxl39j4oTaPI1WlWNhVKFcvhJ959YYT+rP1pzJA3I7+xDi2M31OwFDSg==}
@@ -6096,7 +6096,7 @@ snapshots:
 
   '@sprigr/apps-oauth-utils@0.3.0': {}
 
-  '@sprigr/apps-oauth-utils@0.5.0': {}
+  '@sprigr/apps-oauth-utils@0.6.0': {}
 
   '@sprigr/apps-pending-oauth@0.2.0': {}
 
