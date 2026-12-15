@@ -206,3 +206,107 @@ describe('getAccessToken', () => {
     expect((await c.getBackgroundAccessToken(env)).actorKey).toBe('u:usr_alice');
   });
 });
+
+describe('single-use refresh guards (simPRO, sprigr-apps#4765)', () => {
+  it('does not start a refresh with too little budget left: serves a usable token, else defers', async () => {
+    const acme = fakeAcme();
+    const c = makeConnections({}, { minRefreshBudgetMs: 5_000 });
+    const env = makeEnv();
+    await connectAs(c, env, ALICE, 'code-alice');
+    await expireAlice(c, env);
+    const before = acme.tokenCalls().length;
+    const t = await c.getAccessToken(env, ALICE, { deadline: { at: Date.now() + 2_000 } });
+    expect(t.accessToken).toBe('at-1');
+    await c.personal.tokenStore(env).put('u:usr_alice:expires_at', String(Date.now() - 1_000));
+    const err = await c.getAccessToken(env, ALICE, { deadline: { at: Date.now() + 2_000 } }).catch((e: unknown) => e);
+    expect((err as Error).name).toBe('RefreshDeferredError');
+    expect(acme.tokenCalls().length).toBe(before);
+    expect((await c.getAccessToken(env, ALICE, { deadline: { at: Date.now() + 30_000 } })).accessToken).toBe('at-2');
+  });
+
+  it('after a redemption that got no answer, leaves the refresh token alone for the cooldown', async () => {
+    const acme = fakeAcme();
+    const c = makeConnections({}, { unansweredRefreshCooldownMs: 300_000 });
+    const env = makeEnv();
+    await connectAs(c, env, ALICE, 'code-alice');
+    await c.personal.tokenStore(env).put('u:usr_alice:expires_at', String(Date.now() - 1_000));
+    const real = acme.impl.getMockImplementation()!;
+    acme.impl.mockImplementation(async (input, init) => {
+      if (String(input).endsWith('/oauth/token')) throw new TypeError('network connection lost');
+      return real(input, init);
+    });
+    await expect(c.getAccessToken(env, ALICE)).rejects.toThrow(/network connection lost/);
+    acme.impl.mockImplementation(real);
+    const before = acme.tokenCalls().length;
+    const err = await c.getAccessToken(env, ALICE).catch((e: unknown) => e);
+    expect(err).toMatchObject({ name: 'RefreshDeferredError', why: 'cooldown' });
+    expect(acme.tokenCalls().length).toBe(before);
+    expect(isNotConnectedError(err)).toBe(false);
+    await c.personal.tokenStore(env).put('u:usr_alice:refresh_unanswered_at', String(Date.now() - 400_000));
+    expect((await c.getAccessToken(env, ALICE)).accessToken).toBe('at-2');
+    expect(await c.personal.tokenStore(env).get('u:usr_alice:refresh_unanswered_at')).toBeNull();
+  });
+
+  it('a refusal for a token a sibling already rotated does not end the connection', async () => {
+    const acme = fakeAcme();
+    const c = makeConnections();
+    const env = makeEnv();
+    await connectAs(c, env, ALICE, 'code-alice');
+    await expireAlice(c, env);
+    const real = acme.impl.getMockImplementation()!;
+    acme.impl.mockImplementation(async (input, init) => {
+      if (String(input).endsWith('/oauth/token')) {
+        await c.personal.tokenStore(env).put('u:usr_alice:refresh_token', 'rt-rotated-by-sibling');
+        return new Response(JSON.stringify({ error: 'invalid_grant', error_description: 'token revoked' }), { status: 400 });
+      }
+      return real(input, init);
+    });
+    const err = await c.getAccessToken(env, ALICE).catch((e: unknown) => e);
+    expect((err as Error).name).toBe('RefreshDeferredError');
+    expect(isNotConnectedError(err)).toBe(false);
+    expect((await c.rows(env).get('u:usr_alice'))!.last_refresh_error).toBeNull();
+  });
+});
+
+describe('connections made before the app moved onto the package', () => {
+  async function seedUnreported(c: ReturnType<typeof makeConnections>, env: TestEnv) {
+    fakeAcme();
+    await connectAs(c, env, ALICE, 'code-alice');
+    // As if connected by the app's old code: no report was ever made.
+    await c.personal.tokenStore(env).delete('u:usr_alice:state_reported');
+  }
+
+  it('are reported once, by reportUnreported', async () => {
+    const reportState = vi.fn(async () => ({ ok: true, changed: true }));
+    const c = makeConnections();
+    const env = makeEnv();
+    await seedUnreported(c, env);
+    env.SPRIGR = { connect: { reportState } };
+    expect(await c.reportUnreported(env)).toBe(1);
+    expect(reportState).toHaveBeenCalledWith('u:usr_alice', { connected: true, label: 'Alice' });
+    expect(await c.reportUnreported(env)).toBe(0);
+    expect(reportState).toHaveBeenCalledTimes(1);
+  });
+
+  it('are reported on the next refresh or status read, once', async () => {
+    const reportState = vi.fn(async () => ({ ok: true, changed: true }));
+    const c = makeConnections();
+    const env = makeEnv();
+    await seedUnreported(c, env);
+    env.SPRIGR = { connect: { reportState } };
+    await expireAlice(c, env);
+    await c.getAccessToken(env, ALICE);
+    await c.run.status(env, ALICE);
+    expect(reportState).toHaveBeenCalledTimes(1);
+  });
+
+  it('a connect made on the package is not reported twice', async () => {
+    fakeAcme();
+    const reportState = vi.fn(async () => ({ ok: true, changed: true }));
+    const c = makeConnections();
+    const env = makeEnv({ SPRIGR: { connect: { reportState } } });
+    await connectAs(c, env, ALICE, 'code-alice');
+    expect(await c.reportUnreported(env)).toBe(0);
+    expect(reportState).toHaveBeenCalledTimes(1);
+  });
+});

@@ -106,6 +106,20 @@ export interface ProviderSpec<Env> {
    * tried again.
    */
   refreshLeaseTtlMs?: number;
+  /**
+   * Do not START a refresh with less than this many ms left before the
+   * caller's `deadline` (simPRO: 5 s). A redemption cut off after a
+   * single-use provider rotated loses the connection; a usable cached token
+   * is served instead, else RefreshDeferredError.
+   */
+  minRefreshBudgetMs?: number;
+  /**
+   * After a redemption that got no answer (network error, abort), leave the
+   * stored refresh token alone this long (simPRO: 5 min): the provider may
+   * have rotated it on a reply nobody read. A usable cached token is served
+   * meanwhile, else RefreshDeferredError.
+   */
+  unansweredRefreshCooldownMs?: number;
   /** Read the signed-in account with a fresh access token. */
   readAccount(accessToken: string, ctx: ReadAccountContext<Env>): Promise<AccountInfo>;
   /**

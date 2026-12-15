@@ -25,7 +25,29 @@ export const ACCESS = 'access_token';
 export const REFRESH = 'refresh_token';
 export const EXPIRES = 'expires_at';
 export const STREAK = 'invalid_grant_streak';
-export const TOKEN_FIELDS = [ACCESS, REFRESH, EXPIRES, STREAK] as const;
+/** When a redemption of the stored refresh token last went out and got no answer (epoch ms). */
+export const UNANSWERED = 'refresh_unanswered_at';
+/** Set once this connection's state has been reported to the platform. */
+export const REPORTED = 'state_reported';
+export const TOKEN_FIELDS = [ACCESS, REFRESH, EXPIRES, STREAK, UNANSWERED, REPORTED] as const;
+
+/**
+ * A refresh was not started, on purpose: too little of the caller's budget
+ * was left to see it through, or the last redemption of this refresh token
+ * got no answer and it is being left alone. Retry later; nothing is wrong
+ * with the connection.
+ */
+export class RefreshDeferredError extends Error {
+  readonly retryable = true;
+  constructor(message: string, readonly why: 'budget' | 'cooldown') {
+    super(message);
+    this.name = 'RefreshDeferredError';
+  }
+}
+
+export function isRefreshDeferredError(err: unknown): err is RefreshDeferredError {
+  return err instanceof Error && err.name === 'RefreshDeferredError';
+}
 
 /** Default bound on the caller's wait for one refresh. */
 export const REFRESH_TIMEOUT_MS = 20_000;
@@ -119,12 +141,18 @@ export interface TokenSlotSpec<Env> {
   audit(env: Env, entry: { name: string; detail: string; actorKey: string }): Promise<void>;
   onLost?(env: Env, actorKey: string): Promise<void>;
   onRefreshed?(env: Env, actorKey: string, accessToken: string): Promise<unknown>;
+  /** After every successful refresh, before onRefreshed. Never throws out. */
+  afterUse?(env: Env, actorKey: string): Promise<void>;
   /** Durable lease table, for providers that rotate refresh tokens. */
   leaseTable?: string | null;
   /** How long one refresh holds the lease. Default actor-token-refresh's. */
   leaseTtlMs?: number;
   /** The provider's own reading of a refused refresh. */
   classify?(err: OAuthError): RefreshVerdict;
+  /** Do not start a redemption with less than this left before `opts.deadline`. */
+  minRefreshBudgetMs?: number;
+  /** Leave a refresh token alone this long after a redemption of it got no answer. */
+  unansweredCooldownMs?: number;
   refreshTimeoutMs: number;
   logLabel: string;
 }
@@ -152,12 +180,45 @@ export function tokenSlot<Env>(spec: TokenSlotSpec<Env>): TokenSlot<Env> {
   const store = (env: Env) =>
     makeD1TokenStore({ db: spec.db(env), table: spec.secretsTable, encryption: { mode: 'encrypt', kek: spec.kek(env) as string } });
 
-  async function redeem(env: Env, actorKey: string, settings: ConnectionSettings): Promise<string> {
+  async function redeem(env: Env, actorKey: string, settings: ConnectionSettings, deadline?: { readonly at: number }): Promise<string> {
     const rows = spec.rows(env);
+    const s = store(env);
+    const p = spec.prefix(actorKey);
+    // Inside the latch and the lease. The guards below are for single-use
+    // refresh tokens, where a redemption cut off after the provider rotated
+    // loses the connection (simPRO, sprigr-apps#4765).
+    if (spec.unansweredCooldownMs) {
+      const at = Number((await s.get(`${p}${UNANSWERED}`)) ?? '');
+      if (Number.isFinite(at) && at > 0 && Date.now() - at < spec.unansweredCooldownMs) {
+        const usable = await cachedIfUsable(env, actorKey, 0);
+        if (usable) return usable;
+        throw new RefreshDeferredError(`${spec.logLabel} the last refresh of this connection got no answer; leaving it alone for now, retry shortly`, 'cooldown');
+      }
+    }
+    if (spec.minRefreshBudgetMs && deadline && deadline.at - Date.now() < spec.minRefreshBudgetMs) {
+      const usable = await cachedIfUsable(env, actorKey, 0);
+      if (usable) return usable;
+      throw new RefreshDeferredError(`${spec.logLabel} too little time left to refresh this connection safely; retry`, 'budget');
+    }
+    const presented = await s.get(`${p}${REFRESH}`);
     let accessToken: string;
     try {
-      accessToken = await refreshAndPersist(spec.provider(env, settings), store(env), spec.prefix(actorKey), false);
+      accessToken = await refreshAndPersist(spec.provider(env, settings), s, p, false);
     } catch (err) {
+      if (!(err instanceof OAuthError)) {
+        // No answer from the provider (network error, abort): it may have
+        // rotated the token on a reply we never read. Hold off re-presenting.
+        if (spec.unansweredCooldownMs) await s.put(`${p}${UNANSWERED}`, String(Date.now())).catch(() => {});
+        throw err;
+      }
+      if (err.terminal && presented) {
+        // A sibling rotated the chain while this redemption was out: the
+        // refusal was for a superseded token, and the stored one is fine.
+        const now = await s.get(`${p}${REFRESH}`).catch(() => null);
+        if (now && now !== presented) {
+          throw new RefreshDeferredError(`${spec.logLabel} this refresh raced another that already rotated the token; retry`, 'cooldown');
+        }
+      }
       const message = err instanceof Error ? err.message : String(err);
       await rows.markRefreshFailed(actorKey, message).catch(() => {});
       const verdict = err instanceof OAuthError ? spec.classify?.(err) : undefined;
@@ -178,7 +239,9 @@ export function tokenSlot<Env>(spec: TokenSlotSpec<Env>): TokenSlot<Env> {
       }
       throw err;
     }
+    if (spec.unansweredCooldownMs) await s.delete(`${p}${UNANSWERED}`).catch(() => {});
     await rows.markRefreshed(actorKey);
+    await spec.afterUse?.(env, actorKey);
     if (spec.onRefreshed) {
       try {
         await spec.onRefreshed(env, actorKey, accessToken);
@@ -223,6 +286,7 @@ export function tokenSlot<Env>(spec: TokenSlotSpec<Env>): TokenSlot<Env> {
       await s.put(`${p}${ACCESS}`, grant.accessToken);
       await s.put(`${p}${EXPIRES}`, grant.expiresIn == null ? 'never' : String(Date.now() + grant.expiresIn * 1000));
       await s.put(`${p}${STREAK}`, '0');
+      await s.delete(`${p}${UNANSWERED}`);
     },
     async deleteTokens(env, actorKey) {
       const p = spec.prefix(actorKey);
@@ -269,7 +333,7 @@ export function tokenSlot<Env>(spec: TokenSlotSpec<Env>): TokenSlot<Env> {
       const what = spec.name === 'personal' ? 'token refresh' : `${spec.name} token refresh`;
       let accessToken: string;
       try {
-        const run = latch.run(`${spec.name}:${actorKey}`, () => redeem(env, actorKey, settings), lease);
+        const run = latch.run(`${spec.name}:${actorKey}`, () => redeem(env, actorKey, settings, opts.deadline), lease);
         // The timeout below bounds only the caller's wait. Under waitUntil
         // the redemption itself runs on until its tokens are stored.
         if (opts.ctx) opts.ctx.waitUntil(run.catch(() => {}));
@@ -279,6 +343,7 @@ export function tokenSlot<Env>(spec: TokenSlotSpec<Env>): TokenSlot<Env> {
           `${spec.logLabel} ${what} exceeded ${timeoutMs}ms`,
         );
       } catch (err) {
+        if (isRefreshDeferredError(err)) throw err;
         if (err instanceof RefreshLeaseBusyError) {
           throw new Error(`${spec.logLabel} another call is refreshing this connection; retry in a moment`);
         }

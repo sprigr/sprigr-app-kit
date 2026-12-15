@@ -156,6 +156,15 @@ Each is optional; leaving it out keeps the behaviour above.
 - `refreshLeaseTtlMs`: how long one refresh holds the durable lease, which is
   also how long a redemption that never answered blocks the next one, for
   single-use refresh tokens.
+- `minRefreshBudgetMs` and `unansweredRefreshCooldownMs`, the guards for
+  single-use refresh tokens (simPRO, sprigr-apps#4765; 5 s and 5 min there).
+  A refresh is not started with less than `minRefreshBudgetMs` left before
+  `getAccessToken`'s `deadline`. After a redemption that got no answer
+  (network error, abort), the stored refresh token is left alone for
+  `unansweredRefreshCooldownMs`. Either way a usable cached token is served,
+  else `RefreshDeferredError` (retryable, not a lost connection). Separately,
+  a refusal for a refresh token another caller already rotated is
+  `RefreshDeferredError` too, never a lost connection.
 - `clientId(env, settings)` and `clientSecret(env, settings)` get the
   connection's settings, for a key pair per environment.
 - `scopes: []` sends no `scope` parameter.
@@ -173,6 +182,13 @@ And on the calls:
 - `getAccessToken(env, actor, { ctx })`: with the execution context, a
   refresh that outlives the caller's wait runs on under `waitUntil` until its
   tokens are stored. Every `FreshToken` now carries `expiresAt`.
+- Connections made before the app moved onto this package were never
+  reported with `reportState`. Each is reported once (a marker beside its
+  tokens) on its next refresh or status read, and `reportUnreported(env)`
+  reports them all: call it from a scheduled tick after the upgrade.
+- GitHub's `bad_refresh_token` reads as a lost connection and
+  `incorrect_client_credentials` as the app's credentials (oauth-utils 0.6.1
+  surfaces them; GitHub sends them with a 200).
 - `getBackgroundAccessToken` tries admin connections with no recorded refresh
   failure first, then the others, so one transient failure does not park the
   admin connection.

@@ -24,7 +24,7 @@ import { makeOAuthCompletions, makeOAuthRefusals, makePendingOAuthStore } from '
 import { agentBindRefusal, bouncerRedirectUri, buildAuthorizeUrl, isSharedAgentCaller, newPkce, reportConnectionState, reportLabel, resolveUrl, type ConnectionStateReport, type BouncerEnv } from './oauth';
 import { connectionRows, parseSettings, type ConnectionRows } from './store';
 import { tableNames } from './sql';
-import { tokenSlot, REFRESH, REFRESH_TIMEOUT_MS, type FreshToken, type GetTokenOptions, type TokenSlot } from './tokens';
+import { tokenSlot, REFRESH, REPORTED, REFRESH_TIMEOUT_MS, type FreshToken, type GetTokenOptions, type TokenSlot } from './tokens';
 import {
   connectionLostHint,
   connectToolDescription,
@@ -191,12 +191,52 @@ export function createActorConnections<Env extends object>(config: ActorConnecti
     reconnectRequired: (_env, _k, reason) => new NotConnectedError(reconnectRequiredMessage(names, reason)),
     audit: (env, e) => audit(env, { kind: 'oauth', name: e.name, status: 'error', detail: e.detail, actorKey: e.actorKey }),
     onRefreshed: config.hooks?.onRefreshed,
+    afterUse: async (env, key) => {
+      await reportOnce(env, key);
+    },
     leaseTable: provider.rotatesRefreshToken ? tables.lease : null,
     leaseTtlMs: provider.refreshLeaseTtlMs,
     classify: provider.classifyRefreshError,
+    minRefreshBudgetMs: provider.minRefreshBudgetMs,
+    unansweredCooldownMs: provider.unansweredRefreshCooldownMs,
     refreshTimeoutMs,
     logLabel,
   });
+
+  /**
+   * Report a connection the platform has never been told about: one made
+   * before the app moved onto this package, so its connect sent no
+   * reportState. Once per connection (a marker beside its tokens); a no-op
+   * when the bridge has no reportState, so it is tried again later.
+   */
+  async function reportOnce(env: Env, key: string, row?: ConnectionRow | null): Promise<boolean> {
+    try {
+      const marker = `${personal.prefix(key)}${REPORTED}`;
+      const store = personal.tokenStore(env);
+      if (await store.get(marker)) return false;
+      const r = row ?? (await rows(env).get(key));
+      if (!r) return false;
+      const label = reportLabel({ label: r.display_name ?? null, email: r.email ?? null });
+      if (!(await reportConnectionState(env, key, { connected: true, label }, logLabel))) return false;
+      await store.put(marker, '1');
+      return true;
+    } catch (err) {
+      console.warn(`${logLabel} first state report for ${key} failed: ${errMessage(err)}`);
+      return false;
+    }
+  }
+
+  /**
+   * Report every connection the platform has not been told about yet. For
+   * an app that moved onto this package with connections in place: call it
+   * from a scheduled tick so they show in the Connections panel without a
+   * reconnect. Returns how many were reported.
+   */
+  async function reportUnreported(env: Env): Promise<number> {
+    let n = 0;
+    for (const r of await rows(env).list()) if (await reportOnce(env, r.actor_key, r)) n += 1;
+    return n;
+  }
 
   const adminSpec = config.admin;
   const adminSuffix = adminSpec?.tokenSuffix ?? ':admin:';
@@ -490,7 +530,9 @@ export function createActorConnections<Env extends object>(config: ActorConnecti
       await completions(env).record(pending.csrf);
       // The person's own grant is back: lift the hold its loss opened.
       await reportConnectionRestored(env as never, key);
-      await reportConnectionState(env, key, { connected: true, label: reportLabel(account) }, logLabel);
+      if (await reportConnectionState(env, key, { connected: true, label: reportLabel(account) }, logLabel)) {
+        await personal.tokenStore(env).put(`${personal.prefix(key)}${REPORTED}`, '1').catch(() => {});
+      }
 
       const extra = (await afterConnect?.({ env, actor, actorKey: key, account, previous, grant, pending, settings, connectedAt, deps })) || {};
       await audit(env, {
@@ -597,6 +639,7 @@ export function createActorConnections<Env extends object>(config: ActorConnecti
     if (!row || (!(await personal.hasRefreshToken(env, key)) && (await personal.tokenExpiry(env, key)) !== 'never')) {
       return { connected: false, summary: `Not connected. Call ${tools.connect} and send the user the link it returns.` };
     }
+    await reportOnce(env, key, row);
     const granted = (row.scopes_granted ?? '').split(/\s+/).filter(Boolean);
     const out: Record<string, unknown> = {
       connected: true,
@@ -736,6 +779,7 @@ export function createActorConnections<Env extends object>(config: ActorConnecti
     getBackgroundAccessToken,
     disconnectActor,
     disconnectAdmin,
+    reportUnreported,
     reportState: (env: Env, key: string, report: ConnectionStateReport) => reportConnectionState(env, key, report, logLabel),
     hints: {
       notConnected: notConnectedHint(names),
