@@ -20,7 +20,7 @@ import {
 } from '@sprigr/apps-app-sdk';
 import { exchangeAuthCode, type AuthCodeResponse, type ProviderConfig } from '@sprigr/apps-oauth-utils';
 import { makeOAuthCompletions, makeOAuthRefusals, makePendingOAuthStore } from '@sprigr/apps-pending-oauth';
-import { agentBindRefusal, bouncerRedirectUri, buildAuthorizeUrl, isSharedAgentCaller, newPkce, reportConnectionState, resolveUrl, type BouncerEnv } from './oauth';
+import { agentBindRefusal, bouncerRedirectUri, buildAuthorizeUrl, isSharedAgentCaller, newPkce, reportConnectionState, reportLabel, resolveUrl, type ConnectionStateReport, type BouncerEnv } from './oauth';
 import { connectionRows, parseSettings, type ConnectionRows } from './store';
 import { tableNames } from './sql';
 import { tokenSlot, REFRESH_TIMEOUT_MS, type FreshToken, type GetTokenOptions, type TokenSlot } from './tokens';
@@ -442,7 +442,7 @@ export function createActorConnections<Env extends object>(config: ActorConnecti
       await completions(env).record(pending.csrf);
       // The person's own grant is back: lift the hold its loss opened.
       await reportConnectionRestored(env as never, key);
-      await reportConnectionState(env, key, { state: 'connected', account: account ? { id: account.id, email: account.email, label: account.label } : undefined }, logLabel);
+      await reportConnectionState(env, key, { connected: true, label: reportLabel(account) }, logLabel);
 
       const extra = (await afterConnect?.({ env, actor, actorKey: key, account, previous, grant, pending, settings, connectedAt, deps })) || {};
       await audit(env, {
@@ -502,7 +502,7 @@ export function createActorConnections<Env extends object>(config: ActorConnecti
     if (outcome === 'failed' && opts.keepOnFailedRevoke) return { row, outcome, kept: true };
     await slot.deleteTokens(env, key);
     await slotRows.delete(key);
-    if (report) await reportConnectionState(env, key, { state: 'disconnected' }, logLabel);
+    if (report) await reportConnectionState(env, key, { connected: false }, logLabel);
     return { row, outcome, kept: false };
   }
 
@@ -662,7 +662,7 @@ export function createActorConnections<Env extends object>(config: ActorConnecti
     getBackgroundAccessToken,
     disconnectActor,
     disconnectAdmin,
-    reportState: (env: Env, key: string, state: 'connected' | 'disconnected') => reportConnectionState(env, key, { state }, logLabel),
+    reportState: (env: Env, key: string, report: ConnectionStateReport) => reportConnectionState(env, key, report, logLabel),
     hints: {
       notConnected: notConnectedHint(names),
       connectionLost: connectionLostHint(names),

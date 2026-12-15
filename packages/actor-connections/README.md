@@ -114,15 +114,20 @@ connection, never a person's: `connections.getBackgroundAccessToken(env)`.
   agent actor it asks `env.SPRIGR.connect.checkAgentBind` before writing
   anything and fails closed when the check is absent, throws or refuses (the
   grant is revoked). On success: tokens sealed, row upserted, completion
-  recorded, `reportConnectionRestored`, and `env.SPRIGR.connect.reportState`
-  when the bridge offers it.
+  recorded, `reportConnectionRestored`, and
+  `env.SPRIGR.connect.reportState(actorKey, { connected: true, label })` when
+  the bridge offers it. The label is the account's label, else its email, cut
+  to 320 characters. A report that throws is logged and never fails the
+  connect or disconnect.
 - **getAccessToken**: refresh `REFRESH_BUFFER_MS` before expiry, one refresh
   per actor per isolate (latch), plus the durable lease for rotating providers.
   A terminal `invalid_grant` records the failure, reports the connection lost
   and throws `NotConnectedError`. A refused client secret throws
   `AppCredentialsError`, which no person's reconnect can fix.
 - **disconnect / on_actor_retired** (decision 0154): refresh a stale token,
-  revoke, delete that actor key's tokens and row only, report the state.
+  revoke, delete that actor key's tokens and row only, report
+  `{ connected: false }`. The disconnect tool takes no arguments, so the
+  portal's Disconnect can run it as the actor.
   Retirement keeps a connection whose revoke the provider did not confirm and
   answers `done: false` until delivery 4.
 

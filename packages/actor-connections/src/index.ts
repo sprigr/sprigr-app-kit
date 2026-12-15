@@ -28,6 +28,8 @@ export {
   isSharedAgentCaller,
   agentBindRefusal,
   reportConnectionState,
+  reportLabel,
+  REPORT_LABEL_MAX,
   connectBridge,
 } from './oauth';
 export type { BouncerEnv, AuthorizeUrlArgs, ConnectBridge, ConnectionStateReport } from './oauth';

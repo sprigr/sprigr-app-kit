@@ -185,7 +185,10 @@ export function tokenSlot<Env>(spec: TokenSlotSpec<Env>): TokenSlot<Env> {
     async persistGrant(env, actorKey, grant) {
       const s = store(env);
       const p = spec.prefix(actorKey);
+      // A grant with no refresh token must not leave the previous grant's
+      // one beside the new access token, or the next refresh redeems it.
       if (grant.refreshToken) await s.put(`${p}${REFRESH}`, grant.refreshToken);
+      else await s.delete(`${p}${REFRESH}`);
       await s.put(`${p}${ACCESS}`, grant.accessToken);
       await s.put(`${p}${EXPIRES}`, grant.expiresIn == null ? 'never' : String(Date.now() + grant.expiresIn * 1000));
       await s.put(`${p}${STREAK}`, '0');
