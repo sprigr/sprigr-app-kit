@@ -161,6 +161,15 @@ export function classifyOAuthError(
     return { terminal: true, reason: 'revoked', ...body };
   }
 
+  // GitHub's codes, sent with a 200: a refresh token that no longer works,
+  // and a code that was used, expired or never issued.
+  if (errCode === 'bad_refresh_token' || errCode === 'bad_verification_code') {
+    return { terminal: true, reason: 'revoked', ...body };
+  }
+  if (errCode === 'incorrect_client_credentials') {
+    return { terminal: true, reason: 'revoked', ...body };
+  }
+
   if (status >= 400 && status < 500) {
     return { terminal: false, reason: 'unknown', ...body };
   }

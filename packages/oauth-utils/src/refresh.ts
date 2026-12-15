@@ -25,7 +25,7 @@
  */
 
 import { OAuthError, classifyOAuthError, describeOAuthFailure } from './errors';
-import { postTokenRequest } from './token-request';
+import { postTokenRequest, readTokenReply } from './token-request';
 import type { ProviderConfig, TokenStore, TokenResponse } from './types';
 
 const REFRESH_BUFFER_MS = 5 * 60 * 1000;
@@ -135,7 +135,7 @@ export async function refreshOAuthToken(
     );
   }
 
-  const data = (await response.json()) as {
+  const data = (await readTokenReply(config, response, 'token refresh')) as {
     access_token?: unknown;
     expires_in: number;
     token_type?: string;
