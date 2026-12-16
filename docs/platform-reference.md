@@ -842,6 +842,10 @@ Common failure modes:
 - **`state.installId='unknown'`** → the install was built before #851 and `env.INSTALL_ID` is unbound. Solution: bump app version, trigger `/install/upgrade`.
 - **CSRF mismatch on callback** → state's `csrf` isn't matching the install D1's `oauth_csrf` setting. Usually happens when you start two OAuth flows in parallel (each clobbers the other). Fix: just retry from scratch.
 
+### Computed figures
+
+A tool answer that sums, counts or averages over rows carries `complete` and `rows_counted` (plus `cap` and `error` when they apply), and a read cut short returns a `resume` token, never a bare total. See `marketplace-app-development.md`, "6d. Computed figures say what they covered".
+
 ## 7. Local dev
 
 The **final shakedown still happens on the platform** — the full marketplace runtime (WFP dispatch, build-runner container, `env.SPRIGR` platform callbacks) only exists on Cloudflare infra, and `pnpm dev` in `apps/<slug>/` runs Next.js locally with no `env.DB` or platform bindings. But since CLI 0.2.0, handlers and the OAuth callback run locally first:
