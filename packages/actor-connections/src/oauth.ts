@@ -2,7 +2,7 @@
  * Authorize URLs, the bouncer redirect URI, PKCE and the agent-bind gate.
  */
 
-import { resolveOAuthBouncerBase, type Actor } from '@sprigr/apps-app-sdk';
+import { installTokenPost, resolveInstallBridge, resolveOAuthBouncerBase, type Actor, type WfpBridgeEnv } from '@sprigr/apps-app-sdk';
 import { codeChallengeS256, newCodeVerifier } from '@sprigr/apps-oauth-utils';
 import type { ConnectionSettings, ProviderSpec, RevokeOutcome } from './types';
 
@@ -101,6 +101,9 @@ export interface ConnectionStateReport {
 /** The longest label the platform's reportState accepts. */
 export const REPORT_LABEL_MAX = 320;
 
+/** The fallback POST's cap, so a slow platform cannot hold a connect or disconnect. */
+const STATE_POST_TIMEOUT_MS = 5_000;
+
 /** The label to report for an account: its label, else its email, cut to the platform's limit. */
 export function reportLabel(account: { label?: string | null; email?: string | null } | null | undefined): string | null {
   const label = account?.label?.trim() || account?.email?.trim() || null;
@@ -130,17 +133,21 @@ export async function agentBindRefusal(env: unknown, providerName: string, agent
 }
 
 /**
- * Tell the platform an actor's connection state changed, when the bridge
- * offers `reportState`. A no-op when it does not. Never throws: the platform
- * throws on a non-2xx answer, and a failed report must not fail a connect or
+ * Tell the platform an actor's connection state changed: through the bridge's
+ * `reportState`, else by an install-token POST to the same route, so an
+ * install whose host object lacks the verb still reports. False when neither
+ * is available. Never throws: a failed report must not fail a connect or
  * disconnect, so it is caught and logged.
  */
 export async function reportConnectionState(env: unknown, actorKey: string, report: ConnectionStateReport, logLabel = '[actor-connections]'): Promise<boolean> {
   const bridge = connectBridge(env);
-  if (typeof bridge?.reportState !== 'function') return false;
+  const install = typeof bridge?.reportState === 'function' ? null : resolveInstallBridge((env ?? {}) as WfpBridgeEnv);
+  if (typeof bridge?.reportState !== 'function' && !install) return false;
   try {
     const label = report.label == null ? report.label : report.label.slice(0, REPORT_LABEL_MAX);
-    await bridge.reportState(actorKey, label === undefined ? { connected: report.connected } : { connected: report.connected, label });
+    const body = label === undefined ? { connected: report.connected } : { connected: report.connected, label };
+    if (install) await installTokenPost(install, '/internal/wfp/connect/state', { actor_key: actorKey, ...body }, { label: 'connect state', timeoutMs: STATE_POST_TIMEOUT_MS });
+    else await bridge!.reportState!(actorKey, body);
     return true;
   } catch (err) {
     console.warn(`${logLabel} connection state report for ${actorKey} failed: ${err instanceof Error ? err.message : String(err)}`);

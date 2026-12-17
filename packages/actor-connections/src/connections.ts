@@ -214,7 +214,7 @@ export function createActorConnections<Env extends object>(config: ActorConnecti
    * Report a connection the platform has never been told about: one made
    * before the app moved onto this package, so its connect sent no
    * reportState. Once per connection (a marker beside its tokens); a no-op
-   * when the bridge has no reportState, so it is tried again later.
+   * when the platform cannot be reached at all, so it is tried again later.
    */
   async function reportOnce(env: Env, key: string, row?: ConnectionRow | null, filter?: (row: ConnectionRow) => boolean): Promise<boolean> {
     try {

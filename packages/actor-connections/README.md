@@ -115,8 +115,10 @@ connection, never a person's: `connections.getBackgroundAccessToken(env)`.
   anything and fails closed when the check is absent, throws or refuses (the
   grant is revoked). On success: tokens sealed, row upserted, completion
   recorded, `reportConnectionRestored`, and
-  `env.SPRIGR.connect.reportState(actorKey, { connected: true, label })` when
-  the bridge offers it. The label is the account's label, else its email, cut
+  `env.SPRIGR.connect.reportState(actorKey, { connected: true, label })`. When
+  the bridge lacks `reportState`, the same report is an install-token POST to
+  `/internal/wfp/connect/state` (5 s cap); with no install token either,
+  nothing is sent. The label is the account's label, else its email, cut
   to 320 characters. A report that throws is logged and never fails the
   connect or disconnect.
 - **getAccessToken**: refresh `REFRESH_BUFFER_MS` before expiry, one refresh
