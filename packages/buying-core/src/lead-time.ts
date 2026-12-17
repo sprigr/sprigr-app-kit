@@ -1,7 +1,8 @@
 /**
  * Realised supplier lead time from order lines and receipts: the days from an
  * order to its first receipt with a positive quantity, summarised per
- * supplier. No I/O; the caller passes plain rows.
+ * supplier. Also the expected arrival of an open order line. No I/O; the
+ * caller passes plain rows.
  */
 
 import { percentile } from './po-scoring';
@@ -153,4 +154,66 @@ export function realisedLeadTimes(
     });
   }
   return out;
+}
+
+export interface OpenPoLine {
+  ordered_on: Date | string | number;
+  qty_ordered: number;
+  qty_received?: number | null;
+  eta_original?: Date | string | number | null;
+  eta_latest?: Date | string | number | null;
+}
+
+export interface InboundLine {
+  /** YYYY-MM-DD, a UTC day. */
+  expected_arrival: string;
+  /** Which rule set `expected_arrival`. */
+  arrival_basis: 'eta_latest' | 'eta_original' | 'lead_time';
+  /** The expected arrival is before the `asOf` day. An overdue line is still inbound. */
+  overdue: boolean;
+  /** qty_ordered minus qty_received, never below 0. */
+  inbound_qty: number;
+}
+
+const finiteOr0 = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+
+/**
+ * Expected arrival, overdue flag and the quantity still to come for one open
+ * order line. The arrival is `eta_latest`, else `eta_original`, taking only an
+ * ETA strictly after `ordered_on` (UTC days); an unparseable ETA counts as
+ * none. Otherwise it is `ordered_on` plus `leadTimeDays`. The caller resolves
+ * the lead time and decides which lines are open. An unparseable `ordered_on`
+ * or `asOf`, or a lead time that is needed and not a finite number of days
+ * from 0 up, throws a RangeError: the function never invents a date.
+ */
+export function expectedInbound(line: OpenPoLine, leadTimeDays: number, asOf: Date | string | number): InboundLine {
+  const ordered = utcDay(line.ordered_on);
+  if (ordered === null) throw new RangeError(`expectedInbound: ordered_on is not a date: ${JSON.stringify(line.ordered_on)}`);
+  const asOfDay = utcDay(asOf);
+  if (asOfDay === null) throw new RangeError(`expectedInbound: asOf is not a date: ${JSON.stringify(asOf)}`);
+
+  let arrival: number;
+  let basis: InboundLine['arrival_basis'];
+  const latest = utcDay(line.eta_latest);
+  const original = utcDay(line.eta_original);
+  if (latest !== null && latest > ordered) {
+    arrival = latest;
+    basis = 'eta_latest';
+  } else if (original !== null && original > ordered) {
+    arrival = original;
+    basis = 'eta_original';
+  } else {
+    if (!(typeof leadTimeDays === 'number' && Number.isFinite(leadTimeDays) && leadTimeDays >= 0)) {
+      throw new RangeError(`expectedInbound: leadTimeDays must be a finite number of days from 0 up: ${String(leadTimeDays)}`);
+    }
+    arrival = ordered + Math.round(leadTimeDays);
+    basis = 'lead_time';
+  }
+
+  return {
+    expected_arrival: new Date(arrival * DAY_MS).toISOString().slice(0, 10),
+    arrival_basis: basis,
+    overdue: arrival < asOfDay,
+    inbound_qty: Math.max(0, finiteOr0(line.qty_ordered) - finiteOr0(line.qty_received)),
+  };
 }
