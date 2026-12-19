@@ -110,12 +110,15 @@ export function checkAdapterManifest(
 
     // An op that arrived after 1.0.0 (`optionalSince`) cannot honestly be
     // tagged 1.0.0: that version had no such op. It may be pinned at the
-    // version that introduced it or any later 1.x, never earlier. Every 1.0.0
-    // op keeps the exact pin.
+    // version that introduced it or any later 1.x, never earlier. An order
+    // source's 1.0.0 op may be pinned at 1.0.0 or any later exact 1.x.y: the
+    // hub accepts ^1 and a source written against a newer minor pins that
+    // minor. A provider's 1.0.0 ops keep the exact pin.
     const since = contractOps.find((o) => o.name === opName)?.optionalSince;
+    const min = typeof since === 'string' ? since : role === 'order_source' ? INTERFACE_VERSION : null;
     const versionOk =
       provides.version === INTERFACE_VERSION ||
-      (typeof since === 'string' && typeof provides.version === 'string' && isOneXAtLeast(provides.version, since));
+      (min !== null && typeof provides.version === 'string' && isOneXAtLeast(provides.version, min));
     checks.add(
       `provides.${opName}.version`,
       versionOk,
@@ -123,7 +126,9 @@ export function checkAdapterManifest(
         ? `pinned at ${String(provides.version)}`
         : since
           ? `provides.version must be "${INTERFACE_VERSION}" or a 1.x at least "${since}" (when ${opName} was added); got ${JSON.stringify(provides.version)}. The hub requires ^1 and reads the pin to decide what it may call.`
-          : `provides.version must be the exact "${INTERFACE_VERSION}"; got ${JSON.stringify(provides.version)}. The hub requires ^1 and reads the pin to decide what it may call.`,
+          : role === 'order_source'
+            ? `provides.version must be an exact 1.x.y at or above "${INTERFACE_VERSION}" (for example "${INTERFACE_VERSION}" or "1.12.0"); got ${JSON.stringify(provides.version)}. The hub requires ^1 and reads the pin to decide what it may call.`
+            : `provides.version must be the exact "${INTERFACE_VERSION}"; got ${JSON.stringify(provides.version)}. The hub requires ^1 and reads the pin to decide what it may call.`,
     );
 
     const expected = toolNameFor(slug, opName);
