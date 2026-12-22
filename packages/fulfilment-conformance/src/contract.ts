@@ -643,6 +643,20 @@ export const FULFILMENT_PROVIDER_OPS: readonly OpSpec[] = [
     output: { required: { status: { enum: ['accepted', 'rejected'] } }, optional: { provider_ref: 'nonempty_string', reason: 'string' } },
   },
   {
+    /**
+     * 1.8.0. Replace an inbound purchase order's lines, whole, before any
+     * delivery is counted against it. Idempotent on `inbound_id` plus the line
+     * set. `accepted`: the PO now carries these lines; `rejected` with a
+     * reason: it cannot. No capability flag and no events.
+     */
+    name: 'amend_inbound',
+    optionalSince: '1.8.0',
+    effects: 'write',
+    ack: true,
+    ackStatuses: ['accepted', 'rejected'],
+    output: { required: { status: { enum: ['accepted', 'rejected'] } }, optional: { provider_ref: 'nonempty_string', reason: 'string' } },
+  },
+  {
     name: 'get_order_status',
     effects: 'read',
     ack: false,
