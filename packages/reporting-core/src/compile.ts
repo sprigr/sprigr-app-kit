@@ -92,7 +92,15 @@ export interface ViewMemberRule { dimension: string; measure: string; cmp: strin
  * with no figure for some point, or a divide by zero, has no value and fails.
  */
 export interface ViewMemberExpressionRule { dimension: string; cmp: string; value: number; expression: string; points: Record<string, ViewDataPoint> }
-export interface ViewFilterGroup { op: 'and' | 'or'; rules: Array<ViewDimensionRule | ViewMeasureRule | ViewMemberRule | ViewMemberExpressionRule | ViewFilterGroup> }
+export interface ViewFilterGroup {
+  op: 'and' | 'or';
+  rules: Array<ViewDimensionRule | ViewMeasureRule | ViewMemberRule | ViewMemberExpressionRule | ViewFilterGroup>;
+  /**
+   * With op "and": the rules apply in the order they are listed. A rule on a member's own figure then works that
+   * figure out over the rows the rules above it leave, not over every row. Without it each rule is worked out alone.
+   */
+  in_order?: boolean;
+}
 export interface ViewSort { by: string; dir: 'asc' | 'desc' }
 /**
  * Matrix mode: the dimension whose members become columns. `limit` is how many to keep.
@@ -558,6 +566,8 @@ function memberRuleStreams(model: ReportingModel, view: ViewState): string[] {
   return found;
 }
 
+type FilterRules = ViewFilterGroup['rules'];
+
 const inList = (values: string[]): string => `(${values.map(sqlValue).join(', ')})`;
 
 /**
@@ -897,6 +907,8 @@ function scopeOf(model: ReportingModel, view: ViewState, ctx: CompileContext, wi
   // A member rule: the members that pass are found in a pass of their own over the stream of the rule's
   // measure, and a fact row is kept when its member is one of them. Inside that pass f is its own rows and
   // the joins are its own, so the view's stream and the measure's stream never meet row by row.
+  /** The rules above each rule, in a filter that goes in order. */
+  const above = new Map<LeafRule, FilterRules>();
   // The table a member rule lists a dimension's members from: its own, else that of the dimension it hangs off,
   // so a member exists only when some row of that table carries it.
   const memberSource = (dim: ModelDimension): { table: string; column: string } => {
@@ -907,7 +919,8 @@ function scopeOf(model: ReportingModel, view: ViewState, ctx: CompileContext, wi
   };
   // One side of a member rule: each member's figure of `key` on that measure's own stream over `window`.
   // With `where`, only the rows of that measure's stream that pass it are read.
-  const memberSide = (rule: { dimension: string }, key: string, window: PeriodWindow, where?: ViewDimensionRule) => {
+  // `before`: the rules listed above it in a filter that goes in order, whose rows are the only ones read.
+  const memberSide = (rule: { dimension: string }, key: string, window: PeriodWindow, where?: ViewDimensionRule, before: FilterRules = []) => {
     if (typeof key !== 'string' || !measureByKey.has(key)) fail('unknown_measure', `no measure "${String(key)}"`);
     const on = model.streams.find((s) => s.key === memberRuleStream(model, key, stream.key)) ?? stream;
     const own = new Map<string, string>();
@@ -921,7 +934,11 @@ function scopeOf(model: ReportingModel, view: ViewState, ctx: CompileContext, wi
       const dim = dimension(dimKey);
       return `${join(dim, code, own)}.${q(columnOf(dim, property))}`;
     };
-    const kept = where === undefined ? '' : `WHERE ${dimensionRuleSql(where, resolveOn)} `;
+    const conds = [
+      ...(where === undefined ? [] : [dimensionRuleSql(where, resolveOn)]),
+      ...(before.length === 0 ? [] : [groupSql({ op: 'and', rules: before }, 0, dimensionLeafWith(resolveOn))]),
+    ];
+    const kept = conds.length === 0 ? '' : `WHERE ${conds.join(' AND ')} `;
     const from = [`FROM ${factOver(on, window, uses.has('snapshot'))}`, ...own.values()].join(' ');
     const measure = measureByKey.get(key);
     // A sum or count over no rows reads as 0, as Phocas reads it; any other blank stays blank and passes nothing.
@@ -960,7 +977,7 @@ function scopeOf(model: ReportingModel, view: ViewState, ctx: CompileContext, wi
     const unused = points.find(([name]) => !used.has(name));
     if (unused) unsupported(`the point "${unused[0]}" is not in the expression`);
     const reads = points.map(([name, point], i) => {
-      const side = memberSide(rule, point.measure, memberWindow(model, view, ctx, point), point.where);
+      const side = memberSide(rule, point.measure, memberWindow(model, view, ctx, point), point.where, above.get(rule));
       const read = `(${side.figures}) AS ${alias.get(name)}`;
       return i === 0 ? read : `JOIN ${read} ON ${alias.get(name)}."__m" = "__p1"."__m"`;
     });
@@ -972,7 +989,7 @@ function scopeOf(model: ReportingModel, view: ViewState, ctx: CompileContext, wi
     if (rule.against !== undefined && rule.value !== undefined) fail('measure_filter_unsupported', 'a member rule compares with a value or with another measure, not both');
     if (rule.where !== undefined && rule.against !== undefined) fail('measure_filter_unsupported', 'a member rule limited by where compares with a value, not with another measure');
     const window = memberWindow(model, view, ctx, rule);
-    const left = memberSide(rule, rule.measure, window, rule.where);
+    const left = memberSide(rule, rule.measure, window, rule.where, above.get(rule));
     // The members that pass when no side has rows are listed from a table, as the fact rows cannot name them.
     const listedFrom = (joins: (listed: string) => string, test: string): string => {
       const source = memberSource(dimension(rule.dimension));
@@ -981,7 +998,7 @@ function scopeOf(model: ReportingModel, view: ViewState, ctx: CompileContext, wi
         + `${joins(`CAST(${listed} AS VARCHAR)`)} WHERE ${test})`;
     };
     if (rule.against !== undefined) {
-      const right = memberSide(rule, rule.against, window);
+      const right = memberSide(rule, rule.against, window, undefined, above.get(rule));
       const a = left.blankIsZero ? 'COALESCE("__a"."__v", 0)' : '"__a"."__v"';
       const b = right.blankIsZero ? 'COALESCE("__b"."__v", 0)' : '"__b"."__v"';
       const test = `${a} ${rule.cmp} ${b}`;
@@ -1031,8 +1048,20 @@ function scopeOf(model: ReportingModel, view: ViewState, ctx: CompileContext, wi
     const parts = rules.map((rule) => (isGroup(rule) ? groupSql(rule, depth + 1, leaf) : leaf(rule)));
     return `(${parts.join(group.op === 'and' ? ' AND ' : ' OR ')})`;
   };
+  const noteAbove = (group: ViewFilterGroup, outer: FilterRules, depth: number): void => {
+    if (depth > MAX_FILTER_DEPTH) return;
+    const rules = Array.isArray(group.rules) ? group.rules : [];
+    const ordered = group.in_order === true && group.op === 'and';
+    rules.forEach((rule, i) => {
+      // A filter on a measure tests grouped rows, so no fact row is left out by it.
+      const before = ordered ? [...outer, ...rules.slice(0, i).filter((r) => kindOf(r, 1) === 'dimension')] : outer;
+      if (isGroup(rule)) noteAbove(rule, before, depth + 1);
+      else if (before.length > 0) above.set(rule, before);
+    });
+  };
   let having: string | null = null;
   if (view.filters) {
+    noteAbove(view.filters, [], 0);
     const top = view.filters;
     if (top.op !== 'and' && top.op !== 'or') fail('empty_filter', 'a filter group needs op "and" or "or"');
     const rules = Array.isArray(top.rules) ? top.rules : [];
