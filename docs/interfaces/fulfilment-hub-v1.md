@@ -70,7 +70,7 @@ All on the decision 0030 field types (`string | number | date | boolean`). The h
 
 **1.15.0 adds `amounts_unreadable`.** A source that cannot read a money field leaves it out of the record and names it here, instead of sending 0. The names are `total_minor`, `shipping_minor`, `discount_minor`, and `lines.<line_id>.unit_price_minor` for a line in the same answer. A field that carries a value is never named, a real 0 is sent as 0, and `[]` (or no list) means every amount was read. `total_minor` and `unit_price_minor` stay required unless named. `null` is not a way to say unreadable: a consumer before 1.15.0 that reads amounts through `Number()` turns null into 0, so null fails conformance for all four fields, named or not. A consumer keeps its own stored value for a named field and does not count the absence as a change.
 
-1.13.0 (`current_quantity`, `line_id` on request lines) and 1.14.0 (`get_stock_levels`) are defined only in the hub's manifest (`interfaces` in sprigr-apps `apps/fulfilment-hub/sprigr-app.json`) and are not yet described or checked here.
+1.13.0 (`current_quantity`, `line_id` on request lines) is defined only in the hub's manifest (`interfaces` in sprigr-apps `apps/fulfilment-hub/sprigr-app.json`) and is not yet described or checked here.
 
 ### `fulfilment_request` (a routing of some lines of an order to one provider warehouse)
 | field | type | notes |

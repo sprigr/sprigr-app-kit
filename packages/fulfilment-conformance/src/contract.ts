@@ -18,7 +18,11 @@ import type { ObjectSpec } from './shape';
 /** The 1.0.0 baseline every adapter was written against; a 1.0.0 op may still be pinned here. */
 export const INTERFACE_VERSION = '1.0.0';
 
-/** The order_source version this contract transcribes: no op's `optionalSince` may exceed it. */
+/**
+ * The order_source version whose ops this contract transcribes from the hub
+ * manifest: no op's `optionalSince` may exceed it. 1.15.0 adds a field and no
+ * op (see amounts.ts); this moves to it when the hub's manifest does.
+ */
 export const ORDER_SOURCE_INTERFACE_VERSION = '1.14.0';
 
 export type AdapterRole = 'order_source' | 'fulfilment_provider';
