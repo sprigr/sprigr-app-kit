@@ -20,7 +20,23 @@ const REPORT_TIMEOUT_MS = 5_000;
  * a second copy of oauth-utils in the bundle still matches.
  */
 export function isConnectionLostError(err: unknown): boolean {
-  return err instanceof Error && err.name === 'OAuthError' && (err as { terminal?: unknown }).terminal === true;
+  return (
+    err instanceof Error &&
+    err.name === 'OAuthError' &&
+    (err as { terminal?: unknown }).terminal === true &&
+    !isAppCredentialsRejectedError(err)
+  );
+}
+
+/**
+ * True for an `OAuthError` refusing the app's own OAuth client
+ * (`invalid_client`, `unauthorized_client`; sprigr/sprigr-app-kit#353). No
+ * person's reconnect fixes it, so it is never reported as connection-lost.
+ */
+export function isAppCredentialsRejectedError(err: unknown): boolean {
+  if (!(err instanceof Error) || err.name !== 'OAuthError') return false;
+  const code = (err as { errorCode?: unknown }).errorCode;
+  return code === 'invalid_client' || code === 'unauthorized_client';
 }
 
 /**
@@ -59,6 +75,8 @@ export async function reportConnectionLost(env: WfpBridgeEnv, actorKey: string):
  */
 export interface SprigrConnectApi {
   restored(actorKey: string): Promise<{ ok: true; cleared: boolean }>;
+  /** Absent on a platform from before decision 0530. Call `reportConnectionState` instead. */
+  reportState?(actorKey: string, state: { connected: boolean; label?: string | null }): Promise<unknown>;
 }
 
 /**

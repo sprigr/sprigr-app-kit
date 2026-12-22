@@ -321,6 +321,37 @@ importers:
         specifier: ^2.0.0
         version: 2.1.9(@types/node@22.20.1)(jsdom@30.1.3(@noble/hashes@1.8.0))(terser@5.16.9)
 
+  packages/actor-connections:
+    dependencies:
+      '@sprigr/apps-actor-token-refresh':
+        specifier: 0.1.2
+        version: 0.1.2
+      '@sprigr/apps-app-sdk':
+        specifier: 0.69.2
+        version: 0.69.2
+      '@sprigr/apps-d1-kv':
+        specifier: 0.2.3
+        version: 0.2.3
+      '@sprigr/apps-oauth-utils':
+        specifier: 0.6.2
+        version: 0.6.2
+      '@sprigr/apps-pending-oauth':
+        specifier: 0.2.0
+        version: 0.2.0
+      '@sprigr/apps-redact':
+        specifier: 0.1.1
+        version: 0.1.1
+    devDependencies:
+      '@cloudflare/workers-types':
+        specifier: ^4.20240909.0
+        version: 4.20260702.1
+      typescript:
+        specifier: ^5.6.0
+        version: 5.9.3
+      vitest:
+        specifier: ^2.0.0
+        version: 2.1.9(@types/node@22.20.1)(jsdom@30.1.3(@noble/hashes@1.8.0))(terser@5.16.9)
+
   packages/actor-token-refresh:
     devDependencies:
       '@cloudflare/workers-types':
@@ -446,6 +477,15 @@ importers:
       '@cloudflare/workers-types':
         specifier: ^4.20240909.0
         version: 4.20260702.1
+      typescript:
+        specifier: ^5.6.0
+        version: 5.9.3
+      vitest:
+        specifier: ^2.0.0
+        version: 2.1.9(@types/node@22.20.1)(jsdom@30.1.3(@noble/hashes@1.8.0))(terser@5.16.9)
+
+  packages/figure-format:
+    devDependencies:
       typescript:
         specifier: ^5.6.0
         version: 5.9.3
@@ -2662,6 +2702,9 @@ packages:
   '@sprigr/apps-acl-identity-link@0.2.0':
     resolution: {integrity: sha512-+HOyYVWIlCXViDx8FgAVHA24elbiD2wPkSn2LkkozBrdiTS6/WUT/ZO+tEezFy2vxzQilRHfV65lgOu9OB350Q==}
 
+  '@sprigr/apps-actor-token-refresh@0.1.2':
+    resolution: {integrity: sha512-O0Wsp0LtrVM6xraYZKWJDPzsrXWATOXoGOTFQbMRkYqqbPGUJ5rMO/jDE01tLce2+ziLpYp6/qS/IYlTQbJprA==}
+
   '@sprigr/apps-app-sdk@0.1.0':
     resolution: {integrity: sha512-lU9qWVkV7TO70ULtnV8OjwQb4tFSea9MJOz9KUc2ddzR5g55m5miyLs0xNgF1wo798hOqawbUz/PgBvPvzF68Q==}
 
@@ -2685,11 +2728,18 @@ packages:
     resolution: {integrity: sha512-d1M6lus/CrvqlqX4klaWflfI7xytNoY2+I7lKDweRUHor90DNuZfXtMrfICG6hwQto8OFolOsG4sS3cQaGVXyA==}
     hasBin: true
 
+  '@sprigr/apps-app-sdk@0.69.2':
+    resolution: {integrity: sha512-PycMbu99OCYEAeJw3eHYDLj37p8tQFDcQ/qaSzRzE+EuCBPKDeZP5gQOyKtIxAfS6+1faSl9HpObXjcXtPDYGA==}
+    hasBin: true
+
   '@sprigr/apps-d1-kv@0.2.0':
     resolution: {integrity: sha512-PNnvNs/CFqMls+LN4XZki8tcLgoZF3JTdxbFc/ONM8xtr/HJC36pJOtNHFTSw+nAwV8XELqJwBmSy4j0EG+edg==}
 
   '@sprigr/apps-d1-kv@0.2.2':
     resolution: {integrity: sha512-b8+cfcAAzldHFuh1NU4niZK1zwoBl8EU1bRja+/0bpkJQGZrPcB4rSMwpr4JaFmD6dBPVTWB55CALXQoW02R/g==}
+
+  '@sprigr/apps-d1-kv@0.2.3':
+    resolution: {integrity: sha512-0NGDihJBC56mWI+3n7I9B14hFTFOY6WVd6VfLjpViRxu6j1nvzoGzWpcnsFMoGxEl/3d971x7btdBKiqA2To5g==}
 
   '@sprigr/apps-dedup-latch@0.1.0':
     resolution: {integrity: sha512-7hAbyVK+T69f31gVdF6noUhZl38AeYevuqw9a5GgHOxutqTONoiw+WjYe1BiTvpR+AkYEPHdWJC9ogX5dIpDDg==}
@@ -2704,6 +2754,15 @@ packages:
 
   '@sprigr/apps-oauth-utils@0.3.0':
     resolution: {integrity: sha512-Y2Z7j0nTDHBXcIm5GS6mqAl8kWXwKIlltuNFyZbPGHMq5OfjmF2DP8Nn3LdZ0RZxz6S1n5nOO56uYtMtI1CQdA==}
+
+  '@sprigr/apps-oauth-utils@0.6.2':
+    resolution: {integrity: sha512-e+aT9wTM3iTAu7KD0rULrFSbSgNsFcnH/xWkT4UNfPDndsroHCXH5ezuWmJScWL0FAIi2wcZJFhLse5DXrBIlQ==}
+
+  '@sprigr/apps-pending-oauth@0.2.0':
+    resolution: {integrity: sha512-NbWLKnOLOb+eBbO4QKEh3rDiOH7XnRcxl39j4oTaPI1WlWNhVKFcvhJ959YYT+rP1pzJA3I7+xDi2M31OwFDSg==}
+
+  '@sprigr/apps-redact@0.1.1':
+    resolution: {integrity: sha512-a+otGyyZpWvAGQycD777EY8wiLf094+2LP2k8gxlY1cminM9XOua8mWcYjiwDFiFnEp5pElQBMS6iLkJYAhZWQ==}
 
   '@sprigr/apps-sync-cursor@0.1.0':
     resolution: {integrity: sha512-CgjA4s8TS3zj1J3CXYIGzSB5z6c7Px3AVBwxrAb1b+/Xo6qVwX/iq3YsNtprHVzzmotLHczhYfUz2rIfnogpXQ==}
@@ -6005,6 +6064,8 @@ snapshots:
 
   '@sprigr/apps-acl-identity-link@0.2.0': {}
 
+  '@sprigr/apps-actor-token-refresh@0.1.2': {}
+
   '@sprigr/apps-app-sdk@0.1.0': {}
 
   '@sprigr/apps-app-sdk@0.12.0': {}
@@ -6017,9 +6078,13 @@ snapshots:
 
   '@sprigr/apps-app-sdk@0.61.0': {}
 
+  '@sprigr/apps-app-sdk@0.69.2': {}
+
   '@sprigr/apps-d1-kv@0.2.0': {}
 
   '@sprigr/apps-d1-kv@0.2.2': {}
+
+  '@sprigr/apps-d1-kv@0.2.3': {}
 
   '@sprigr/apps-dedup-latch@0.1.0': {}
 
@@ -6030,6 +6095,12 @@ snapshots:
       '@sprigr/apps-app-sdk': 0.18.0
 
   '@sprigr/apps-oauth-utils@0.3.0': {}
+
+  '@sprigr/apps-oauth-utils@0.6.2': {}
+
+  '@sprigr/apps-pending-oauth@0.2.0': {}
+
+  '@sprigr/apps-redact@0.1.1': {}
 
   '@sprigr/apps-sync-cursor@0.1.0': {}
 

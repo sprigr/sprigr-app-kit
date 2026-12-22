@@ -774,7 +774,6 @@ describe('compileView, a period or variance view with a measure of another strea
   });
 
   it('refuses what a view of more than one stream does not compile yet', () => {
-    expect(refusal({ ...periods, options: { average_column: true } })).toBe('option_unsupported');
     expect(refusal({ ...variance, options: { activity: 'all' } })).toBe('option_unsupported');
     expect(refusal({ ...variance, options: { others_row: true } })).toBe('option_unsupported');
     // The other stream has no branch to group by.
@@ -802,6 +801,15 @@ describe('compileView, a period or variance view with a measure of another strea
     expect(out.sql).toContain('SUM(f."amount") FILTER (WHERE f."__b" = 2) AS "a2__ordered", SUM(f."amount") FILTER (WHERE f."__pb" = 2) AS "p2__ordered"');
     expect(out.sql).toContain('CAST(any_value("p2__ordered") AS DOUBLE) AS "pb2__ordered"');
     expect(out.sql).toContain('COALESCE("b3__ordered", 0) - COALESCE("pb3__ordered", 0) AS "bv3__ordered"');
+  });
+
+  it.each(['period', 'period_variance'])('gives %s the average column it has for one stream, for every measure', (mode) => {
+    const out = compiled({ ...periods, mode, options: { average_column: true } });
+    const one = compiled({ ...periods, mode, measures: ['sales'], options: { average_column: true } });
+    expect(out.columns.filter((c) => c.measure !== 'ordered')).toEqual(one.columns);
+    expect(out.sql).toContain('list_avg(["b1__ordered", "b2__ordered", "b3__ordered"]) AS "avg__ordered"');
+    expect(compiled({ ...periods, mode, sort: { by: 'average.ordered', dir: 'desc' }, options: { average_column: true } }).sql)
+      .toContain('ORDER BY "avg__ordered" DESC NULLS LAST, "code" ASC');
   });
 
   it('reads a snapshot measure on the latest day of each period of each window in a period variance', () => {
@@ -1211,7 +1219,32 @@ describe('compileView, the average column and hiding zero rows', () => {
     expect(out.columns.map((c) => c.name)).toEqual(['code', 'b3__sales', 'b2__sales', 'b1__sales', 'm__sales', 'avg__sales', '__total', '__rows']);
   });
 
-  it('has no average column outside period mode, and refuses it in the long shape', () => {
+  it('gives a period variance the four columns of a period: the two means, and the difference between them', () => {
+    const view = { ...periods, mode: 'period_variance' };
+    const out = compiled({ ...view, options: { average_column: true } });
+    const now = 'list_avg(["b1__sales", "b2__sales", "b3__sales"])';
+    const before = 'list_avg(["pb1__sales", "pb2__sales", "pb3__sales"])';
+    expect(out.sql).toContain([
+      `${now} AS "avg__sales"`,
+      `${before} AS "pavg__sales"`,
+      `COALESCE(${now}, 0) - COALESCE(${before}, 0) AS "vavg__sales"`,
+      `(COALESCE(${now}, 0) - ${before}) / NULLIF(abs(${before}), 0) AS "vpavg__sales"`,
+    ].join(', '));
+    const about = { kind: 'measure', measure: 'sales', period: null, average: true };
+    expect(out.columns.filter((c) => c.average)).toEqual([
+      { ...about, name: 'avg__sales', format: 'currency', label: 'Sales Average', part: 'current' },
+      { ...about, name: 'pavg__sales', format: 'currency', label: 'Sales Compared average', part: 'previous' },
+      { ...about, name: 'vavg__sales', format: 'currency', label: 'Sales Average Variance', part: 'variance' },
+      { ...about, name: 'vpavg__sales', format: 'percent', label: 'Sales Average Variance %', part: 'variance_pct' },
+    ]);
+    // Every other column is as it was.
+    expect(out.columns.filter((c) => !c.average)).toEqual(compiled(view).columns);
+    expect(compiled({ ...view, sort: { by: 'average.sales', dir: 'asc' }, options: { average_column: true } }).sql).toContain('ORDER BY "avg__sales" ASC NULLS LAST, "code" ASC');
+    expect(refusal({ ...view, sort: { by: 'average.sales', dir: 'asc' } })).toBe('bad_sort');
+  });
+
+  it('has no average column in a view with no period columns, and refuses it in the long shape', () => {
+    expect(compiled({ mode: 'variance', options: { average_column: true } }).sql).toBe(compiled({ mode: 'variance' }).sql);
     expect(compiled({ options: { average_column: true } }).sql).toBe(compiled().sql);
     expect(refusal({ sort: { by: 'average.sales', dir: 'asc' }, options: { average_column: true } })).toBe('bad_sort');
     expect(refusal({ ...periods, options: { average_column: true } }, { periodShape: 'long' })).toBe('option_unsupported');
@@ -1439,7 +1472,7 @@ describe('the tables a statement reads', () => {
       [{ mode: 'variance', options: { sum_row: true } }, {}],
       [{ mode: 'period', period: rolling, options: { average_column: true } }, {}],
       [{ mode: 'period', period: rolling }, { periodShape: 'long' }],
-      [{ mode: 'period_variance', period: rolling }, {}],
+      [{ mode: 'period_variance', period: rolling, options: { average_column: true } }, {}],
       [{ mode: 'stream', group_by: 'product', measures: ['sales', 'ordered'] }, {}],
       [{ mode: 'matrix', across: { dimension: 'product' } }, {}],
       [{ mode: 'transaction', measures: ['sales', 'lines'] }, {}],

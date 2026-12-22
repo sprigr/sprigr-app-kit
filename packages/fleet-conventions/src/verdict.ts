@@ -243,6 +243,19 @@ export function isMalformedVerdictPost(body: string): boolean {
   return !TECH_LEAD_VERDICT_FORM_RE.test(body);
 }
 
+/** The lane half of `REVIEWER_ANCHOR_RE`: at least one `-<lane>` part, so the
+ *  shared `[tech-lead-reviewer]` tag does not match. */
+const LANE_ANCHOR_RE = /^(?:<!--\s*verdict\s+sha=[^>]*-->\s*\n?)?\s*(?:#{1,6}\s*)?[*_]*\[tech-lead-reviewer(?:-[a-z0-9]+)+\]/i;
+
+/**
+ * POST-TIME ONLY: a verdict posted under a lane reviewer's own tag, which no
+ * reader accepts (sprigr-team#14736). The caller refuses the post. False for
+ * the shared tag, however malformed its verdict is.
+ */
+export function isLaneTaggedVerdictPost(body: string): boolean {
+  return LANE_ANCHOR_RE.test(body) && isMalformedVerdictPost(body);
+}
+
 /** Markdown code (fenced blocks, then inline spans of any backtick run)
  *  removed, so only prose GitHub renders is left. A `<!-- verdict sha=... -->`
  *  inside code is shown to the reader as a quotation; one outside code is

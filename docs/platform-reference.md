@@ -716,7 +716,7 @@ Make `category` a stable outcome name (`webhook.ok`, `webhook.duplicate`, `sync.
 
 **Caps are rejections, not truncation.** An oversize or malformed entry THROWS synchronously, naming the field, its length and the cap, and nothing is sent; the platform applies the same caps and answers 400 (`summary_too_long`, `detail_too_long`, `metadata_too_large`, `too_many_entries`, `invalid_category`) with `max` and `length` in the body, all-or-nothing for a batch. Fix the entry (move the long part into `metadata`, split rows); never slice it yourself. **Fire-and-forget after validation.** The host member registers its fetch with `ctx.waitUntil`, so the row lands even when you do not await it, and the promise never rejects: `{ ok: true, written }` or `{ ok: false, error, status?, detail? }` (also a `console.warn`).
 
-Inline route handlers do not get `env.SPRIGR`, so use the SDK there: `logToPlatform(env, entry, { waitUntil: ctx.waitUntil.bind(ctx) })` picks the injected member when present and otherwise POSTs `{ entries }` to `${SPRIGR_PLATFORM_BASE}/internal/wfp/log` with the `SPRIGR_INSTALL_TOKEN` bearer (5s timeout, never throws after validation); `withSprigrLogFallback(env, { waitUntil })` installs `env.SPRIGR.log` once for many call sites, composable with `withSprigrEmitFallback`. Declare the member on your env type as `log?: SprigrLogFn` (optional: wrapper builds older than sprigr-team#7214 do not carry it; the SDK helpers degrade to the HTTP path). `validateLogEntries` is exported on its own for tests and for hand-rolled transports.
+Inline route handlers do not get `env.SPRIGR`, so use the SDK there: `logToPlatform(env, entry, { waitUntil: ctx.waitUntil.bind(ctx) })` picks the injected member when present and otherwise POSTs `{ entries }` to `${SPRIGR_PLATFORM_BASE}/internal/wfp/log` with the `SPRIGR_INSTALL_TOKEN` bearer (never throws after validation). `timeoutMs` (default 5 s) bounds the wait on both paths: from app-sdk 0.69.2 a hung injected member resolves `{ ok: false, error: 'log_timeout' }` and the host still delivers the row through `ctx.waitUntil`; `withSprigrLogFallback(env, { waitUntil })` installs `env.SPRIGR.log` once for many call sites, composable with `withSprigrEmitFallback`. Declare the member on your env type as `log?: SprigrLogFn` (optional: wrapper builds older than sprigr-team#7214 do not carry it; the SDK helpers degrade to the HTTP path). `validateLogEntries` is exported on its own for tests and for hand-rolled transports.
 
 ### Feeding the Sprigr Home: the `home` block and `env.SPRIGR.home.invalidate`
 
@@ -748,7 +748,8 @@ const r = await fetch(`${base}/chat/completions`, {
 With the OpenAI SDK (or any tool that reads `OPENAI_BASE_URL` / `OPENAI_API_KEY`), set `base_url` to the prefix and `api_key` to `SPRIGR_INSTALL_TOKEN`.
 
 - **Auth**: the same per-install HMAC token as `env.SPRIGR.emit()`. The platform re-checks `app_installations.status='active'` per call.
-- **Billing**: real input/output/cached token counts land under `agent_id = app:{slug}:{company_id}`. Known models price from the platform model table; unknown models bill at a flat $1-wholesale/1M-tokens rate. There is **no model allowlist** — but you also can't pick a model the platform key can't reach.
+- **Billing**: real input/output/cached token counts land under `agent_id = app:{slug}:{company_id}`. Each model prices from the platform model table.
+- **Models**: only a model on the platform's list is sent; any other is refused with 403 `model_not_listed`. `GET /internal/wfp/ai/models` returns the list. Declare the ones your app uses in the manifest, `"ai": { "models": ["gpt-4o-mini"] }`, and the platform refuses it any other with 403 `model_not_declared` (see [`ai`](reference/manifest.md#ai)). Without the block, an app may call any listed model.
 - **Limits**: non-streaming only (`stream: true` returns 400 — usage can't be metered mid-stream). Endpoints with no `usage` object (e.g. image generation) still count as one API call but bill 0 tokens.
 - **The platform key never leaves Cloudflare**; your install token is stripped before the request is forwarded to OpenAI.
 
@@ -841,6 +842,10 @@ Common failure modes:
 - **"redirect uri is malformed or doesn't match"** → either you're hitting a stale OAuth state from before you fixed the redirect URI, OR the Procore dev app hasn't been registered with the staging bouncer URL. Solution: refresh, then check the URL in the address bar — `redirect_uri=staging-oauth-bouncer.sprigr.com/...` is correct.
 - **`state.installId='unknown'`** → the install was built before #851 and `env.INSTALL_ID` is unbound. Solution: bump app version, trigger `/install/upgrade`.
 - **CSRF mismatch on callback** → state's `csrf` isn't matching the install D1's `oauth_csrf` setting. Usually happens when you start two OAuth flows in parallel (each clobbers the other). Fix: just retry from scratch.
+
+### Computed figures
+
+A tool answer that sums, counts or averages over rows carries `complete` and `rows_counted` (plus `cap` and `error` when they apply), and a read cut short returns a `resume` token, never a bare total. See `marketplace-app-development.md`, "6d. Computed figures say what they covered".
 
 ## 7. Local dev
 

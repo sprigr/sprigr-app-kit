@@ -25,6 +25,7 @@
  */
 
 import { OAuthError, classifyOAuthError, describeOAuthFailure } from './errors';
+import { postTokenRequest, readTokenReply } from './token-request';
 import type { ProviderConfig, TokenStore, TokenResponse } from './types';
 
 const REFRESH_BUFFER_MS = 5 * 60 * 1000;
@@ -105,21 +106,15 @@ export async function refreshOAuthToken(
   config: ProviderConfig,
   refreshToken: string,
 ): Promise<TokenResponse> {
-  const response = await fetch(config.tokenUrl, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({
-      grant_type: 'refresh_token',
-      refresh_token: refreshToken,
-      client_id: config.clientId,
-      client_secret: config.clientSecret,
-    }),
+  const response = await postTokenRequest(
+    config,
+    { grant_type: 'refresh_token', refresh_token: refreshToken },
     // Unset by default, which keeps the unbounded behaviour; see
     // ProviderConfig.timeoutMs. Covers the rotation-race retry too: that path
     // re-enters this function through refreshAndPersist's recursive call, so
     // it gets its own fresh bound.
-    signal: config.timeoutMs != null ? AbortSignal.timeout(config.timeoutMs) : undefined,
-  });
+    config.timeoutMs != null ? AbortSignal.timeout(config.timeoutMs) : undefined,
+  );
 
   if (!response.ok) {
     const errorBody = await response.text();
@@ -140,12 +135,29 @@ export async function refreshOAuthToken(
     );
   }
 
-  const data = (await response.json()) as {
-    access_token: string;
+  const data = (await readTokenReply(config, response, 'token refresh')) as {
+    access_token?: unknown;
     expires_in: number;
     token_type?: string;
     refresh_token?: string;
   };
+
+  // A 200 with no access token must not be stored as one: the next call
+  // would send "undefined" as the bearer. Transient, so the caller retries.
+  // If the reply did rotate the refresh token, the old one may already be
+  // spent: the error carries the new one, and refreshAndPersist stores it
+  // before anything retries.
+  if (typeof data.access_token !== 'string' || !data.access_token) {
+    const err = new OAuthError(
+      config.provider,
+      false,
+      'transient',
+      response.status,
+      `${config.provider} token refresh answered ${response.status} with no access_token`,
+    ) as OAuthError & { newRefreshToken?: string };
+    if (typeof data.refresh_token === 'string' && data.refresh_token) err.newRefreshToken = data.refresh_token;
+    throw err;
+  }
 
   return {
     accessToken: data.access_token,
@@ -181,6 +193,15 @@ export async function getValidAccessToken(
   return refreshAndPersist(config, store, prefix, /* isRetry */ false);
 }
 
+/** The provider's retry gate; a gate that throws counts as "retry". */
+function safeShouldRetry(config: ProviderConfig, err: OAuthError): boolean {
+  try {
+    return config.shouldRetryRefresh!(err) !== false;
+  } catch {
+    return true;
+  }
+}
+
 /**
  * Read the stored refresh_token, exchange it, persist the new tokens.
  * Exported so test code and explicit "refresh now" handlers can drive it.
@@ -206,6 +227,13 @@ export async function refreshAndPersist(
   try {
     result = await refreshOAuthToken(config, refreshToken);
   } catch (err) {
+    const rotated = (err as { newRefreshToken?: unknown } | null)?.newRefreshToken;
+    if (err instanceof OAuthError && typeof rotated === 'string' && rotated) {
+      await store.put(key(prefix, REFRESH_TOKEN_KEY), rotated);
+    }
+    if (err instanceof OAuthError && !err.terminal && config.shouldRetryRefresh && !safeShouldRetry(config, err)) {
+      throw err;
+    }
     if (!isRetry && err instanceof OAuthError && !err.terminal) {
       // Rotation-race signature — a sibling may have already rotated.
       const jitter =

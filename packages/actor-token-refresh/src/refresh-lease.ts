@@ -69,7 +69,7 @@ export const REFRESH_LEASE_WAIT_MS = REFRESH_LEASE_NO_DEADLINE_WAIT_MS;
 export class RefreshLeaseBusyError extends Error {
   constructor(public readonly actorKey: string) {
     super(
-      `A token refresh for ${actorKey} is already in flight in another invocation and no ` +
+      `A token refresh is already in flight in another invocation and no ` +
         `usable cached access token remains. Retry shortly.`,
     );
     this.name = 'RefreshLeaseBusyError';
@@ -197,7 +197,7 @@ export async function tryAcquireRefreshLease(
   const changes = (raw as D1RunResult | null)?.meta?.changes;
   if (changes == null) {
     console.warn(
-      `${logLabel} refresh lease acquire for ${actorKey} returned no meta.changes; ` +
+      `${logLabel} refresh lease acquire returned no meta.changes; ` +
         `treating it as acquired (fail open). The DB binding is not reporting row counts.`,
     );
     return true;
@@ -220,7 +220,7 @@ export async function releaseRefreshLease(
     await db.prepare(refreshLeaseReleaseSql(table)).bind(actorKey).run();
   } catch (err) {
     console.warn(
-      `${opts.logLabel ?? '[actor-token-refresh]'} refresh lease release failed for ${actorKey} ` +
+      `${opts.logLabel ?? '[actor-token-refresh]'} refresh lease release failed ` +
         `(it expires in ${opts.ttlMs ?? REFRESH_LEASE_TTL_MS}ms regardless): ${messageOf(err)}`,
     );
   }
@@ -265,7 +265,7 @@ export async function withRefreshLease<T>(
     holdsLease = await tryAcquireRefreshLease(cfg.db, cfg.table, actorKey, ttlMs, label);
   } catch (err) {
     console.warn(
-      `${label} refresh lease acquire failed for ${actorKey}; proceeding without it: ` +
+      `${label} refresh lease acquire failed; proceeding without it: ` +
         `${messageOf(err)}`,
     );
   }

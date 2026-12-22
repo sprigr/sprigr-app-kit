@@ -108,3 +108,6 @@ Acquire failures **fail open** (a D1 blip, or an install that has not
 applied the migration yet, must not break the tenant's connection), and
 release failures are warned, not thrown, because the CAS takes an expired
 lease over anyway.
+
+No log line or error message carries the actor key, because it holds a
+person's id. Both errors keep it as `actorKey`.

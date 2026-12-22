@@ -32,6 +32,10 @@ describe('#402: every malformed verdict shape is still refused', () => {
     ['the headered decorated form (#7494)', '## [tech-lead-reviewer] Review of #7494\n\n**VERDICT: APPROVE WITH NITS**'],
     ['a bare lane tag on the verdict line', '[tech-lead-reviewer-apps] VERDICT: REQUEST_CHANGES | (apps) fix it'],
     ['the lane-tagged sprigr-apps#4830 shape', '[tech-lead-reviewer-apps]\n<!-- verdict sha=c39fdf5 -->\nVERDICT: APPROVE | (apps) ok'],
+    ['an upper-case VERDICT mid-line', '[tech-lead-reviewer] Re-review of abc. VERDICT: APPROVE | ok'],
+    ['a numbered-list VERDICT', '[tech-lead-reviewer] Review\n\n1. VERDICT: APPROVE'],
+    ['a table-cell VERDICT', '[tech-lead-reviewer] Review\n\n| VERDICT: APPROVE |'],
+    ['a prefixed bold VERDICT', '[tech-lead-reviewer] Review\n\n**Final VERDICT:** APPROVE'],
   ];
 
   it.each(refused)('refuses %s', (_name, body) => {
