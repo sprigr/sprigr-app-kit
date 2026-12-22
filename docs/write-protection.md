@@ -217,6 +217,14 @@ expect(checkConfirmationPolicy({ policy: POLICY, registry, approval })).toEqual(
 
 `conditional` is required, and it is the part the SDK cannot work out for itself: it sees your specs, not a condition you put around the gate. If your app only routes an action through the gate under a condition of its own (a delete that cards only with `force: true`, a payment that cards only with an amount), list it there. The builder never marks it, and the check fails if it is marked, because on the shapes that skip the card the confirmation is the only prompt. The check also fails a key no spec covers and a covered, unconditional action without one (it asks twice). `sprigr-check-write-protection` refuses a key with any other value, or one on a rule that gates nothing. It needs a platform carrying sprigr-team decision 0167; an older one ignores the key and keeps asking twice, so shipping early is harmless.
 
+**Saying an action never messages a person.** A workflow step's standing-approval card offers "Allow, and let it message anyone its code picks" unless every call on the card declares that it sends nothing. List the actions that never do (an order, a record update, a refund) in `noMessage`, and the builder puts `deliversMessage: false` on their rules (app-sdk 0.75.0, sprigr-team decision 0414):
+
+```ts
+export const POLICY = buildConfirmationPolicy({ irreversible, always, noMessage: ['refund_order', 'update_order'] });
+```
+
+Leave an action out when you are not sure: undeclared keeps the option on the card. An action that does send (an email, a chat) can say `deliversMessage: true` in its `rules` entry, and a workflow step then reports a failed call as not sent. The key is for action rules only. A whole tool says it with `delivers_message` in the manifest, and publish refuses an action `false` on a tool whose `delivers_message` is `true`.
+
 ### Dispatcher tools
 
 A dispatcher (one tool, many actions) cannot wrap handlers, so it builds the gate once and calls it from the dispatch loop:

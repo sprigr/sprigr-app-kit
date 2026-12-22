@@ -54,6 +54,17 @@ export interface ConfirmRule {
    * and keeps asking twice.
    */
   attended?: 'approval_card';
+  /**
+   * ACTION RULES ONLY (`actions[name]`): whether the action delivers a message
+   * to a person. `false` (an order, a record update, a refund) lets a workflow
+   * step's standing-approval card hide "let it message anyone its code picks",
+   * once every call on the card says `false`. `true` (an email, a chat) makes a
+   * workflow step report a failed call as not sent. Unset when unsure.
+   * Set `false` through `noMessage` on the policy builders. A whole tool uses
+   * the manifest's `delivers_message` instead; publish refuses this key there
+   * (sprigr-team decision 0414).
+   */
+  deliversMessage?: boolean;
 }
 
 export interface ConfirmCondition {
