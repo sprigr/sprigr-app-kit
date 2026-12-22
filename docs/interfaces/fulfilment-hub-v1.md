@@ -43,7 +43,10 @@ All on the decision 0030 field types (`string | number | date | boolean`). The h
 | `status` | string | `received`, `routing`, `pushed`, `accepted`, `shipped`, `delivered`, `cancelled`, `failed`, `held` |
 | `placed_at` | date | |
 | `currency` | string | ISO 4217 |
-| `total_minor` | number | |
+| `total_minor` | number | absent only when named in `amounts_unreadable` (1.15.0) |
+| `shipping_minor` | number, optional | absent when unknown; may be named in `amounts_unreadable` (1.15.0) |
+| `discount_minor` | number, optional | absent when unknown; may be named in `amounts_unreadable` (1.15.0) |
+| `amounts_unreadable` | string[], optional | money fields the source could not read (1.15.0) |
 | `customer_email` | string | sensitivity `pii` |
 | `ship_to_json` | string | JSON of the `address` shape below |
 | `tags_json` | string | JSON string[] |
@@ -59,11 +62,15 @@ All on the decision 0030 field types (`string | number | date | boolean`). The h
 | `sku` | string |
 | `title` | string |
 | `quantity` | number |
-| `unit_price_minor` | number |
+| `unit_price_minor` | number, absent only when the order names it in `amounts_unreadable` (1.15.0) |
 | `currency` | string |
 | `requires_shipping` | boolean |
 | `customs_value_minor` | number, optional (clarification 19) |
 | `customs_currency` | string, optional (clarification 19) |
+
+**1.15.0 adds `amounts_unreadable`.** A source that cannot read a money field leaves it out of the record and names it here, instead of sending 0. The names are `total_minor`, `shipping_minor`, `discount_minor`, and `lines.<line_id>.unit_price_minor` for a line in the same answer. A field that carries a value is never named, a real 0 is sent as 0, and `[]` (or no list) means every amount was read. `total_minor` and `unit_price_minor` stay required unless named. `null` is not a way to say unreadable: a consumer before 1.15.0 that reads amounts through `Number()` turns null into 0, so null fails conformance for all four fields, named or not. A consumer keeps its own stored value for a named field and does not count the absence as a change.
+
+1.13.0 (`current_quantity`, `line_id` on request lines) is defined only in the hub's manifest (`interfaces` in sprigr-apps `apps/fulfilment-hub/sprigr-app.json`) and is not yet described or checked here.
 
 ### `fulfilment_request` (a routing of some lines of an order to one provider warehouse)
 | field | type | notes |
@@ -172,8 +179,15 @@ All on the decision 0030 field types (`string | number | date | boolean`). The h
 | `cancel` | write | `{ source_request_ref, reason }` | `{ status, reason? }` |
 | `split` | write | `{ source_request_ref, lines: [{ source_line_ref, quantity }] }` | `{ status, new_source_request_ref?, reason? }` |
 | `set_stock_level` | write | `{ source_location_ref, sku, on_hand }` | `{ status, reason? }` |
+| `set_stock_levels` | write | `{ source_location_ref, items: [{ sku, on_hand }] }` (at most 250) | `{ results: [{ sku, status, reason?, inventory_item_ref? }] }` (1.10.0, optional; each item acked on its own) |
 | `add_note` | write | `{ source_ref, note, tags?: string[] }` | `{ status }` |
+| `set_barcode` | write | `{ sku, barcode, source_ref? }` | `{ ok, variant_ref?, applied?, reason? }` (1.3.0, optional; `reason` required when `ok` is false) |
 | `update_address` | write | `{ source_ref, ship_to: address, reason? }` | `{ status, reason? }` (1.4.0; PARTIAL update, only supplied fields change) |
+| `reject_cancellation` | write | `{ source_request_ref, reason? }` | `{ status, reason? }` (1.5.0, optional) |
+| `set_customs_value` | write | `{ sku, customs_value_minor, customs_currency, source_ref? }` | `{ ok, variant_ref?, applied?, reason? }` (1.6.0, optional) |
+| `get_stock_level` | read | `{ source_location_ref, sku }` | `{ found, on_hand?, reason? }` (1.7.0, optional) |
+| `get_variants` | read | `{ skus: string[] }` (at most 100) | `{ variants: [{ sku, found, barcode?, title?, variant_ref?, reason? }] }` (1.9.0, optional; read live) |
+| `get_stock_levels` | read | `{ source_location_ref, skus: string[] }` (at most 250) | `{ results: [{ sku, found, on_hand?, reason? }] }` (1.14.0, optional) |
 | `variants_by_sku_prefix` | read | `{ prefixes: string[] }` (1 to 50, each at least 3 characters) | `{ results: [{ prefix, variants: [{ sku, title?, barcode? }], truncated? }] }` (1.12.0, optional; at most 100 variants per prefix; no events) |
 
 Events (the adapter emits; the hub subscribes):
@@ -201,6 +215,7 @@ Events (the adapter emits; the hub subscribes):
 | `update_ship_to` | write | `{ fulfilment_request_id, provider_ref?, ship_to: address, reason? }` | `{ status: 'accepted' \| 'queued' \| 'rejected', reason? }` (1.4.0, optional; FULL new address; outcome as `provider.order.address_updated` or `provider.order.address_update_refused`) |
 | `create_inbound` | write | `{ inbound_id, po_number, warehouse_key, expected_arrival?, supplier?, notes?, lines: [{ line_id, sku, quantity, barcode?, title? }] }` | `{ status: 'accepted' \| 'queued' \| 'rejected', provider_ref?, reason? }` (1.5.0, optional; idempotent on `inbound_id`; outcome as `provider.inbound.accepted` or `provider.inbound.refused`, then `provider.inbound.received`) |
 | `cancel_inbound` | write | `{ inbound_id, reason? }` | `{ status: 'accepted' \| 'rejected', provider_ref?, reason? }` (1.7.0, optional; idempotent on `inbound_id`; no events) |
+| `amend_inbound` | write | `{ inbound_id, lines: [{ line_id, sku, quantity, barcode?, title? }], reason? }` | `{ status: 'accepted' \| 'rejected', provider_ref?, reason? }` (1.8.0, optional; idempotent on `inbound_id` plus the line set; no events) |
 | `get_order_status` | read | `{ fulfilment_request_id, provider_ref }` | `{ status, provider_status_raw?, tracking?: { carrier, tracking_number, tracking_url } }` |
 | `get_stock` | read | `{ warehouse_key?, skus?: string[] }` | `{ levels: stock_level[] }` |
 | `health` | read | `{}` | `{ ok, credentials_ok, last_callback_at?, breaker_open, detail? }` |
@@ -210,6 +225,8 @@ Events (the adapter emits; the hub subscribes):
 **1.5.0 adds `create_inbound`.** A brand sends the warehouse an inbound purchase order (SKUs, quantities, expected arrival, supplier); the warehouse approves it, then counts what arrives. `inbound_id` is minted by the hub and is the idempotency key: the same id again is the same PO, never a second one. `po_number` is the brand's own number, shown to the warehouse. `expected_arrival` is an ISO date (`YYYY-MM-DD`), and each line's `quantity` is an integer above 0. It is optional (`optionalSince: '1.5.0'`): a provider with no inbound support omits `supports_inbound` and, if it has a handler, answers `{ status: 'rejected', reason: 'unsupported' }`. A provider may answer `queued` and ask a person (the Sinotrans adapter emails the warehouse), as long as the answer arrives as `provider.inbound.accepted` or `provider.inbound.refused`. The count arrives later as `provider.inbound.received`, where `received_quantity` may differ from `expected_quantity` (0 = nothing arrived for that line). By then the provider has ALREADY added the received quantities to its stock, so the hub must not add stock itself: stock still reaches the hub only through `provider.stock.snapshot`.
 
 **1.7.0 adds `cancel_inbound`.** The brand withdraws an inbound PO the warehouse has not accepted (decision 0397 in sprigr-team). `accepted` means the warehouse will not act on it; `rejected`, with a reason, means it is too late because the warehouse already accepted it or counted stock against it. A refusal is an ack, never a throw. It is idempotent on `inbound_id`, and it may arrive before its own `create_inbound`: for an `inbound_id` the provider has never seen it answers `accepted` and remembers the id, then answers a later `create_inbound` for it `rejected` with reason `withdrawn`. It is optional (`optionalSince: '1.7.0'`) with no capability flag: the hub calls it only on a binding that claims the op. It emits no events.
+
+**1.8.0 adds `amend_inbound`.** The brand corrects the lines of an inbound PO before any delivery is counted against it. The new line set replaces the old one whole, and the PO's other fields stay. It is idempotent on `inbound_id` plus the line set: the same lines again answer `accepted` and change nothing. `accepted` means the PO now carries these lines; `rejected`, with a reason, means it cannot: a delivery is already counted, the PO was declined or withdrawn, the `inbound_id` is unknown, or a line is invalid (validate the lines as on `create_inbound`). A refusal is an ack, never a throw. It is optional (`optionalSince: '1.8.0'`) with no capability flag, and it emits no events.
 
 Events:
 
@@ -239,7 +256,7 @@ The hub never names an adapter slug in code. It lists providers with `env.SPRIGR
 
 ## 6. Versioning
 
-`1.0.0` is the first published version of both. Adding an optional input field, an output field or an event is a minor. Removing or renaming an op, removing or narrowing a field, or making an input required is a new major. Adapters pin `version: '1.0.0'` in their `provides` tags and the hub requires `^1`.
+`1.0.0` is the first published version of both. Adding an optional input field, an output field or an event is a minor. Removing or renaming an op, removing or narrowing a field, or making an input required is a new major. Adapters pin `version: '1.0.0'` in their `provides` tags and the hub requires `^1`. The conformance manifest check also accepts an order source pinning a 1.0.0 op at any later exact 1.x.y, and an op added after 1.0.0 at the version that added it or later.
 
 ## 7. Clarifications (binding, added after the first implementer pass)
 
