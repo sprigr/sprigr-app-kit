@@ -121,25 +121,47 @@ describe('checkAdapterManifest', () => {
     expect(failed(checkAdapterManifest(m, 'fulfilment_provider'))).toEqual(['events.required_emits_declared']);
   });
 
-  // cancel_inbound (1.7.0, decision 0397) answers synchronously and emits
-  // nothing, so claiming it needs no events; it may not be pinned earlier.
-  function withCancelInbound(version: string): Record<string, unknown> {
+  // cancel_inbound (1.7.0, decision 0397) and amend_inbound (1.8.0) answer
+  // synchronously and emit nothing, so claiming one needs no events; neither
+  // may be pinned earlier.
+  function withInboundOp(op: string, version: string): Record<string, unknown> {
     const m = withCreateInbound('1.6.0', INBOUND_EMITS);
     (m.tools as Record<string, unknown>[]).push({
-      name: 'tiny_wh_cancel_inbound',
+      name: `tiny_wh_${op}`,
       handler: 'src/handlers/provider.ts',
       effects: 'write',
     });
     (m.cross_tenant_tools as Record<string, unknown>[]).push({
-      tool_name: 'tiny_wh_cancel_inbound',
+      tool_name: `tiny_wh_${op}`,
       resource_type: 'fulfilment',
       action: 'write',
-      description: 'op cancel_inbound',
+      description: `op ${op}`,
       input_schema: { type: 'object', properties: {} },
-      provides: { interface: 'fulfilment-hub/fulfilment_provider', op: 'cancel_inbound', version },
+      provides: { interface: 'fulfilment-hub/fulfilment_provider', op, version },
     });
     return m;
   }
+  const withCancelInbound = (version: string) => withInboundOp('cancel_inbound', version);
+
+  it('accepts amend_inbound pinned at 1.8.0 or later, with no events of its own (#289)', () => {
+    for (const v of ['1.8.0', '1.9.1', '1.0.0']) {
+      const report = checkAdapterManifest(withInboundOp('amend_inbound', v), 'fulfilment_provider');
+      expect(failed(report), `${v}\n${formatReport(report)}`).toEqual([]);
+    }
+  });
+
+  it('fails amend_inbound pinned before it existed', () => {
+    for (const v of ['1.7.0', '2.0.0']) {
+      expect(failed(checkAdapterManifest(withInboundOp('amend_inbound', v), 'fulfilment_provider')), v).toEqual([
+        'provides.amend_inbound.version',
+      ]);
+    }
+  });
+
+  it('still passes a 1.7.0 provider that does not claim amend_inbound', () => {
+    const report = checkAdapterManifest(withCancelInbound('1.7.0'), 'fulfilment_provider');
+    expect(failed(report), formatReport(report)).toEqual([]);
+  });
 
   it('accepts cancel_inbound pinned at 1.7.0 or later, with no events of its own', () => {
     for (const v of ['1.7.0', '1.8.2', '1.0.0']) {
