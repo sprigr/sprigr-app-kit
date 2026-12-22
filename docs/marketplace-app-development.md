@@ -636,6 +636,8 @@ while (cursor && !budgetExhausted(deadline, 3_000)) { // 3s = the smallest usefu
 
 Full API, failure modes, and the retry caveat: [packages/fetch-budget/README.md](../packages/fetch-budget/README.md).
 
+**Testing a deadline.** Run the call with `onHeldClock` from `@sprigr/apps-test-clock` (a dev dependency). The fake clock stands still while real work such as a token decrypt runs, so a slow runner cannot fire the deadline on a healthy call: [packages/test-clock/README.md](../packages/test-clock/README.md).
+
 ## 4. The runtime env
 
 Every per-install WFP script gets these bindings stamped at upload time:
