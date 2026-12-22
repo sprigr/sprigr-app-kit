@@ -35,10 +35,13 @@ export interface RestoreSpec<P, T = Record<string, unknown>> {
   fidelity: UndoFidelity;
   /**
    * Rebuild or write back, through the PINNED connection. May return
-   * `{ ok: false, error }` or throw; both become `restore_failed` and the
-   * before-image is kept. Set `writeMayHaveApplied: true` on the result, or
-   * on the thrown error, when the write may have landed (a timeout or drop
-   * after send, a 5xx): that answers `write_outcome_unknown` instead.
+   * `{ ok: false, error }` or throw; the before-image is kept either way. The
+   * marks on the result or the thrown error pick the answer:
+   *   - `writeMayHaveApplied: true` (a timeout or drop after send, a 5xx) is
+   *     `write_outcome_unknown`;
+   *   - `nothingWritten: true` (failed before the write went out) is
+   *     `write_not_sent: <reason>`;
+   *   - neither is `restore_failed`, a refusal the provider sent.
    * A successful result may carry `notRestored`
    * (overrides the spec's static one, for a replay that only learns what it
    * could not write back while writing) and `extra`, spread into the success
@@ -56,6 +59,14 @@ export interface RestoreResult {
   error?: string;
   /** On a failure: the restore may have applied, so its outcome is unknown. */
   writeMayHaveApplied?: boolean;
+  /** With `writeMayHaveApplied`: the provider answered at least one send. */
+  reachedUpstream?: boolean;
+  /** On a failure: the write never left, so the provider refused nothing. */
+  nothingWritten?: boolean;
+  /** With `nothingWritten`: a short cause for the `write_not_sent` code. */
+  reason?: string;
+  /** On a failure: what the caller should do next, e.g. the read to check with. */
+  hint?: string;
   notRestored?: string;
   extra?: Record<string, unknown>;
   /**
@@ -92,7 +103,18 @@ export interface UndoApplyOptions<E, P = E> {
 
 export type UndoApplyResult =
   | { ok: true; resource: string; original_id: string; connection: string | null; new_id: string | null; fidelity: UndoFidelity; not_restored?: string; note: string; [extra: string]: unknown }
-  | { ok: false; error: string; note: string; write_may_have_applied?: true };
+  | {
+      ok: false;
+      error: string;
+      note: string;
+      write_may_have_applied?: true;
+      reached_upstream?: true;
+      nothing_written?: true;
+      reason?: string;
+      hint?: string;
+    };
+
+const nonEmpty = (v: unknown): string | undefined => (typeof v === 'string' && v.trim() ? v.trim() : undefined);
 
 /**
  * Run the reversal. Every failure names what it was and states that nothing
@@ -154,27 +176,51 @@ export async function runUndoApply<E, P = E>(args: ToolArgs, opts: UndoApplyOpti
   try {
     result = (await spec.restore(pinned, before, row)) ?? { ok: true };
   } catch (err) {
-    const mayHaveApplied = (err as { writeMayHaveApplied?: unknown } | null)?.writeMayHaveApplied === true;
-    result = { ok: false, error: String(err), ...(mayHaveApplied ? { writeMayHaveApplied: true } : {}) };
+    const marks = (err ?? {}) as Partial<RestoreResult>;
+    result = {
+      ok: false,
+      error: String(err),
+      writeMayHaveApplied: marks.writeMayHaveApplied,
+      reachedUpstream: marks.reachedUpstream,
+      nothingWritten: marks.nothingWritten,
+      reason: marks.reason,
+      hint: marks.hint,
+    };
   }
   if (!result.ok) {
     // Leave the before-image in place: the platform has marked its token
     // spent, but a human may still want to see what was held.
+    const hint = nonEmpty(result.hint);
+    const cause = result.error ?? 'unknown error';
+    // First, so a restore that sets both marks is never answered "not sent":
+    // that would invite a second restore.
     if (result.writeMayHaveApplied === true) {
-      // "Refused, nothing restored" here would invite a second, manual restore.
       return {
         ok: false,
         error: 'write_outcome_unknown',
         write_may_have_applied: true,
+        ...(result.reachedUpstream === true ? { reached_upstream: true } : {}),
+        ...(hint ? { hint } : {}),
         note:
-          `The ${spec.resource} ${row.original_id} may have been restored: ${result.error ?? 'unknown error'}. ` +
-          'Read it back before restoring it again.',
+          `The ${spec.resource} ${row.original_id} may have been restored: ${cause}. ` +
+          (hint ? `Check it with ${hint} before restoring it again.` : 'Read it back before restoring it again.'),
+      };
+    }
+    if (result.nothingWritten === true) {
+      const reason = nonEmpty(result.reason) ?? nonEmpty(result.error) ?? 'unknown';
+      return {
+        ok: false,
+        error: `write_not_sent: ${reason}`,
+        reason,
+        nothing_written: true,
+        ...(hint ? { hint } : {}),
+        note: `The restore of the ${spec.resource} ${row.original_id} was not sent: ${cause}. Nothing was changed.${hint ? ` ${hint}` : ''}`,
       };
     }
     return {
       ok: false,
       error: 'restore_failed',
-      note: `The provider refused to restore the ${spec.resource}: ${result.error ?? 'unknown error'}. Nothing was restored.`,
+      note: `The provider refused to restore the ${spec.resource}: ${cause}. Nothing was restored.${hint ? ` ${hint}` : ''}`,
     };
   }
 
