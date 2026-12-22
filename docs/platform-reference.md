@@ -748,7 +748,8 @@ const r = await fetch(`${base}/chat/completions`, {
 With the OpenAI SDK (or any tool that reads `OPENAI_BASE_URL` / `OPENAI_API_KEY`), set `base_url` to the prefix and `api_key` to `SPRIGR_INSTALL_TOKEN`.
 
 - **Auth**: the same per-install HMAC token as `env.SPRIGR.emit()`. The platform re-checks `app_installations.status='active'` per call.
-- **Billing**: real input/output/cached token counts land under `agent_id = app:{slug}:{company_id}`. Known models price from the platform model table; unknown models bill at a flat $1-wholesale/1M-tokens rate. There is **no model allowlist** — but you also can't pick a model the platform key can't reach.
+- **Billing**: real input/output/cached token counts land under `agent_id = app:{slug}:{company_id}`. Each model prices from the platform model table.
+- **Models**: only a model on the platform's list is sent; any other is refused with 403 `model_not_listed`. `GET /internal/wfp/ai/models` returns the list. Declare the ones your app uses in the manifest, `"ai": { "models": ["gpt-4o-mini"] }`, and the platform refuses it any other with 403 `model_not_declared` (see [`ai`](reference/manifest.md#ai)). Without the block, an app may call any listed model.
 - **Limits**: non-streaming only (`stream: true` returns 400 — usage can't be metered mid-stream). Endpoints with no `usage` object (e.g. image generation) still count as one API call but bill 0 tokens.
 - **The platform key never leaves Cloudflare**; your install token is stripped before the request is forwarded to OpenAI.
 
