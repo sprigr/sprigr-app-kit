@@ -96,11 +96,91 @@ describe('resolvePeriod relative periods', () => {
 
   it.each([
     [{ relative: { unit: 'month', from: 0, to: -1 } }, 'period_range_inverted'],
-    [{ relative: { unit: 'year', from: -1, to: -1 } }, 'unknown_period'],
+    [{ relative: { unit: 'decade', from: -1, to: -1 } }, 'unknown_period'],
+    [{ relative: { unit: 'quarter', from: -401, to: 0 } }, 'unknown_period'],
     [{ relative: { unit: 'day', from: -1.5, to: 0 } }, 'unknown_period'],
     [{ relative: { unit: 'month', from: -100000, to: 0 } }, 'unknown_period'],
   ])('refuses %j', (spec, reason) => {
     expect(reasonOf(() => resolvePeriod(spec as unknown as PeriodSpec, cal, '2026-11-21'))).toBe(reason);
+  });
+});
+
+describe('quarters', () => {
+  const quarters = (from: string, to: string, startMonth: number) =>
+    resolvePeriod({ custom: { from, to }, grain: 'quarter' }, { ...cal, fiscal_year_start_month: startMonth }, '2026-11-21').buckets.map((b) => [b.label, b.from, b.to]);
+
+  it('are the calendar quarters when the financial year starts on one, named by their months', () => {
+    const july = quarters('2026-02-10', '2026-07-15', 7);
+    expect(july).toEqual([
+      ['Jan to Mar 2026', '2026-02-10', '2026-04-01'],
+      ['Apr to Jun 2026', '2026-04-01', '2026-07-01'],
+      ['Jul to Sep 2026', '2026-07-01', '2026-07-16'],
+    ]);
+    for (const start of [1, 4, 10]) expect(quarters('2026-02-10', '2026-07-15', start)).toEqual(july);
+  });
+
+  it('follow a financial year that starts in another month, across a year end', () => {
+    expect(quarters('2025-11-01', '2026-04-30', 2)).toEqual([
+      ['Nov 2025 to Jan 2026', '2025-11-01', '2026-02-01'],
+      ['Feb to Apr 2026', '2026-02-01', '2026-05-01'],
+    ]);
+  });
+});
+
+describe('resolvePeriod quarters and years counted from now', () => {
+  const at = (unit: 'quarter' | 'year' | 'fiscal_year', from: number, to: number, today = '2026-11-21') =>
+    resolvePeriod({ relative: { unit, from, to }, grain: 'year' }, cal, today).window;
+
+  it('takes whole quarters, calendar years or financial years, both ends inclusive', () => {
+    expect(at('quarter', 0, 0)).toEqual({ from: '2026-10-01', to: '2027-01-01' });
+    expect(at('quarter', -4, -1)).toEqual({ from: '2025-10-01', to: '2026-10-01' });
+    expect(at('year', -1, -1)).toEqual({ from: '2025-01-01', to: '2026-01-01' });
+    expect(at('fiscal_year', -1, 0)).toEqual({ from: '2025-07-01', to: '2027-07-01' });
+  });
+
+  it('counts from the first and the last day of a unit alike', () => {
+    expect(at('quarter', -1, -1, '2026-10-01')).toEqual(at('quarter', -1, -1, '2026-12-31'));
+    expect(at('fiscal_year', 0, 0, '2026-06-30')).toEqual({ from: '2025-07-01', to: '2026-07-01' });
+    expect(at('year', 0, 0, '2028-02-29')).toEqual({ from: '2028-01-01', to: '2029-01-01' });
+  });
+});
+
+describe('resolvePeriod ranges with an end of each kind', () => {
+  const at = (from: unknown, to: unknown, today = '2026-11-21') =>
+    resolvePeriod({ range: { from, to }, grain: 'year' } as unknown as PeriodSpec, cal, today).window;
+
+  it('starts on a set date and ends on a day that moves', () => {
+    expect(at({ date: '2024-01-15' }, { unit: 'day', offset: 0 })).toEqual({ from: '2024-01-15', to: '2026-11-22' });
+    expect(at({ date: '2024-01-15' }, { unit: 'day', offset: 0 }, '2026-11-22')).toEqual({ from: '2024-01-15', to: '2026-11-23' });
+    expect(at({ date: '2024-01-15' }, { unit: 'month', offset: -1 })).toEqual({ from: '2024-01-15', to: '2026-11-01' });
+  });
+
+  it('starts on a day that moves and ends on a set date, inclusive', () => {
+    expect(at({ unit: 'fiscal_year', offset: 0 }, { date: '2026-12-31' })).toEqual({ from: '2026-07-01', to: '2027-01-01' });
+  });
+
+  it('counts each end in its own unit', () => {
+    expect(at({ unit: 'year', offset: -1 }, { unit: 'day', offset: -1 })).toEqual({ from: '2025-01-01', to: '2026-11-21' });
+    expect(at({ unit: 'day', offset: 0 }, { unit: 'day', offset: 0 })).toEqual({ from: '2026-11-21', to: '2026-11-22' });
+  });
+
+  it.each([
+    ['an end before its start', { date: '2027-01-01' }, { unit: 'day', offset: 0 }, 'period_range_inverted'],
+    ['a date that does not exist', { date: '2026-02-30' }, { unit: 'day', offset: 0 }, 'bad_date'],
+    ['a date that is not text', { date: 20260101 }, { unit: 'day', offset: 0 }, 'bad_date'],
+    ['both kinds in one end', { date: '2026-01-01', unit: 'day', offset: 0 }, { unit: 'day', offset: 0 }, 'unknown_period'],
+    ['neither kind in an end', {}, { unit: 'day', offset: 0 }, 'unknown_period'],
+    ['no end', { date: '2026-01-01' }, undefined, 'unknown_period'],
+    ['an end that is not an object', { date: '2026-01-01' }, 'today', 'unknown_period'],
+    ['a unit it does not know', { date: '2026-01-01' }, { unit: 'decade', offset: 0 }, 'unknown_period'],
+    ['a unit with no offset', { date: '2026-01-01' }, { unit: 'day' }, 'unknown_period'],
+    ['part of a unit', { date: '2026-01-01' }, { unit: 'day', offset: 0.5 }, 'unknown_period'],
+  ])('refuses %s', (_, from, to, reason) => {
+    expect(reasonOf(() => at(from, to))).toBe(reason);
+  });
+
+  it('refuses no range at all', () => {
+    expect(reasonOf(() => resolvePeriod({ range: undefined } as unknown as PeriodSpec, cal, '2026-11-21'))).toBe('unknown_period');
   });
 });
 

@@ -1,0 +1,44 @@
+{
+  "name": "@sprigr/apps-actor-connections",
+  "version": "0.1.5",
+  "description": "Per-person and per-agent OAuth connections for Sprigr apps: connect, callback, sealed per-actor tokens, refresh, status, disconnect and actor retirement, from one provider config.",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "build": "tsup src/index.ts --format esm --dts --out-dir dist --clean --tsconfig tsconfig.build.json",
+    "prepublishOnly": "npm run build"
+  },
+  "dependencies": {
+    "@sprigr/apps-actor-token-refresh": "0.1.2",
+    "@sprigr/apps-app-sdk": "0.69.2",
+    "@sprigr/apps-d1-kv": "0.2.3",
+    "@sprigr/apps-oauth-utils": "0.6.2",
+    "@sprigr/apps-pending-oauth": "0.2.0",
+    "@sprigr/apps-redact": "0.1.1"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20240909.0",
+    "typescript": "^5.6.0",
+    "vitest": "^2.0.0"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sprigr/sprigr-app-kit.git",
+    "directory": "packages/actor-connections"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ]
+}

@@ -142,7 +142,7 @@ export interface ViewOptions {
   period_to_date?: boolean;
   /** Newest period first. Changes column order only. */
   reverse_periods?: boolean;
-  /** Period mode: one more column a measure, the mean of its period columns. Blank periods are skipped. */
+  /** Period and period variance modes: the mean of a measure's period columns, one more column (four in a variance). Blank periods are skipped. */
   average_column?: boolean;
   /** Leaves out the rows whose every shown figure over the whole period is zero or blank. The total still counts them. */
   hide_zero_rows?: boolean;
@@ -180,7 +180,7 @@ export interface ViewState {
   /**
    * `code`, `property.<key>`, `total.<measure>` or `period.<n>.<measure>` (n counts from the oldest period).
    * Variance mode adds `previous.<measure>`, `variance.<measure>` and `variance_pct.<measure>`.
-   * Period mode with `average_column` adds `average.<measure>`.
+   * Period and period variance modes with `average_column` add `average.<measure>`.
    * Transaction mode takes `date`, `dimension.<key>`, `column.<key>` or `total.<measure>`.
    * Custom mode takes `code`, `property.<key>` or `column.<key>`, a hidden column included.
    */
@@ -231,7 +231,7 @@ export interface CompiledColumn {
   thousands?: boolean;
   /** For a measure column: the period it covers, or null for the whole window. */
   period?: PeriodBucket | null;
-  /** For a measure column in period mode: true on the mean of the measure's period columns. */
+  /** For a measure column in period or period variance mode: true on the mean of the measure's period columns. */
   average?: boolean;
   /** For a measure column in variance mode: which of the four it is. */
   part?: VariancePart;
@@ -1408,6 +1408,26 @@ function nestOf(view: ViewState, scope: Pick<Scope, 'dimension' | 'propertyOf' |
   };
 }
 
+/**
+ * The average column of one measure, worked out in stage v from the row's own period columns, so it holds
+ * on the total row too. In a period variance it is the four a period has: the mean of the periods, the mean of
+ * the compared ones, and the difference between those two means.
+ */
+function averageColumns(measure: ModelMeasure, count: number, compared: boolean): Array<{ name: string; expr: string; column: Omit<CompiledColumn, 'name' | 'kind'> }> {
+  const { key, label, format } = measure;
+  const mean = (prefix: string): string => `list_avg([${Array.from({ length: count }, (_, i) => q(`${prefix}${i + 1}__${key}`)).join(', ')}])`;
+  const about = { measure: key, format, period: null, average: true as const };
+  const now = mean('b');
+  if (!compared) return [{ name: `avg__${key}`, expr: now, column: { ...about, label: `${label} Average` } }];
+  const before = mean('pb');
+  return [
+    { name: `avg__${key}`, expr: now, column: { ...about, label: `${label} Average`, part: 'current' } },
+    { name: `pavg__${key}`, expr: before, column: { ...about, label: `${label} Compared average`, part: 'previous' } },
+    { name: `vavg__${key}`, expr: `COALESCE(${now}, 0) - COALESCE(${before}, 0)`, column: { ...about, label: `${label} Average Variance`, part: 'variance' } },
+    { name: `vpavg__${key}`, expr: `(COALESCE(${now}, 0) - ${before}) / NULLIF(abs(${before}), 0)`, column: { ...about, format: 'percent', label: `${label} Average Variance %`, part: 'variance_pct' } },
+  ];
+}
+
 /** Total, period and variance modes: one row per member of the group-by dimension. */
 function compileGrouped(model: ReportingModel, view: ViewState, ctx: CompileContext): Compiled {
   const options: ViewOptions = view.options ?? {};
@@ -1420,7 +1440,6 @@ function compileGrouped(model: ReportingModel, view: ViewState, ctx: CompileCont
   const sumRow = options.sum_row === true;
   // A member with no activity has blank figures, which this option would hide again.
   if (options.hide_zero_rows && activity !== 'with') fail('option_unsupported', 'hiding zero rows with the activity option is not compiled yet');
-  const averageColumn = options.average_column === true && view.mode === 'period';
 
   const scope = scopeOf(model, view, ctx, activity !== 'with', options.others_row === true);
   const { stream, measureByKey, joins, groupDim, where, members } = scope;
@@ -1448,6 +1467,7 @@ function compileGrouped(model: ReportingModel, view: ViewState, ctx: CompileCont
   const period = resolvePeriod(view.period, model.periods, ctx.today, { periodToDate: options.period_to_date === true });
   const periodVariance = view.mode === 'period_variance';
   const buckets = view.mode === 'period' || periodVariance ? period.buckets : [];
+  const averageColumn = options.average_column === true && buckets.length > 0;
   const windowDays = period.buckets.reduce((sum, b) => sum + b.days, 0);
   const date = q(stream.date);
   const inWindow = (w: PeriodWindow): string => `${date} >= ${sqlDate(w.from)} AND ${date} < ${sqlDate(w.to)}`;
@@ -1556,11 +1576,7 @@ function compileGrouped(model: ReportingModel, view: ViewState, ctx: CompileCont
       period: current ? current.bucket : null,
       ...(current ? { part: 'current' as const } : {}),
     });
-    if (seen && averageColumn) {
-      // Worked out in stage v from the row's own period columns, so it holds on the total row too.
-      put(derived, `avg__${measure.key}`, `list_avg([${slices.map((_, i) => q(`b${i + 1}__${measure.key}`)).join(', ')}])`, true,
-        { ...about, label: `${measure.label} Average`, period: null, average: true });
-    }
+    if (seen && averageColumn) averageColumns(measure, buckets.length, periodVariance).forEach(({ name, expr, column }) => put(derived, name, expr, true, column));
     if (!current || !previous) return;
     const cur = q(wholeName);
     const prev = q(`prev__${measure.key}`);
@@ -2087,7 +2103,6 @@ function compileStreams(model: ReportingModel, view: ViewState, ctx: CompileCont
   const what = view.mode === 'stream' ? 'stream mode' : 'a view of more than one stream';
   if ((options.activity ?? 'with') !== 'with') fail('option_unsupported', `the activity option is not compiled for ${what} yet`);
   if (options.others_row) fail('option_unsupported', `an others row is not compiled for ${what} yet`);
-  if (options.average_column && view.mode === 'period') fail('option_unsupported', `an average column is not compiled for ${what} yet`);
   const totalRow = options.total_row === true;
   const averageRow = options.average_row === true;
   const sumRow = options.sum_row === true;
@@ -2113,6 +2128,7 @@ function compileStreams(model: ReportingModel, view: ViewState, ctx: CompileCont
   const range = period.window;
   const periodVariance = view.mode === 'period_variance';
   const buckets = view.mode === 'period' || periodVariance ? period.buckets : [];
+  const averageColumn = options.average_column === true && buckets.length > 0;
   const two = view.mode === 'variance' || periodVariance ? comparedWith(model, view, ctx, range) : null;
   // Period variance: each period sits beside the period at the same place in the comparison window.
   const earlierBuckets = periodVariance && two ? splitWindow(two.comparison, period.grain, model.periods) : [];
@@ -2186,6 +2202,7 @@ function compileStreams(model: ReportingModel, view: ViewState, ctx: CompileCont
       period: two ? two.current : null,
       ...(two ? { part: 'current' as const } : {}),
     });
+    if (seen && averageColumn) averageColumns(measure, buckets.length, periodVariance).forEach(({ name, expr, column }) => put(derived, name, expr, true, column));
     if (!two || !earlier) return;
     const cur = q(wholeName);
     const prev = q(`prev__${measure.key}`);
