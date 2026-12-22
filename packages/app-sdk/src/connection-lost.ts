@@ -75,6 +75,8 @@ export async function reportConnectionLost(env: WfpBridgeEnv, actorKey: string):
  */
 export interface SprigrConnectApi {
   restored(actorKey: string): Promise<{ ok: true; cleared: boolean }>;
+  /** Absent on a platform from before decision 0530. Call `reportConnectionState` instead. */
+  reportState?(actorKey: string, state: { connected: boolean; label?: string | null }): Promise<unknown>;
 }
 
 /**

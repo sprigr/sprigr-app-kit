@@ -152,6 +152,8 @@ export {
 export type { ToolResult, ToolWrapperOptions } from './tool-wrappers';
 export { isAppCredentialsRejectedError, isConnectionLostError, reportConnectionLost, reportConnectionRestored } from './connection-lost';
 export type { SprigrConnectApi } from './connection-lost';
+export { reportConnectionState } from './connection-state';
+export type { ConnectionState, ReportConnectionStateOptions } from './connection-state';
 export {
   actorRetiredHook,
   parseActorRetiredArgs,
