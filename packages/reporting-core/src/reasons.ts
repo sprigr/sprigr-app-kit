@@ -8,7 +8,7 @@ export const REPORTING_REASONS = [
   // periods
   'unknown_period', 'period_range_inverted', 'too_many_periods', 'bad_grain',
   // view
-  'mode_unsupported', 'unknown_stream', 'unknown_dimension', 'unknown_measure', 'unknown_property',
+  'bad_view', 'mode_unsupported', 'unknown_stream', 'unknown_dimension', 'unknown_measure', 'unknown_property',
   'no_measures', 'duplicate_measure', 'measure_not_on_stream', 'snapshot_measure_unsupported',
   'dimension_not_on_stream', 'dimension_has_no_table', 'empty_selection', 'filter_too_deep',
   'empty_filter', 'measure_filter_unsupported', 'option_unsupported', 'keyword_too_long',

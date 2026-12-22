@@ -21,6 +21,7 @@ run(out.sql, { params: out.params, months: out.months });
 ## Rules
 
 - The compiler never decides who may see a column or a row. It runs against the tables the caller's role holds.
+- A view that is not an object, or whose `period` is missing or not an object, is refused with `bad_view` and a detail naming the field (0.0.23).
 - Tables and columns come from the model and must be plain names.
 - A value a person types (a selection, the keyword) is never statement text. The statement holds a `?` for each and `params` holds the values as strings, in the order the statement reads them. Send both to an engine that binds values. `inlineParams(sql, params)` writes them in as escaped literals for an engine or route that takes none; the route then refuses a value that holds `--` or looks like a file or web location.
 - The length check limits the statement (a `?` per value) and the values beside it apart, as the route does: 24,000 characters each by default (`maxSqlChars`). A caller that writes the values in with `inlineParams` passes `inlineValues: true`, and the statement is then counted with them written in.
