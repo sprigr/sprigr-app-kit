@@ -146,6 +146,13 @@ export interface ViewOptions {
   average_column?: boolean;
   /** Leaves out the rows whose every shown figure over the whole period is zero or blank. The total still counts them. */
   hide_zero_rows?: boolean;
+  /**
+   * A view of several streams: a stream other than the view's own that has no such dimension as the rows, a level,
+   * the columns, a filter or the drill path reads that dimension as blank instead of refusing the view. Its figures
+   * are then blank on every row it cannot place, and the total still holds them. `missing_dimensions` in the result
+   * names what was missing. The view's own stream still needs every one.
+   */
+  blank_missing_dimensions?: boolean;
 }
 
 /** What a saved view stores. */
@@ -286,6 +293,8 @@ export interface CompiledView {
   rollups?: CompiledRollup[];
   /** The streams the statement reads through their own `where`, so the figures leave rows of those tables out. */
   streams_filtered?: string[];
+  /** With `options.blank_missing_dimensions`: each stream that has no such dimension as one the view uses, and that dimension. */
+  missing_dimensions?: Array<{ stream: string; dimension: string }>;
 }
 
 export interface CompiledRollup { stream: string; rollup: string; table: string }
@@ -313,8 +322,10 @@ function stringList(values: unknown, what: string): string[] {
 
 export function compileView(model: ReportingModel, view: ViewState, ctx: CompileContext): CompiledView | Refusal {
   try {
-    const full = withStreamDimensions(withCalculations(model, view));
-    const compiled = compileMode(full, view, ctx);
+    const full = withStreamDimensions(withCalculations(model, view), view);
+    const missing: MissingDimensions = new Map();
+    const inner: InnerContext = { ...ctx, [MISSING]: missing };
+    const compiled = compileMode(full, view, inner);
     const out = { ...compiled, columns: shownColumns(view, compiled.columns) };
     const { sql, params } = bindValues(out.sql);
     // Only a name the model gives a table counts.
@@ -334,6 +345,7 @@ export function compileView(model: ReportingModel, view: ViewState, ctx: Compile
       ...out, sql, params, months, ...(ruleWindows.length > 0 ? { ruleWindows } : {}),
       tables: tablesIn(sql).filter((table) => known.has(table)),
       ...(filtered.length > 0 ? { streams_filtered: filtered } : {}),
+      ...(missing.size > 0 ? { missing_dimensions: [...missing.values()] } : {}),
     };
   } catch (err) {
     return refusalOf(err);
@@ -430,7 +442,11 @@ export function compileRollupView(model: ReportingModel, view: ViewState, ctx: C
     const listed = model.streams.find((s) => s.key === key)?.rollups ?? [];
     const smallestFirst = [...listed].sort((a, b) => Object.keys(a.dimension_keys).length - Object.keys(b.dimension_keys).length);
     // Each stream is grouped on its own, so a rollup that answers with the other streams left as they are answers with them rolled too.
-    const pick = smallestFirst.find((rollup) => compileView(onRollup(model, key, rollup), view, ctx).ok);
+    // A dimension only the rollup lacks would read as blank where the rows hold it, so such a rollup is passed over.
+    const pick = smallestFirst.find((rollup) => {
+      const tried = compileView(onRollup(model, key, rollup), view, ctx);
+      return tried.ok && (tried.missing_dimensions?.length ?? 0) === (plain.missing_dimensions?.length ?? 0);
+    });
     if (!pick) return none(`no rollup of "${key}" holds every dimension and measure this view reads`);
     rolled = onRollup(rolled, key, pick);
     rollups.push({ stream: key, rollup: pick.key, table: pick.table });
@@ -617,11 +633,54 @@ function streamFilterSql(filter: StreamFilter, leaf: (rule: StreamFilterRule) =>
 
 /** The streams of a model, each holding the model's dimensions so its filter can be written wherever it is read. */
 const DIMENSIONS = Symbol('model dimensions');
-type ReadableStream = ModelStream & { [DIMENSIONS]?: Map<string, ModelDimension> };
+/** The dimensions a statement counts that a stream has no column of its own for, each read off the tables they hang from. */
+const COUNTED = Symbol('counted dimensions');
+type ReadableStream = ModelStream & { [DIMENSIONS]?: Map<string, ModelDimension>; [COUNTED]?: string[] };
 
-function withStreamDimensions(model: ReportingModel): ReportingModel {
+/** The column a counted dimension's code is given on the stream's rows. */
+const countedColumn = (dimension: string): string => `__n_${dimension}`;
+
+/** What `blank_missing_dimensions` found missing, by stream and dimension, filled as each stream is read. */
+const MISSING = Symbol('missing dimensions');
+type MissingDimensions = Map<string, { stream: string; dimension: string }>;
+type InnerContext = CompileContext & { [MISSING]?: MissingDimensions };
+
+/** The measures a view may read: each whose key is written anywhere in it, and every measure a formula of those names. */
+function measuresIn(model: ReportingModel, view: ViewState): Set<string> {
+  const written = new Set(JSON.stringify(view).match(/[a-z][a-z0-9_]*/g) ?? []);
+  const byKey = new Map(model.measures.map((m) => [m.key, m]));
+  const found = new Set<string>();
+  const add = (key: string): void => {
+    const measure = byKey.get(key);
+    if (!measure || found.has(key)) return;
+    found.add(key);
+    if (isFormulaMeasure(measure)) formulaRefs(parseFormula(measure.formula)).forEach(add);
+  };
+  written.forEach(add);
+  return found;
+}
+
+/**
+ * The model ready to compile one view: its streams hold the dimensions, and a count of a dimension reads a column,
+ * the stream's own where it has one. Otherwise the stream's rows gain it, but only when the view reads the count.
+ */
+function withStreamDimensions(model: ReportingModel, view: ViewState): ReportingModel {
   const dimByKey = new Map(model.dimensions.map((d) => [d.key, d]));
-  return { ...model, streams: model.streams.map((s): ReadableStream => ({ ...s, [DIMENSIONS]: dimByKey })) };
+  const streamByKey = new Map(model.streams.map((s) => [s.key, s]));
+  const counts = model.measures.some((m) => !isFormulaMeasure(m) && m.dimension !== undefined);
+  const read = counts ? measuresIn(model, view) : new Set<string>();
+  const added = new Map<string, Set<string>>();
+  const measures = !counts ? model.measures : model.measures.map((m): ModelMeasure => {
+    if (isFormulaMeasure(m) || m.dimension === undefined || m.column !== undefined) return m;
+    const own = streamByKey.get(m.stream)?.dimension_keys[m.dimension];
+    if (own === undefined && read.has(m.key)) added.set(m.stream, (added.get(m.stream) ?? new Set()).add(m.dimension));
+    return { ...m, column: own ?? countedColumn(m.dimension) };
+  });
+  return {
+    ...model,
+    measures,
+    streams: model.streams.map((s): ReadableStream => ({ ...s, [DIMENSIONS]: dimByKey, ...(added.has(s.key) ? { [COUNTED]: [...added.get(s.key)!] } : {}) })),
+  };
 }
 
 /** The alias a filtered stream's rows carry, which also marks in a statement that the filter was applied. */
@@ -650,11 +709,13 @@ function rowsOf(stream: ReadableStream): string {
 
 /**
  * What a statement reads a stream's rows from: its table, or with a `where` only the rows that pass, as a view's
- * dimension filter keeps them. Every read of a stream goes through here, so none can skip the filter. A
+ * dimension filter keeps them. A dimension it counts through another adds that code to each row. Every read
+ * of a stream goes through here, so none can skip the filter. A
  * dimension the filter names that the table does not hold refuses, so a rollup that dropped it is never read.
  */
 function sourceOf(stream: ReadableStream): string {
-  if (!stream.where) return stream.history ? `${rowsOf(stream)} AS ${q(`h__${stream.key}`)}` : q(stream.table);
+  const counted = stream[COUNTED] ?? [];
+  if (!stream.where && counted.length === 0) return stream.history ? `${rowsOf(stream)} AS ${q(`h__${stream.key}`)}` : q(stream.table);
   const dims = stream[DIMENSIONS] ?? fail('unknown_dimension', `stream "${stream.key}" was read without its model`);
   const row = q('__w');
   const joins = new Map<string, string>();
@@ -664,7 +725,7 @@ function sourceOf(stream: ReadableStream): string {
     const direct = stream.dimension_keys[key];
     if (direct !== undefined) return `${row}.${q(direct)}`;
     const dim = dimension(key);
-    if (!dim.via) fail('dimension_not_on_stream', `stream "${stream.key}" has no "${key}" for its filter`);
+    if (!dim.via) fail('dimension_not_on_stream', `stream "${stream.key}" has no "${key}" for its filter or a count`);
     const parent = dimension(dim.via.dimension);
     return `${joined(parent, codeOf(parent.key, depth + 1))}.${q(dim.via.column)}`;
   };
@@ -682,8 +743,10 @@ function sourceOf(stream: ReadableStream): string {
     if (column === undefined) fail('unknown_property', `"${dim.key}" has no property "${String(property)}"`);
     return `${joined(dim, code)}.${q(column)}`;
   };
-  const cond = streamFilterSql(stream.where, (rule) => dimensionRuleSql(rule, resolve));
-  return `(${[`SELECT ${row}.* FROM ${rowsOf(stream)} AS ${row}`, ...joins.values(), `WHERE ${cond}`].join(' ')}) AS ${filteredAlias(stream)}`;
+  const cond = stream.where ? streamFilterSql(stream.where, (rule) => dimensionRuleSql(rule, resolve)) : null;
+  const also = counted.map((key) => `, ${codeOf(key)} AS ${q(countedColumn(key))}`).join('');
+  const read = [`SELECT ${row}.*${also} FROM ${rowsOf(stream)} AS ${row}`, ...joins.values(), ...(cond === null ? [] : [`WHERE ${cond}`])].join(' ');
+  return `(${read}) AS ${cond === null ? q(`c__${stream.key}`) : filteredAlias(stream)}`;
 }
 
 /** What every mode needs from a view: its stream, dimensions resolved to SQL, and its filters. */
@@ -694,6 +757,8 @@ interface Scope {
   joins: Map<string, string>;
   dimension: (key: string) => ModelDimension;
   propertyOf: (dimKey: string, property: string) => string;
+  /** True for a dimension this stream has no way to, which it then reads as blank. Never on the view's own stream. */
+  lacks: (dimKey: string) => boolean;
   groupDim: ModelDimension;
   codeExpr: string;
   /** Conditions on fact rows: the drill path, dimension filters and the keyword. */
@@ -725,7 +790,7 @@ interface MemberList {
 }
 
 /** `terms`, when given, holds the view's long pattern lists, shared by the scopes of every stream it reads. */
-function scopeOf(model: ReportingModel, view: ViewState, ctx: CompileContext, withMembers = false, splitFocus = false, terms?: TermLists): Scope {
+function scopeOf(model: ReportingModel, view: ViewState, ctx: CompileContext, withMembers = false, splitFocus = false, terms?: TermLists, beside = false): Scope {
   const stream: ModelStream = model.streams.find((s) => s.key === view.stream) ?? fail('unknown_stream', `no stream "${String(view.stream)}"`);
   const dimByKey = new Map(model.dimensions.map((d) => [d.key, d]));
   const measureByKey = new Map(model.measures.map((m) => [m.key, m]));
@@ -740,9 +805,22 @@ function scopeOf(model: ReportingModel, view: ViewState, ctx: CompileContext, wi
     if (!into.has(a)) into.set(a, `LEFT JOIN ${q(dim.table)} AS ${a} ON ${a}.${q(dim.code)} = ${codeExpr}`);
     return a;
   };
+  // A stream beside the view's own may read a dimension it has no way to as blank, when the view asks for that.
+  const blanks = beside && view.options?.blank_missing_dimensions === true;
+  const lacks = (key: string, depth = 0): boolean => {
+    if (!blanks || depth > 20 || stream.dimension_keys[key] !== undefined) return false;
+    const via = dimension(key).via;
+    return via === undefined || lacks(via.dimension, depth + 1);
+  };
+  /** A blank of its own for each dimension, so grouping by one is not grouping by another. */
+  const blankOf = (key: string): string => {
+    (ctx as InnerContext)[MISSING]?.set(`${stream.key}.${key}`, { stream: stream.key, dimension: key });
+    return `NULLIF('${dimension(key).key}', '${dimension(key).key}')`;
+  };
   const codeOf = (key: string, depth = 0, into = joins, on = stream): string => {
     if (depth > 20) fail('unknown_dimension', `the via chain of "${key}" does not end`);
     const dim = dimension(key);
+    if (into === joins && on === stream && lacks(key)) return blankOf(key);
     const direct = on.dimension_keys[key];
     if (direct !== undefined) return `${FACT}.${q(direct)}`;
     if (!dim.via) fail('dimension_not_on_stream', `stream "${on.key}" has no "${key}"`);
@@ -758,6 +836,7 @@ function scopeOf(model: ReportingModel, view: ViewState, ctx: CompileContext, wi
     if (property === 'code') return code;
     const dim = dimension(dimKey);
     const column = columnOf(dim, property);
+    if (lacks(dimKey)) return code;
     return `${join(dim, code)}.${q(column)}`;
   };
 
@@ -1006,7 +1085,7 @@ function scopeOf(model: ReportingModel, view: ViewState, ctx: CompileContext, wi
     conds: mb.conds,
     property: (property) => mb.propertyHere(groupDim.key, property),
   };
-  return { stream, measureByKey, joins, dimension, propertyOf, groupDim, codeExpr, where, dimensionRule: dimensionLeaf, having, filterMeasures, members, focus };
+  return { stream, measureByKey, joins, dimension, propertyOf, lacks, groupDim, codeExpr, where, dimensionRule: dimensionLeaf, having, filterMeasures, members, focus };
 }
 
 function shownMeasures(view: ViewState, measureByKey: Map<string, ModelMeasure>): ModelMeasure[] {
@@ -1366,7 +1445,7 @@ interface Nest {
  * the rows, so a level's row is the subtotal of the rows beneath it, with formulas worked out from
  * its own sums. `__level` is 1 on the outermost level's rows, one more on each level below, and 0 on the total row.
  */
-function nestOf(view: ViewState, scope: Pick<Scope, 'dimension' | 'propertyOf' | 'codeExpr'>): Nest | null {
+function nestOf(view: ViewState, scope: Pick<Scope, 'dimension' | 'propertyOf' | 'codeExpr' | 'lacks'>): Nest | null {
   if (view.levels === undefined) return null;
   const keys: unknown = view.levels;
   if (!Array.isArray(keys) || keys.length === 0 || keys.length > MAX_LEVELS) fail('bad_levels', `levels lists from 1 to ${MAX_LEVELS} dimensions`);
@@ -1380,11 +1459,13 @@ function nestOf(view: ViewState, scope: Pick<Scope, 'dimension' | 'propertyOf' |
     if (code === scope.codeExpr || codes.includes(code)) fail('bad_levels', `"${key}" is the row dimension, or is listed twice`);
     codes.push(code);
     const level = i + 1;
-    select.push(`${code} AS ${q(`lv${level}`)}`);
+    // A level the stream lacks is left out of what it selects, so the fold leaves it blank.
+    const missing = scope.lacks(dim.key);
+    if (!missing) select.push(`${code} AS ${q(`lv${level}`)}`);
     columns.push({ name: `lv${level}`, kind: 'level', label: dim.label, dimension: dim.key, level });
     if (dim.table && dim.code && dim.name) {
       // Blank on the rows of a level above this one, where this dimension is grouped away.
-      select.push(`CASE WHEN GROUPING(${code}) = 0 THEN any_value(${scope.propertyOf(dim.key, 'name')}) END AS ${q(`lvn${level}`)}`);
+      if (!missing) select.push(`CASE WHEN GROUPING(${code}) = 0 THEN any_value(${scope.propertyOf(dim.key, 'name')}) END AS ${q(`lvn${level}`)}`);
       columns.push({ name: `lvn${level}`, kind: 'level', label: `${dim.label} Name`, dimension: dim.key, level, property: 'name' });
     }
   });
@@ -1716,7 +1797,7 @@ function compileCustom(model: ReportingModel, view: ViewState, ctx: CompileConte
   const readsOf = (key: string): { scope: Scope; reads: MeasureSource; windows: Set<number> } => {
     let found = reading.get(key);
     if (!found) {
-      const other = scopeOf(model, { ...view, stream: key }, ctx, false, false, terms);
+      const other = scopeOf(model, { ...view, stream: key }, ctx, false, false, terms, true);
       found = { scope: other, reads: { ...reads, stream: other.stream, parsed: new Map(), uses: new Set() }, windows: new Set() };
       reading.set(key, found);
     }
@@ -1861,8 +1942,9 @@ function compileCustom(model: ReportingModel, view: ViewState, ctx: CompileConte
     const grouped = `GROUPING(${s.codeExpr})`;
     // The levels as this stream reaches them; a level it lacks refuses here, by name.
     const levels = nest ? nestOf(view, s) : null;
-    const parts = [...(levels?.select ?? []), `${s.codeExpr} AS "code"`];
-    shownProperties(view).forEach((property) => {
+    const blank = s.lacks(groupDim.key);
+    const parts = [...(levels?.select ?? []), ...(blank ? [] : [`${s.codeExpr} AS "code"`])];
+    if (!blank) shownProperties(view).forEach((property) => {
       const expr = `any_value(${s.propertyOf(groupDim.key, property)})`;
       parts.push(`${totalRow || levels ? `CASE WHEN ${grouped} = 0 THEN ${expr} END` : expr} AS ${q(`prop__${property}`)}`);
     });
@@ -1880,7 +1962,7 @@ function compileCustom(model: ReportingModel, view: ViewState, ctx: CompileConte
         ? withLatestDayOfEach(sourceOf(s.stream), sDate, `, ${sFlags}`, sAny, mine.map((n) => ({ where: sIn(windows[n - 1] as PeriodWindow), flag: `__l${n}` })))
         : `(SELECT *, ${sFlags} FROM ${sourceOf(s.stream)} WHERE ${sAny}) AS ${FACT}`;
     const groupBy = levels ? levels.groupBy(totalRow) : totalRow ? `GROUP BY GROUPING SETS ((${s.codeExpr}), ())` : `GROUP BY ${s.codeExpr}`;
-    return { select: parts, from, joins: [...s.joins.values()], where: s.where, groupBy };
+    return { select: parts, from, joins: [...s.joins.values()], where: s.where, groupBy: placedOnly(groupBy, s, [...(view.levels ?? []), groupDim.key]) };
   });
   const anyOf = (name: string): string => `any_value(${q(name)}) AS ${q(name)}`;
   const fold = [
@@ -2017,6 +2099,15 @@ interface StreamStage {
   joins: string[];
   where: string[];
   groupBy: string;
+}
+
+/**
+ * A stage's grouping, without the rows grouped by a dimension its stream lacks: those would be one row holding
+ * everything, on a member that is not there. The rows that group such a dimension away, a total among them, stay.
+ */
+function placedOnly(groupBy: string, scope: Scope, by: string[]): string {
+  const lacked = by.filter((key) => scope.lacks(key));
+  return lacked.length === 0 ? groupBy : `${groupBy} HAVING ${lacked.map((key) => `GROUPING(${scope.propertyOf(key, 'code')}) = 1`).join(' AND ')}`;
 }
 
 /**
@@ -2229,15 +2320,16 @@ function compileStreams(model: ReportingModel, view: ViewState, ctx: CompileCont
   // One stage per stream: the view's own first, then the others its measures read, in the model's order.
   const streamKeys = [lead.stream.key, ...model.streams.map((s) => s.key).filter((key) => key !== lead.stream.key && needed.has(key))];
   const stages = streamKeys.map((key, i): StreamStage => {
-    // A stream that lacks a dimension the view uses refuses here, by name.
-    const scope = i === 0 ? lead : scopeOf(model, { ...view, stream: key }, ctx, false, false, terms);
+    // A stream that lacks a dimension the view uses refuses here, by name, unless the view reads it as blank.
+    const scope = i === 0 ? lead : scopeOf(model, { ...view, stream: key }, ctx, false, false, terms, true);
     const { stream, codeExpr } = scope;
     const mine = needed.get(key) ?? [];
     const grouping = `GROUPING(${codeExpr})`;
     // The levels as this stream reaches them; a level it lacks refuses here, by name.
     const levels = nest ? nestOf(view, scope) : null;
-    const part: string[] = [...(levels?.select ?? []), `${codeExpr} AS "code"`];
-    properties.forEach((property) => {
+    const blank = scope.lacks(groupDim.key);
+    const part: string[] = [...(levels?.select ?? []), ...(blank ? [] : [`${codeExpr} AS "code"`])];
+    if (!blank) properties.forEach((property) => {
       const expr = `any_value(${scope.propertyOf(groupDim.key, property)})`;
       part.push(`${totalRow || levels ? `CASE WHEN ${grouping} = 0 THEN ${expr} END` : expr} AS ${q(`prop__${property}`)}`);
     });
@@ -2250,7 +2342,10 @@ function compileStreams(model: ReportingModel, view: ViewState, ctx: CompileCont
       from: factAcross(stream, range, buckets, two ? two.comparison : null, mine.some(({ measure }) => measure.snapshot), earlierBuckets),
       joins: [...scope.joins.values()],
       where: scope.where,
-      groupBy: levels ? levels.groupBy(totalRow) : totalRow ? `GROUP BY GROUPING SETS ((${codeExpr}), ())` : `GROUP BY ${codeExpr}`,
+      groupBy: placedOnly(
+        levels ? levels.groupBy(totalRow) : totalRow ? `GROUP BY GROUPING SETS ((${codeExpr}), ())` : `GROUP BY ${codeExpr}`,
+        scope, [...(view.levels ?? []), groupDim.key],
+      ),
     };
   });
 
@@ -2440,17 +2535,19 @@ function compileMatrix(model: ReportingModel, view: ViewState, ctx: CompileConte
   const streamKeys = folded ? [stream.key, ...model.streams.map((s) => s.key).filter((key) => key !== stream.key && folded.needed.has(key))] : [];
   const stages = streamKeys.map((key, i): StreamStage => {
     // A stream that lacks either dimension refuses here, by name.
-    const own = i === 0 ? scope : scopeOf(model, { ...view, stream: key }, ctx, false, false, terms);
+    const own = i === 0 ? scope : scopeOf(model, { ...view, stream: key }, ctx, false, false, terms, true);
     const row = own.codeExpr;
     // By period, every stream numbers its own rows by its own date column.
     const col = byPeriod ? `${FACT}."__b"` : own.propertyOf(own.dimension(acrossColumn.dimension ?? '').key, 'code');
     const mine = folded?.needed.get(key) ?? [];
-    const part: string[] = [`${row} AS "code"`];
-    properties.forEach((property) => {
+    const blank = own.lacks(groupDim.key);
+    const blankColumn = acrossColumn.dimension !== undefined && own.lacks(acrossColumn.dimension);
+    const part: string[] = blank ? [] : [`${row} AS "code"`];
+    if (!blank) properties.forEach((property) => {
       part.push(`CASE WHEN GROUPING(${row}) = 0 THEN any_value(${own.propertyOf(groupDim.key, property)}) END AS ${q(`prop__${property}`)}`);
     });
-    part.push(`${col} AS "across"`);
-    if (acrossName && acrossColumn.dimension !== undefined) {
+    if (!blankColumn) part.push(`${col} AS "across"`);
+    if (!blankColumn && acrossName && acrossColumn.dimension !== undefined) {
       part.push(`CASE WHEN GROUPING(${col}) = 0 THEN any_value(${own.propertyOf(acrossColumn.dimension, 'name')}) END AS "across__name"`);
     }
     mine.forEach(({ measure, part: over }) => part.push(streamSum(measure, over)));
@@ -2460,7 +2557,7 @@ function compileMatrix(model: ReportingModel, view: ViewState, ctx: CompileConte
       from: factAcross(own.stream, range, buckets, null, mine.some(({ measure }) => measure.snapshot)),
       joins: [...own.joins.values()],
       where: own.where,
-      groupBy: sets(row, col),
+      groupBy: placedOnly(sets(row, col), own, [groupDim.key, ...(acrossColumn.dimension !== undefined ? [acrossColumn.dimension] : [])]),
     };
   });
 

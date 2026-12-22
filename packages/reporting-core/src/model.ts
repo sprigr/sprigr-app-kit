@@ -103,6 +103,11 @@ export interface ModelBaseMeasure {
   column?: string;
   /** A second column of the same row: the measure reads `column` times this one, row by row (units times a unit cost). */
   times?: string;
+  /**
+   * `count_distinct` only, in place of `column`: how many different members of this dimension the rows hold. The
+   * stream may reach it only through another dimension, such as suppliers through the product on a sales line.
+   */
+  dimension?: string;
   stream: string;
   format: MeasureFormat;
   /** A level, not a flow (stock on hand): the latest value in a period, never a sum over time. */
@@ -133,7 +138,7 @@ export const MODEL_PROBLEMS = [
   'duplicate_key', 'unknown_stream', 'unknown_dimension', 'dimension_table_incomplete', 'via_parent_has_no_table',
   'dimension_cycle', 'measure_shape', 'unknown_agg', 'unknown_format', 'formula_invalid', 'formula_unknown_measure',
   'formula_cycle', 'bad_fiscal_month', 'bad_week_start', 'bad_date', 'period_range_inverted',
-  'rollup_dimension_not_on_stream', 'rollup_measure_unknown', 'rollup_measure_not_additive',
+  'measure_dimension_not_on_stream', 'rollup_dimension_not_on_stream', 'rollup_measure_unknown', 'rollup_measure_not_additive',
   'reserved_table_name', 'reserved_name', 'stream_filter_invalid', 'stream_filter_not_on_stream',
   'history_invalid', 'history_dimension_not_on_stream', 'history_on_flow_stream', 'label_too_long',
 ] as const;
@@ -409,7 +414,14 @@ export function validateModel(input: unknown): ModelValidation {
     const stream = raw.stream === undefined ? defaultStream : raw.stream;
     if (typeof stream !== 'string' || !streamKeys.has(stream)) { bad('unknown_stream', `${path}.stream`, `no stream "${String(stream)}"`); return; }
     const measure: ModelBaseMeasure = { key: k, label: label(raw.label, k, path), agg, stream, format, snapshot: raw.snapshot === true };
-    if (raw.column !== undefined || agg !== 'count') {
+    if (raw.dimension !== undefined) {
+      if (agg !== 'count_distinct' || raw.column !== undefined) { bad('measure_shape', `${path}.dimension`, 'only a count_distinct counts a dimension, and it takes no column beside it'); return; }
+      const counted = dimensions.find((d) => d.key === raw.dimension);
+      if (!counted) { bad('unknown_dimension', `${path}.dimension`, `no dimension "${String(raw.dimension)}"`); return; }
+      const on = streams.find((s) => s.key === stream);
+      if (on && !wayTo(dimensions, on, counted.key)) { bad('measure_dimension_not_on_stream', `${path}.dimension`, `the stream has no way to "${counted.key}"`); return; }
+      measure.dimension = counted.key;
+    } else if (raw.column !== undefined || agg !== 'count') {
       const column = ident(raw.column, `${path}.column`);
       if (column === null) return;
       measure.column = column;
@@ -505,6 +517,20 @@ export function validateModel(input: unknown): ModelValidation {
 }
 
 /**
+ * How a stream reaches a dimension: every table and column it reads on the way to the dimension's code, or null
+ * when neither the stream nor a dimension it reaches holds it.
+ */
+function wayTo(dimensions: readonly ModelDimension[], stream: ModelStream, key: string, depth = 0): Array<{ table: string; column: string }> | null {
+  if (has(stream.dimension_keys, key)) return [{ table: stream.table, column: stream.dimension_keys[key]! }];
+  const via = dimensions.find((d) => d.key === key)?.via;
+  if (!via || depth > 20) return null;
+  const parent = dimensions.find((d) => d.key === via.dimension);
+  const before = wayTo(dimensions, stream, via.dimension, depth + 1);
+  if (!before || !parent?.table || !parent.code) return null;
+  return [...before, { table: parent.table, column: parent.code }, { table: parent.table, column: via.column }];
+}
+
+/**
  * Which measures a role can use, given the tables and columns its build holds.
  * A measure built on a column the role lacks is hidden, not shown as zero.
  */
@@ -525,7 +551,8 @@ export function measureAvailability(model: ReportingModel, schema: Record<string
         const stream = streamByKey.get(m.stream);
         const cols = stream ? columns.get(stream.table.toLowerCase()) : undefined;
         result = !!stream && !!cols && cols.has(stream.date.toLowerCase()) && (m.column === undefined || cols.has(m.column.toLowerCase()))
-          && (m.times === undefined || cols.has(m.times.toLowerCase()));
+          && (m.times === undefined || cols.has(m.times.toLowerCase()))
+          && (m.dimension === undefined || (wayTo(model.dimensions, stream, m.dimension)?.every((step) => columns.get(step.table.toLowerCase())?.has(step.column.toLowerCase())) ?? false));
       }
     }
     memo.set(k, result);
