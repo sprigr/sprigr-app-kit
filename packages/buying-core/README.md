@@ -11,7 +11,7 @@ Pure buying maths for inventory apps. No I/O, no platform calls: every function 
 - `newsvendor`: one-shot seasonal quantity.
 - `po-scoring`: purchase-order grades and supplier scorecards.
 - `performance`: proven, promising, underperforming and run-down tiers from sales, and from ad spend when supplied.
-- `lead-time`: realised lead time per supplier from order lines and receipts.
+- `lead-time`: realised lead time per supplier from order lines and receipts, and the expected arrival of an open order line.
 
 ## Breaking changes in 0.2.0
 
@@ -51,6 +51,16 @@ Every tuning number is an option with its default in the doc comment of the fiel
 - Only lines ordered in the `lead_time_window_months` (default 12) before `asOf` count.
 - The median and 90th percentile are nearest rank. Below `lead_time_min_receipts` (default 20) counted lines, a supplier gets its count and null for both figures, never an estimate.
 - `po_ref` is compared as given: making the order and receipt sides agree (leading zeros, for example) is the caller's job. A line with no `supplier_ref` is not counted.
+
+## Expected arrival of an open order line
+
+`expectedInbound(line, leadTimeDays, asOf)` returns `{ expected_arrival, arrival_basis, overdue, inbound_qty }` for one open purchase order line.
+
+- `expected_arrival` is a UTC day, `YYYY-MM-DD`: `eta_latest`, else `eta_original`, taking only an ETA strictly after `ordered_on` (UTC days); an unparseable ETA counts as none. Otherwise it is `ordered_on` plus `leadTimeDays`. `arrival_basis` says which rule was used (`eta_latest`, `eta_original` or `lead_time`).
+- `overdue` is true when the expected arrival is before the `asOf` day. An overdue line is still inbound, so it can be chased.
+- `inbound_qty` is `qty_ordered` minus `qty_received`, never below 0. A missing or non-finite quantity counts as 0.
+- The caller resolves the lead time and decides which lines are open; the function does not filter.
+- An unparseable `ordered_on` or `asOf`, or a needed lead time that is not a finite number of days from 0 up, throws a `RangeError` naming the field and value. It never invents a date.
 
 ## Things to know
 

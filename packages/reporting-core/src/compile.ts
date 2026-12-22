@@ -311,8 +311,16 @@ function stringList(values: unknown, what: string): string[] {
   });
 }
 
+/** A view comes from a caller, so a wrong shape is a refusal naming the field, never a TypeError (#341). */
+function checkViewShape(view: unknown): void {
+  if (typeof view !== 'object' || view === null || Array.isArray(view)) fail('bad_view', 'the view must be an object');
+  const period = (view as { period?: unknown }).period;
+  if (typeof period !== 'object' || period === null || Array.isArray(period)) fail('bad_view', 'the view needs a period, given as an object');
+}
+
 export function compileView(model: ReportingModel, view: ViewState, ctx: CompileContext): CompiledView | Refusal {
   try {
+    checkViewShape(view);
     const full = withStreamDimensions(withCalculations(model, view));
     const compiled = compileMode(full, view, ctx);
     const out = { ...compiled, columns: shownColumns(view, compiled.columns) };
