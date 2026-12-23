@@ -261,7 +261,7 @@ describe('compileView refusals', () => {
     [{ filters: { op: 'and', rules: [{ measure: 'nope', cmp: '<', value: 1 }] } }, 'unknown_measure'],
     [{ filters: { op: 'and', rules: [{ measure: 'ordered', cmp: '<', value: 1 }] } }, 'dimension_not_on_stream'],
     [{ filters: { op: 'and', rules: [{ op: 'and', rules: [{ op: 'and', rules: [{ op: 'and', rules: [{ op: 'and', rules: [{ dimension: 'branch', cmp: 'in', values: ['1'] }] }] }] }] }] } }, 'filter_too_deep'],
-    [{ mode: 'transaction', options: { total_row: true } }, 'option_unsupported'],
+    [{ mode: 'transaction', options: { average_row: true } }, 'option_unsupported'],
     [{ mode: 'transaction', columns: ['nope'] }, 'unknown_column'],
     [{ mode: 'transaction', sort: { by: 'code', dir: 'asc' } }, 'bad_sort'],
     [{ mode: 'transaction', filters: { op: 'and', rules: [{ measure: 'sales', cmp: '<', value: 1 }] } }, 'measure_filter_unsupported'],
