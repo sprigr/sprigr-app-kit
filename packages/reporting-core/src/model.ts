@@ -93,6 +93,8 @@ export interface ModelDimension {
   properties: ModelProperty[];
   /** This dimension is an attribute of another: that dimension's table holds this one's code in `column`. */
   via?: { dimension: string; column: string };
+  /** The heading a host lists this dimension under. The compiler does not read it. */
+  group?: string;
 }
 
 export interface ModelBaseMeasure {
@@ -145,6 +147,8 @@ export const MODEL_PROBLEMS = [
 ] as const;
 /** The longest label a model holds, counted after trimming. A longer one is a problem, never cut (#340). */
 export const MAX_LABEL_LENGTH = 120;
+/** The longest `group` of a dimension, counted and refused the same way (#429). */
+export const MAX_GROUP_LENGTH = 80;
 export type ModelProblemReason = (typeof MODEL_PROBLEMS)[number];
 
 export interface ModelProblem { reason: ModelProblemReason; path: string; detail: string }
@@ -252,6 +256,13 @@ export function validateModel(input: unknown): ModelValidation {
         const column = ident(raw.via.column, `${path}.via.column`);
         if (parent !== null && column !== null) dim.via = { dimension: parent, column };
       }
+    }
+    if (typeof raw.group === 'string') {
+      const group = raw.group.trim();
+      if (group.length > MAX_GROUP_LENGTH) bad('label_too_long', `${path}.group`, `a group is at most ${MAX_GROUP_LENGTH} characters and this one is ${group.length}`);
+      if (group !== '') dim.group = group;
+    } else if (raw.group !== undefined && raw.group !== null) {
+      bad('wrong_type', `${path}.group`, 'a group must be text');
     }
     dimensions.push(dim);
   });
@@ -571,4 +582,25 @@ export function measureAvailability(model: ReportingModel, schema: Record<string
     return result;
   };
   return Object.fromEntries(model.measures.map((m) => [m.key, available(m.key, 0)]));
+}
+
+/** What one stream can answer on its own: keys only, in the model's order. */
+export interface StreamCatalogue { measures: string[]; dimensions: string[] }
+
+/**
+ * By stream key, the measures and dimensions a view of that stream alone can take: the stream's own measures and
+ * the formulas that read no other stream, and the dimensions it holds or reaches through `via`. It takes a checked
+ * model and knows nothing of roles; `measureAvailability` cuts the measures by those.
+ */
+export function streamCatalogue(model: ReportingModel): Record<string, StreamCatalogue> {
+  const measureByKey = new Map(model.measures.map((m) => [m.key, m]));
+  const readsOnly = (stream: string, key: string): boolean => {
+    const m = measureByKey.get(key);
+    if (!m) return false;
+    return isFormulaMeasure(m) ? formulaRefs(parseFormula(m.formula)).every((ref) => readsOnly(stream, ref)) : m.stream === stream;
+  };
+  return Object.fromEntries(model.streams.map((stream) => [stream.key, {
+    measures: model.measures.filter((m) => readsOnly(stream.key, m.key)).map((m) => m.key),
+    dimensions: model.dimensions.filter((d) => wayTo(model.dimensions, stream, d.key) !== null).map((d) => d.key),
+  }]));
 }
