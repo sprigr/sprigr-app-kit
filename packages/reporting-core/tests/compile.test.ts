@@ -399,6 +399,21 @@ describe('compileView, variance mode', () => {
     expect(compiled({ ...view, period: { custom: { from, to } }, compare: { years_back } }).comparison).toEqual(comparison);
   });
 
+  it.each([
+    ['2024-02-01', '2024-02-28', 2, { from: '2022-02-01', to: '2022-03-01' }],
+    ['2024-02-28', '2024-02-28', 2, { from: '2022-02-28', to: '2022-03-01' }],
+    ['2024-02-28', '2024-02-28', 1, { from: '2023-02-28', to: '2023-03-01' }],
+    ['2024-02-01', '2024-02-28', 4, { from: '2020-02-01', to: '2020-02-29' }],
+    ['2024-02-29', '2024-02-29', 2, { from: '2022-02-28', to: '2022-03-01' }],
+    ['2026-02-01', '2026-02-28', 2, { from: '2024-02-01', to: '2024-03-01' }],
+  ])('%s to %s keeps its 28 February %d years earlier (#427)', (from, to, years_back, comparison) => {
+    expect(compiled({ ...view, period: { custom: { from, to } }, compare: { years_back } }).comparison).toEqual(comparison);
+  });
+
+  it('the previous year of 28 February in a leap year is 28 February (#427)', () => {
+    expect(compiled({ ...view, period: { custom: { from: '2024-02-28', to: '2024-02-28' } }, compare: 'previous_year' }).comparison).toEqual({ from: '2023-02-28', to: '2023-03-01' });
+  });
+
   it('one year back is previous_year, label and all (#427)', () => {
     const one = compiled({ ...view, compare: { years_back: 1 } });
     const named = compiled({ ...view, compare: 'previous_year' });
