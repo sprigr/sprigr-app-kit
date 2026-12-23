@@ -289,6 +289,8 @@ export function resolvePeriod(spec: PeriodSpec, cal: PeriodCalendar, today: stri
   need(today);
   checkCalendar(cal);
   let window: PeriodWindow;
+  // A column or a rule brings a period of its own, which the view's shape check does not reach.
+  if (typeof spec !== 'object' || spec === null) throw new ReportingError('bad_view', 'a period must be an object');
   if ('preset' in spec) {
     if (!(PERIOD_PRESETS as readonly string[]).includes(spec.preset)) throw new ReportingError('unknown_period', `"${String(spec.preset)}" is not a preset`);
     window = presetWindow(spec.preset, cal, today);

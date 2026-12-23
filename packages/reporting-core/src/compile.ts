@@ -333,6 +333,18 @@ function checkViewShape(view: unknown): void {
   if (typeof view !== 'object' || view === null || Array.isArray(view)) fail('bad_view', 'the view must be an object');
   const period = (view as { period?: unknown }).period;
   if (typeof period !== 'object' || period === null || Array.isArray(period)) fail('bad_view', 'the view needs a period, given as an object');
+  for (const field of ['path', 'properties'] as const) {
+    const value = (view as Record<string, unknown>)[field];
+    if (value !== undefined && value !== null && !Array.isArray(value)) fail('bad_view', `${field} must be a list`);
+  }
+  const checkRules = (group: unknown, at: string): void => {
+    if (!isGroup(group) || !Array.isArray(group.rules)) return;
+    (group.rules as unknown[]).forEach((rule, i) => {
+      if (typeof rule !== 'object' || rule === null) fail('bad_view', `${at}.rules[${i}] must be a rule or a group of rules`);
+      checkRules(rule, `${at}.rules[${i}]`);
+    });
+  };
+  checkRules((view as { filters?: unknown }).filters, 'filters');
 }
 
 export function compileView(model: ReportingModel, view: ViewState, ctx: CompileContext): CompiledView | Refusal {
@@ -930,6 +942,7 @@ function scopeOf(model: ReportingModel, view: ViewState, ctx: CompileContext, wi
   // `before`: the rules listed above it in a filter that goes in order, whose rows are the only ones read.
   const memberSide = (rule: { dimension: string }, key: string, window: PeriodWindow, where?: ViewDimensionRule, before: FilterRules = []) => {
     if (typeof key !== 'string' || !measureByKey.has(key)) fail('unknown_measure', `no measure "${String(key)}"`);
+    if (where === null) fail('bad_view', 'the where of a member rule must be a rule');
     const on = model.streams.find((s) => s.key === memberRuleStream(model, key, stream.key)) ?? stream;
     const own = new Map<string, string>();
     const member = codeOf(rule.dimension, 0, own, on);
