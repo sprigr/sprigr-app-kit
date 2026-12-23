@@ -280,8 +280,8 @@ const packageJson = {
   },
   dependencies: {
     ...Object.fromEntries(KIT_DEPS.map((p) => [`@sprigr/apps-${p}`, KIT_DEP_VERSIONS[p]])),
-    "@opennextjs/cloudflare": "1.20.2",
-    next: "15.5.28",
+    "@opennextjs/cloudflare": "1.20.13",
+    next: "15.5.31",
     react: "19.0.0",
     "react-dom": "19.0.0",
   },
@@ -293,7 +293,7 @@ const packageJson = {
     // `sprigr app dev` bundles handler modules with esbuild resolved from
     // the app's node_modules; without this pin the harness exits before
     // binding its port.
-    esbuild: "^0.24.0",
+    esbuild: "^0.28.2",
     typescript: "^5.6.0",
     vitest: "^2.0.0",
     // The fulfilment-hub conformance harness: drives every op of the
@@ -309,7 +309,7 @@ const packageJson = {
     // resolved to wrangler 4.86.0 (workers-types peer ^4, conflicting with
     // the ^5 above) on older builders. Keep the wrangler major-pairing rule:
     // wrangler <=4.107.1 peers workers-types ^4; >=4.108.0 peers ^5.
-    wrangler: "^4.110.0",
+    wrangler: "^4.154.0",
   },
 };
 
