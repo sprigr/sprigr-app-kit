@@ -203,6 +203,8 @@ Typical candidates: `*_or_create_*` composites, `sync_*`, `reconcile_*`, and any
 
 In TypeScript the field is on `ManifestToolLike` in `@sprigr/apps-app-sdk`, typed `AppToolEffectsDeclaration`.
 
+A tool that writes to another system needs more than the tier: when to ask a person first, how to stop a retry writing twice, and what to answer when a write failed or may have landed. All of that is in [write-protection](write-protection.md); read it before you write the handler.
+
 ### Telling agents which of your tools to use (`metadata.agent_routing`)
 
 **`metadata.agent_routing`** (optional string). One plain sentence telling agents which of THIS app's tools answer which requests. At most 300 characters after trimming; blank counts as absent. It is shown under your app's namespace in the code_mode tool catalog of every agent in every company that installs the app, as `Routing (from the app): <text>`, so agents pick your tools over generic platform tools before they ever call `tools.describe`.
@@ -458,6 +460,26 @@ Subscribe via `events.subscribes[]` (self-subscription is allowed - the event yo
 
 Finalization is transition-guarded, so each terminal event fires exactly once (no double delivery on retry/replay).
 
+### Event handlers: the 25 s limit and opt-in redelivery
+
+An event handler (any `events.subscribes[]` `handler_tool`, lifecycle or app-emitted) must answer within **25 s**. A handler that runs past it is recorded as `dispatch_timeout` and, by default, never sees that event again. Make the handler fast first: do the minimum, and hand long work to a durable job.
+
+If a handler cannot always fit, opt that subscription into one redelivery path with `idempotent_on`:
+
+```jsonc
+"events": {
+  "subscribes": [
+    { "event": "acme.order.created", "handler_tool": "on_order_created", "idempotent_on": "event_id" }
+  ]
+}
+```
+
+A timed-out delivery is then re-sent after about 60 s, and once more after 120 s if that also fails (at most two redeliveries). The handler gets the same `args.eventId` and `args.payload` each time.
+
+**Key the work itself on the event id, not a "seen" flag.** The cut-off attempt may have stopped part-way or never started the work, so a handler that records "seen" and returns early on the redelivery loses the work. Write the result with the event id as its key (`INSERT ... ON CONFLICT(event_id) DO NOTHING`), pass the event id as the idempotency key to an outside API, or use a claim row you mark `done` only after the work, skipping when it is done. Declaring `idempotent_on` without once-only work double-applies on redelivery.
+
+The platform guide `guide-marketplace-event-timeout-redelivery` (agent docs) has the same rules plus the audit rows to look for.
+
 ### The scoped store - `env.SPRIGR.store`
 
 A small key/value store for state that outlives a single run. Values are strings (`JSON.stringify` objects yourself), ≤ **128KB**, with an optional TTL.
@@ -580,6 +602,7 @@ Plus a companion `@sprigr/apps-oauth-utils` with:
 - `exchangeAuthCode` / `exchangeAndPersist` - code → tokens, persisted with the refresh token written first
 - `getValidAccessToken` / `refreshAndPersist` - race-safe refresh rotation; `ProviderConfig.timeoutMs` (0.3.0) bounds the refresh fetch on scheduled paths, but not for providers that rotate refresh tokens (see its README)
 - `OAuthError` typed errors, with a message that never carries the provider's raw response body
+- `revokeOnUninstall` (0.4.0) - revoke the provider grant in `on_uninstall`, bounded to the hook's 15 s, with `googleRevoker`, `asanaRevoker` and `formPostRevoker`
 
 Three more packages cover the rest of an OAuth app's plumbing. Every OAuth app needs the first two; reach for the third when the app has one token per user:
 - `@sprigr/apps-pending-oauth` - `makePendingOAuthStore` holds the single-use csrf state between "start connect" and the provider callback, in a per-install D1 table; `makeOAuthCompletions` records a finished connect so your callback can recognise a replayed or reopened callback and report `already_connected` instead of a red "link expired" page. `makeOAuthRefusals` and `consumeOAuthCallback` do the same for a callback that refused after the consume, so a reload repeats the refusal and its hint.
@@ -615,6 +638,8 @@ while (cursor && !budgetExhausted(deadline, 3_000)) { // 3s = the smallest usefu
 
 Full API, failure modes, and the retry caveat: [packages/fetch-budget/README.md](../packages/fetch-budget/README.md).
 
+**Testing a deadline.** Run the call with `onHeldClock` from `@sprigr/apps-test-clock` (a dev dependency). The fake clock stands still while real work such as a token decrypt runs, so a slow runner cannot fire the deadline on a healthy call: [packages/test-clock/README.md](../packages/test-clock/README.md).
+
 ## 4. The runtime env
 
 Every per-install WFP script gets these bindings stamped at upload time:
@@ -625,6 +650,7 @@ Every per-install WFP script gets these bindings stamped at upload time:
 | `KV` | KV namespace | per-install, allocated on first build | Cache / settings KV (optional, only emitted if used) |
 | `IMAGES` | Workers Images binding | platform | Image transforms |
 | `INSTALL_ID` | plain_text | the install id | OAuth state, webhook URLs, audit row stamping |
+| `SPRIGR_INSTALL_URL` | plain_text | `<portal>/dashboard/apps/installed/<INSTALL_ID>`, no trailing slash | The install's page in the Sprigr portal; the link to give a person who must fix something. Optional: absent when the uploader has no portal URL. Details in `platform-reference.md` |
 | `COMPANY_ID` | plain_text | the installing company id | Stamp on outbound requests |
 | `APP_SLUG` | plain_text | your app slug | Self-identification in logs |
 | `SPRIGR_INSTALL_TOKEN` | plain_text | HMAC, signed at upload | Bearer for `env.SPRIGR.*` calls back to platform |
@@ -781,6 +807,7 @@ Your migrations have already run when a hook fires. The build-runner applies `mi
 - **What it receives.** `{ trigger: 'uninstall', install_id, company_id }` (`:585-589`).
 - **Time limit.** 15 s, not 60 (`:633`).
 - **What gets recorded.** Nothing. It is best effort and at most once: a failed or slow handler is logged, and the uninstall goes ahead (`:564-567`).
+- **Revoke your OAuth grant here.** Deleting tokens does not end the grant at the provider. Use `revokeOnUninstall` from `@sprigr/apps-oauth-utils` (0.4.0) within the 15 s, then delete your rows ([decision 0001](decisions/0001-revoke-provider-grants-on-uninstall.md)).
 
 #### Checking whether a hook ran
 
@@ -905,6 +932,19 @@ The channel must start with your slug in snake case plus `_`. Append refuses an 
 
 **4. Connect without OAuth** (an API token or app password pasted on your page): after validating the credential, call `connectComplete(env, { viewer_token: request.headers.get('X-Sprigr-Viewer'), account, identities })` from the page's POST route, and file the connection under the returned `actor_key`. The platform takes the user only from that signed token. Check `existing_mailboxes` and ask before backfilling a mailbox another app already syncs. Call `connectDisconnect` when a connection is removed or its credential dies.
 
+## 6d. Computed figures say what they covered
+
+Any tool answer that sums, counts or averages over rows it read carries `complete: boolean` and `rows_counted: number`. Add `cap: number` when a limit applied and `error` when a read failed. A model that is handed a bare total states it as the whole answer, so the answer has to say what the total covered.
+
+```ts
+return { balance_due: 1240.5, complete: false, rows_counted: 500, cap: 500 };
+```
+
+- **A failed or cut-short read is `complete: false`, never a zero.** The simPRO customer summary is the example: a failed invoice fetch used to read as "nothing owing". Now `balance_due` is answered with `complete` and `rows_counted`, so a failed fetch says it is incomplete.
+- **A page that cannot know its total says so.** Return `isLastPage` (the Atlassian JSM request search reads it from the API) or `total: null`. Never report the page size as the total.
+- **A read that runs out of time returns a `resume` token that carries the running totals.** The next call continues from the token and the final call answers for the whole range with `complete: true`. A tool never tells the model to add partial results: the tool does the adding, because a model summing pages by hand drops one. The product-count and order-summary resume tokens in one customer-private app are the pattern: the token carries the running totals, and the final call answers for the whole range.
+- **The reader states what it was told.** An agent that gets `complete: false` (or a `cap`, a `resume` token or `total: null`) states the figure as partial, and follows the `resume` token to the end before giving a final number.
+
 ## 7. Local dev
 
 The kit's CLI dev harness (`sprigr app dev --dir apps/<slug>`, CLI >= 0.2.0, Node >= 22.5) runs your **tool handlers and the entire OAuth callback loop** against a local SQLite-backed copy of your per-install D1 - before any publish, no Sprigr account needed. What it **cannot** run is the platform host object: every `env.SPRIGR.*` method throws locally, and webhook/schedule dispatch plus the build pipeline only exist on the platform. So the final shakedown is still: publish, install, click through.
@@ -965,6 +1005,7 @@ Test plan:
 | Zero-to-published setup (account, CLI, first publish) | [docs/getting-started.md](getting-started.md) |
 | Step-by-step app walkthrough (agent-followable) | [docs/build-guide.md](build-guide.md) |
 | Capability coverage index (manifest field → sample → local/staging → exemplar) | [docs/capability-cookbook.md](capability-cookbook.md) |
+| Writes: confirmation, approval, undo, write keys and the answer to a failed or uncertain write | [docs/write-protection.md](write-protection.md) |
 | Publishing the kit packages to npm (maintainers) + why exact pins | [docs/publishing.md](publishing.md) |
 | Faceted-search catalog UI | [docs/faceted-search.md](faceted-search.md) |
 | Complete reference app (real OAuth provider) | [examples/harvest](../examples/harvest) |

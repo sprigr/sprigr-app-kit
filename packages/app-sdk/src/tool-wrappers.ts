@@ -9,7 +9,9 @@
  *   tool(fn)       actor-less handlers: schedules, webhooks, internal work.
  *   actorTool(fn)  per-actor handlers: reads the platform-stamped
  *                  `args.actor`, fails closed with 412 when it is absent, and
- *                  maps NotConnectedError to a 412 `not_connected`.
+ *                  maps NotConnectedError to a 412 `not_connected`, and a
+ *                  terminal OAuthError to a 412 `connection_lost` after
+ *                  reporting it so the platform asks a person to reconnect.
  *
  * WHY THIS IS IN THE SDK. Every app hand-rolled this wrapper, and the gorgias
  * app got it wrong in the way that matters: when the caller had no connection
@@ -27,12 +29,18 @@
  * handler to borrow one.
  */
 
-import { parseActor, type Actor } from './actor';
+import { actorKey, parseActor, type Actor } from './actor';
+import { isAppCredentialsRejectedError, isConnectionLostError, reportConnectionLost } from './connection-lost';
+import type { WfpBridgeEnv } from './wfp-bridge';
 
-/** What every wrapped handler returns. `ok:false` never throws past the wrapper. */
+/**
+ * What every wrapped handler returns. `ok:false` never throws past the wrapper.
+ * `scope: 'actor'` means only this actor reconnecting can fix it; the platform
+ * holds that actor's triggered workflows on it (sprigr-team decision 0404).
+ */
 export type ToolResult<R> =
   | { ok: true; result: R }
-  | { ok: false; error: string; hint?: string; status?: number };
+  | { ok: false; error: string; hint?: string; status?: number; scope?: 'actor' };
 
 /**
  * Throw this from a token resolver when the CALLING actor has no connection
@@ -79,6 +87,11 @@ export interface ToolWrapperOptions {
    */
   notConnectedHint?: string;
   /**
+   * Hint returned alongside `connection_lost`: the caller's grant was refused
+   * by the provider and the platform has asked them (or an admin) to reconnect.
+   */
+  connectionLostHint?: string;
+  /**
    * Hint returned alongside `no_caller_identity`.
    */
   noCallerIdentityHint?: string;
@@ -97,13 +110,26 @@ export interface ToolWrapperOptions {
 const DEFAULT_NO_CALLER_HINT =
   'The platform did not stamp caller identity on this call. Retry from an agent context.';
 
+const DEFAULT_CONNECTION_LOST_HINT =
+  'The provider no longer accepts this connection (it was revoked or expired). The platform has asked ' +
+  'the person who connected it to reconnect; retrying will not help until they do.';
+
 const DEFAULT_NOT_CONNECTED_HINT =
   'You have not connected your own account with this app yet, and this tool only ever acts as ' +
   'the person calling it. Use the app\'s connect tool to get an authorize link.';
 
+const DEFAULT_APP_CREDENTIALS_HINT =
+  "The provider refused this app's own credentials (its OAuth client ID or secret), not anyone's " +
+  'connection. Reconnecting will not help: the app operator must fix the app credentials.';
+
 function shapeError(err: unknown, opts: ToolWrapperOptions): ToolResult<never> {
   const mapped = opts.mapError?.(err);
   if (mapped) return { ok: false, ...mapped };
+  if (isAppCredentialsRejectedError(err)) {
+    const e = err as { provider?: unknown; errorCode?: unknown };
+    console.error(`[app-credentials] ${String(e.provider ?? 'provider')} refused the app's OAuth client (${String(e.errorCode)})`);
+    return { ok: false, error: 'app_credentials_rejected', hint: DEFAULT_APP_CREDENTIALS_HINT, status: 503 };
+  }
   return { ok: false, error: err instanceof Error ? err.message : String(err) };
 }
 
@@ -159,6 +185,17 @@ export function actorTool<Env, A, R>(
           error: 'not_connected',
           hint: opts.notConnectedHint ?? DEFAULT_NOT_CONNECTED_HINT,
           status: 412,
+          scope: 'actor',
+        };
+      }
+      if (isConnectionLostError(err)) {
+        await reportConnectionLost(env as WfpBridgeEnv, actorKey(actor)!);
+        return {
+          ok: false,
+          error: 'connection_lost',
+          hint: opts.connectionLostHint ?? DEFAULT_CONNECTION_LOST_HINT,
+          status: 412,
+          scope: 'actor',
         };
       }
       return shapeError(err, opts);

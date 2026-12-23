@@ -15,6 +15,7 @@
  * a flag nothing enforces.
  */
 
+import type { AiBlock } from '../ai';
 import type { ConfirmationPolicy } from './types';
 
 export interface ManifestDispatchBlock {
@@ -65,6 +66,8 @@ export interface ManifestToolLike {
 
 export interface ManifestLike {
   tools?: ManifestToolLike[];
+  /** The models the app calls through the platform AI passthrough. Check it with `validateAi`. */
+  ai?: AiBlock;
   [k: string]: unknown;
 }
 

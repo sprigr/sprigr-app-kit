@@ -33,6 +33,7 @@ export {
   isValidPrincipal,
   normalizePrincipal,
   stampedPrincipalsValid,
+  keepValidPrincipals,
 } from './doc-acl';
 
 export {
@@ -58,6 +59,10 @@ export {
   CONTENT_FILL_TOKEN_PREFIX,
   CONTENT_FILL_BUDGET_MS,
   IDLE_CONTENT_FILL_BUDGET_MS,
+  IDLE_CONTENT_FILL_MAX_BINARIES,
+  IDLE_CONTENT_FILL_CONCURRENCY,
+  MAX_BINARY_BYTES_IN_FLIGHT,
+  DEFAULT_FILL_BINARY_START_RESERVE_MS,
   CONTENT_FILL_CONCURRENCY,
   CONTENT_FILL_IMPORT_CHUNK,
   MAX_CONTENT_FILLS_PER_PASS,
@@ -101,11 +106,16 @@ export {
   deadlinePassed,
   budgetBelow,
 } from './tick-budget';
+export { ADAPTER_CALLS, callsForRow, newCallTiming, timeAdapter, withCallTiming, withD1Timing } from './tick-timing';
+export type { CallStat, CallTiming } from './tick-timing';
+export { lateTimingFields, watchLate } from './tick-late';
+export type { LateTimers, LateWatch, WatchLateOptions } from './tick-late';
 
 export {
   MAX_WALK_PAGES,
   IDENTITY_LINK_BACKOFF_MS,
   MAX_UNRESOLVED_HOLD_MS,
+  CURSOR_HEARTBEAT_MS,
   PURGE_DELETE_CHUNK,
   MIN_PURGE_LEG_MS,
   EMPTY_WALKS_BEFORE_PURGE,

@@ -14,7 +14,7 @@ auth methods, etc.); only the generic freshness check and the in-flight
 latch live here.
 
 Depend on the published package at an exact version
-(`"@sprigr/apps-actor-token-refresh": "0.1.0"`) and import it by name. It has
+(`"@sprigr/apps-actor-token-refresh": "0.1.1"`) and import it by name. It has
 no runtime dependencies.
 
 ## Usage
@@ -33,6 +33,20 @@ async function ensureFreshTokens(env, actor, tokens, opts = {}) {
   return refreshLatch.run(key, () => doRefresh(env, actor, tokens));
 }
 ```
+
+A caller that joins a refresh another request started waits until that
+refresh is `REFRESH_JOIN_WAIT_MS` (10 s) old. In Workers a promise owned by a
+torn-down request never settles, so past that point the first joiner to wake
+drops the entry and refreshes on its own request, and every other joiner of
+the same entry shares that one replacement. A caller that outwaits the
+replacement too fails with `RefreshJoinTimeoutError` instead of refreshing
+again. The normal case still makes one refresh (sprigr/sprigr-app-kit#272).
+
+Known limit: a provider that is alive but slower than 10 s gets at most one
+replacement refresh per 10 s while callers keep arriving. Without a lease the
+slow original and its replacement can both redeem the same refresh token, and
+on a rotating provider the later rotation wins. Pass a lease (below) if the
+provider rotates refresh tokens.
 
 ## Optional: the durable cross-invocation lease
 
@@ -82,9 +96,11 @@ return refreshLatch.run(key, () => doRefresh(env, actor, tokens), {
 ```
 
 A caller that loses the lease NEVER redeems. It re-reads the store, returns
-a still-usable cached token immediately, otherwise takes one bounded
-`REFRESH_LEASE_WAIT_MS` wait and re-reads, otherwise throws
-`RefreshLeaseBusyError`. Catch that and rethrow it as your app's
+a still-usable cached token immediately, otherwise re-reads every
+`pollMs` (250 ms) until the winner's token lands, and throws
+`RefreshLeaseBusyError` once its wait runs out. Pass your dispatch
+`deadline` to wait until that or `maxWaitMs` (6 s), whichever comes first;
+without one the wait stays at the old 500 ms. Catch that and rethrow it as your app's
 **transient** auth error, never its terminal / not-connected one: the actor
 is connected, a sibling invocation is simply mid-rotation.
 
@@ -92,3 +108,6 @@ Acquire failures **fail open** (a D1 blip, or an install that has not
 applied the migration yet, must not break the tenant's connection), and
 release failures are warned, not thrown, because the CAS takes an expired
 lease over anyway.
+
+No log line or error message carries the actor key, because it holds a
+person's id. Both errors keep it as `actorKey`.

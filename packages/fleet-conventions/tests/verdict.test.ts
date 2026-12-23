@@ -358,3 +358,100 @@ describe('#12926 — wouldPostInvisibleVerdict', () => {
     expect(wouldPostInvisibleVerdict(body)).toBe(false);
   });
 });
+
+// ─── sprigr-team#14736: a lane reviewer's own tag ────────────────────────────
+//
+// Decision 0296 gives every lane reviewer the shared `[tech-lead-reviewer]`
+// tag, and only that tag authorizes. A lane reviewer that writes its own tag
+// instead (sprigr-apps#4830, comment 6729301530) posted a verdict no reader
+// could see, and the merge gate then said "no verdict". It is now refused at
+// post time, so the reviewer re-posts it with the shared tag.
+describe('#14736 — a lane-tagged verdict is refused at post time, never read', () => {
+  // Structure verbatim from the live comment's first three lines.
+  const LANE_TAGGED_4830 = [
+    '[tech-lead-reviewer-apps]',
+    '<!-- verdict sha=c39fdf5 -->',
+    'VERDICT: APPROVE | (apps) Follow-on audit fix for #4828: same minimal pattern already validated on #4829.',
+  ].join('\n');
+
+  it('refuses the real sprigr-apps#4830 shape', () => {
+    expect(wouldPostInvisibleVerdict(LANE_TAGGED_4830)).toBe(true);
+    expect(isMalformedVerdictPost(LANE_TAGGED_4830)).toBe(true);
+  });
+
+  it('refuses each lane tag, with or without the marker', () => {
+    for (const lane of ['apps', 'misc', 'sessions', 'search']) {
+      const marked = `<!-- verdict sha=abc1234 -->\n[tech-lead-reviewer-${lane}] VERDICT: APPROVE | (${lane}) ok`;
+      const bare = `[tech-lead-reviewer-${lane}] VERDICT: REQUEST_CHANGES | (${lane}) fix it`;
+      expect(wouldPostInvisibleVerdict(marked)).toBe(true);
+      expect(isMalformedVerdictPost(bare)).toBe(true);
+    }
+  });
+
+  it('never lets a lane tag authorize', () => {
+    expect(parseAnchoredVerdictRuling(LANE_TAGGED_4830)).toBeNull();
+    expect(TECH_LEAD_VERDICT_FORM_RE.test('[tech-lead-reviewer-apps] VERDICT: APPROVE | ok')).toBe(false);
+  });
+
+  it('still passes a lane reviewer note that states no ruling, and the shared-tag verdict', () => {
+    const note = '[tech-lead-reviewer-sessions] Note on head abc1234: the standing verdict holds.';
+    expect(isMalformedVerdictPost(note)).toBe(false);
+    expect(wouldPostInvisibleVerdict(note)).toBe(false);
+    expect(wouldPostInvisibleVerdict('<!-- verdict sha=c39fdf5 -->\n[tech-lead-reviewer] VERDICT: APPROVE | (apps) ok')).toBe(false);
+  });
+
+  it('does not reach other tags that merely start the same way', () => {
+    // `[tech-lead-reviewer]` followed by text, and a fixer tag, stay as they were.
+    expect(isMalformedVerdictPost('[tech-lead-reviewers] VERDICT: APPROVE | ok')).toBe(false);
+    expect(isMalformedVerdictPost('[dev-fixer] VERDICT: APPROVE was posted earlier')).toBe(false);
+  });
+});
+
+// ─── sprigr-apps#5281: a marker-first body that misses the reviewer anchor ──
+// Both shapes posted as invisible verdicts because the guard returned false
+// whenever REVIEWER_ANCHOR_RE failed: the review-gate then refused "the PR has
+// no verdict". The fix refuses them at post time; the readers stay literal
+// (sprigr-team#14736), so neither shape may ever parse.
+describe('sprigr-apps#5281: marker-first verdict that fails the anchored form', () => {
+  // sprigr-app-kit#299 comment 6907882728, verbatim: marker, receipt first, the
+  // VERDICT line deep in the body.
+  const RECEIPT_FIRST = readFileSync(new URL('./fixtures/comment-6907882728.md', import.meta.url), 'utf8');
+
+  // Marker first, then a lane tag. (The live sprigr-apps#5278 bodies put the
+  // lane tag ABOVE the marker; that shape is sprigr-app-kit#279's anchor case.)
+  const LANE_TAGGED = '<!-- verdict sha=abc1234 -->\n[tech-lead-reviewer-apps] VERDICT: APPROVE | x';
+
+  const CANONICAL = '<!-- verdict sha=f9b7736 -->\n[tech-lead-reviewer] VERDICT: APPROVE | x';
+
+  it('refuses the receipt-first body (comment 6907882728), whose ruling the anchored reader cannot see', () => {
+    expect(RECEIPT_FIRST.startsWith('<!-- verdict sha=f9b7736 -->\n\nOPENED:')).toBe(true);
+    expect(RECEIPT_FIRST.indexOf('VERDICT:')).toBeGreaterThan(800);
+    expect(parseTechLeadVerdict(RECEIPT_FIRST)).toBe('APPROVE');
+    expect(parseAnchoredVerdictRuling(RECEIPT_FIRST)).toBeNull();
+    expect(wouldPostInvisibleVerdict(RECEIPT_FIRST)).toBe(true);
+  });
+
+  it('refuses a marker-first lane-tagged verdict', () => {
+    expect(parseAnchoredVerdictRuling(LANE_TAGGED)).toBeNull();
+    expect(wouldPostInvisibleVerdict(LANE_TAGGED)).toBe(true);
+  });
+
+  it('posts the canonical marker-first verdict', () => {
+    expect(parseAnchoredVerdictRuling(CANONICAL)).toBe('APPROVE');
+    expect(wouldPostInvisibleVerdict(CANONICAL)).toBe(false);
+  });
+
+  it('keeps the readers literal: neither refused shape parses as a ruling', () => {
+    for (const body of [RECEIPT_FIRST, LANE_TAGGED]) {
+      expect(TECH_LEAD_VERDICT_FORM_RE.test(body)).toBe(false);
+      expect(isUnactionableRuling(body)).toBe(false);
+    }
+  });
+
+  it('still posts a note that quotes a marker mid-body or inside code', () => {
+    const quotedMarkerMidBody = '[dev-fixer] see the earlier note: <!-- verdict sha=abc1234 -->\n[tech-lead-reviewer] VERDICT: APPROVE';
+    const quotedInCode = '`<!-- verdict sha=abc1234 -->` is the marker the reviewer writes first.';
+    expect(wouldPostInvisibleVerdict(quotedMarkerMidBody)).toBe(false);
+    expect(wouldPostInvisibleVerdict(quotedInCode)).toBe(false);
+  });
+});

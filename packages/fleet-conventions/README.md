@@ -67,6 +67,7 @@ The tech-lead-reviewer posts one machine-readable verdict per review round:
 | `isUnparsedVerdictShaped(body)` | COUNT-ONLY: looks like a verdict but did not parse. Never gate on it. |
 | `isUnactionableRuling(body)` | The body's own anchored ruling is one the merge gate cannot act on (ESCALATE), so a quoted APPROVE further down cannot hide it. The only shape a gate may fail closed on. |
 | `isMalformedVerdictPost(body)` | POST-TIME ONLY: opens as a reviewer comment, states `VERDICT:` near the top, and fails the form pattern. Refuse the post so the author finds out now. |
+| `isLaneTaggedVerdictPost(body)` | POST-TIME ONLY: the same, but only for a lane reviewer's own tag (`[tech-lead-reviewer-apps]`), which no reader accepts. False for the shared tag. |
 | `verdictNamedSha(body)` | The head SHA a verdict names (marker first, then the `on head \`<sha>\`` prose form), lowercased, or `undefined`. |
 | `TechLeadVerdict`, `TechLeadRuling` | The ruling union types. |
 
@@ -88,6 +89,10 @@ within their shard.
 | `shardParityForAgentSlug(slug)` | The parity an agent may work, or `null` for every agent outside the sharded fleet. Deliberately the two fixers only: the diagnosticians' step-0 recovery sweep is parity-exempt. |
 | `isInShard(n, parity)` | Whether an issue number is inside a shard. Unclassifiable numbers answer `true`. |
 | `ShardParity` | The parity type. |
+| `FLEET_FIXER_SHARD_SLUGS` | The four fixer slugs, indexed by issue number mod 4. Fixers only; the diagnosticians still split by parity. |
+| `fixerSlugForIssue(n)` | The fixer that owns an issue number, or `null` for a non-integer. |
+| `isInFixerShard(n, slug)` | Whether an issue number is inside a fixer's shard. Unclassifiable numbers answer `true`. |
+| `isFleetFixerSlug(slug)` | Whether an agent slug is one of the sharded fixers. |
 
 ## Usage
 

@@ -144,7 +144,7 @@ Object.assign(registry, requireApproval(registry, SPECS, {
 What the wrapper guarantees:
 
 - The **connection is resolved and pinned inside the wrapper**, before the label lookup, the hash and the capture. An approval gate that sits outside the app's own pin sees the install's default connection and gets all three wrong. Shopify shipped exactly that.
-- The **grant hash covers the payload by default** (0.23.0, sprigr-apps#2605). A spec with no `hash` hashes the target id, the resolved connection, and a canonical form of every other argument except the `keys` fields, `confirm` / `_approval_granted`, and the gate's `connectionArgs`. Before, a hash-less refund hashed the same for 10.00 and 250.00, so a tap on one could be spent on the other. Declare `connectionArgs: ['store']` (or whatever argument only picks the connection) on the gate, or a retry that drops it moves the hash and asks again. Give a spec its own `hash` when the default is too strict (an order-insensitive set via `set()`, a free-text field the model rewords), or `hash: () => []` when the id and connection really are the whole operation.
+- The **grant hash covers the payload by default** (0.23.0, sprigr-apps#2605). A spec with no `hash` hashes the target id, the resolved connection, and a canonical form of every other argument except the `keys` fields, `confirm` / `_approval_granted`, the platform-stamped `actor` / `caller` / `_write_key` / `_home` / `_approval_granted_hash` (0.56.0, #274: the platform replays an approved call on a later turn, so these differ from the asking pass), and the gate's `connectionArgs`. Before, a hash-less refund hashed the same for 10.00 and 250.00, so a tap on one could be spent on the other. Declare `connectionArgs: ['store']` (or whatever argument only picks the connection) on the gate, or a retry that drops it moves the hash and asks again. Give a spec its own `hash` when the default is too strict (an order-insensitive set via `set()`, a free-text field the model rewords), or `hash: () => []` when the id and connection really are the whole operation.
 - The **hash is `rawId + connection + your extra parts`** (or the default payload parts above when the spec has no `hash`), so a tap survives the model dropping `store` on the retry as long as `store` is in `connectionArgs`. Never put `confirm` in it.
 - On the granted pass it **captures before the write, mints only after the write reported `ok`**, and never returns `_undo` when the capture or the journal failed. A failed capture does not fail the write.
 - A spec naming a tool absent from the registry **throws at build time** rather than silently ungating a rename.
@@ -217,6 +217,14 @@ expect(checkConfirmationPolicy({ policy: POLICY, registry, approval })).toEqual(
 
 `conditional` is required, and it is the part the SDK cannot work out for itself: it sees your specs, not a condition you put around the gate. If your app only routes an action through the gate under a condition of its own (a delete that cards only with `force: true`, a payment that cards only with an amount), list it there. The builder never marks it, and the check fails if it is marked, because on the shapes that skip the card the confirmation is the only prompt. The check also fails a key no spec covers and a covered, unconditional action without one (it asks twice). `sprigr-check-write-protection` refuses a key with any other value, or one on a rule that gates nothing. It needs a platform carrying sprigr-team decision 0167; an older one ignores the key and keeps asking twice, so shipping early is harmless.
 
+**Saying an action never messages a person.** A workflow step's standing-approval card offers "Allow, and let it message anyone its code picks" unless every call on the card declares that it sends nothing. List the actions that never do (an order, a record update, a refund) in `noMessage`, and the builder puts `deliversMessage: false` on their rules (app-sdk 0.75.0, sprigr-team decision 0414):
+
+```ts
+export const POLICY = buildConfirmationPolicy({ irreversible, always, noMessage: ['refund_order', 'update_order'] });
+```
+
+Leave an action out when you are not sure: undeclared keeps the option on the card. An action that does send (an email, a chat) can say `deliversMessage: true` in its `rules` entry, and a workflow step then reports a failed call as not sent. The key is for action rules only. A whole tool says it with `delivers_message` in the manifest, and publish refuses an action `false` on a tool whose `delivers_message` is `true`.
+
 ### Dispatcher tools
 
 A dispatcher (one tool, many actions) cannot wrap handlers, so it builds the gate once and calls it from the dispatch loop:
@@ -286,7 +294,14 @@ return idempotentToolResult(outcome);
 
 - First call: claims the key, runs the write, stores the result. A repeat after it finished gets the stored result (`replayed`) and the write does not run again.
 - A repeat while the first is still running is refused with `write_in_progress`, never run.
-- A claim left `running` past `staleRunningSec` (default 120 s) means the first invocation died mid-write: the repeat is refused once with `write_outcome_unknown` ("this write may already have happened: read back before retrying"). That refusal is the agent's one chance to check: the NEXT identical call runs the write for real.
+- A claim left `running` past `staleRunningSec` (default 120 s) means the first invocation died mid-write: the repeat is refused once with `write_outcome_unknown` ("this write may already have happened: read back before retrying"). That refusal is the agent's one chance to check: the NEXT identical call runs the write for real, and the write is called with `{ takeover: true }` (every other run gets `false`). A write that cannot be keyed upstream reads back on the takeover before writing again:
+
+```ts
+const outcome = await writes.run(args._write_key, async ({ takeover }) => {
+  const existing = takeover ? await findNote(env, args) : null;
+  return existing ?? createNote(env, args);
+});
+```
 - The write throws: the claim is released, so a real retry runs. When the error means the write may have landed (a timeout after the request went out), pass `releaseOnError: (err) => !(err instanceof MyTimeoutAfterSend)`: the claim turns `interrupted` and the repeat is told to check upstream.
 - No key (an older platform, a tool that did not opt in): the write runs directly.
 
@@ -299,6 +314,80 @@ CREATE TABLE acme_write_keys (id TEXT PRIMARY KEY, state TEXT NOT NULL, result T
 Each guarded write costs one insert and one update. Claims live 24 h by default (`ttlSec`); call `writes.sweep()` from a schedule. A result over `maxResultBytes` (64 KiB) is stored as a `result_not_stored` marker, so a replay says the write succeeded instead of returning a cut value.
 
 Two deliberately identical calls in the same turn and step share one key, and the second collapses into the first. Make the inputs differ (a line reference, a position) when both are wanted, or leave that action out of `actions`.
+
+## Write outcomes: what a failed or uncertain write answers
+
+Any tool that writes upstream answers a failure in one of five shapes, so the agent can tell "it did not write" from "it may have written". `error` is the bare code and nothing else, so a caller can compare it exactly and a test can use `toBe`. The sentence for the agent goes in `hint`, and `detail` may carry the upstream's own text. The flags ride at the top level of the tool result, where the agent reads them.
+
+**Not sent.** The destination did not write: the request was never started, or the destination said it did not take it (a 429). `reason` is a string from an open list (today `deadline`, `rate_limited`, `quota`, `stage_failed`, `write_key_unavailable`); type it as a string, not a single literal. This is the only answer with a top-level `reason`. Add `retry_after_s` when the upstream sent a wait, and `stage` when the reason is `stage_failed`.
+
+```json
+{ "ok": false, "error": "write_not_sent", "nothing_written": true, "reason": "rate_limited", "retry_after_s": 30, "hint": "Acme is rate limiting. Nothing was written." }
+```
+
+**Refused.** The upstream answered and did not write (a 4xx other than 429), or the app's own guard stopped it before any write. `error` is a code from the app's own closed list (`unauthorized`, `forbidden`, `not_found`, `bad_request`, `conflict` and so on). No `write_applied` and no `reason`. If an earlier attempt in the same call may have landed, it is unknown, not refused.
+
+```json
+{ "ok": false, "error": "conflict", "nothing_written": true, "hint": "Acme refused the note: the project is archived.", "detail": "Project is archived" }
+```
+
+**Unknown.** The request that writes went out and no answer proves either way: a timeout, a dropped connection, a 5xx, a 202 accepted but not finished, or an unreadable answer from a service that reports failure inside a 2xx. `reached_upstream: true` only when the upstream answered; leave it out on a timeout or a dropped connection. Never `nothing_written`.
+
+```json
+{ "ok": false, "error": "write_outcome_unknown", "write_may_have_applied": true, "reached_upstream": true, "hint": "Acme answered 502. Read the destination: if the note is not there, tell the person it did not go through, and a send in their next message will post." }
+```
+
+**Applied, unconfirmed.** The upstream answered 2xx for the write itself, but the body was empty or unreadable.
+
+```json
+{ "ok": true, "result": { "outcome": "write_applied_unconfirmed", "write_applied": true, "note": "Acme accepted the note but sent no readable answer. It landed: do not send it again." } }
+```
+
+**Partially applied.** A multi-step write where at least one step is known to have landed and another did not, or may not have. It always carries `write_applied: true` and never `nothing_written`. Name each step, and nest a failed step's own `reason` and `retry_after_s` under that step. Add `write_may_have_applied: true` only when some step's outcome is unknown, and name that step. The hint says what landed and what did not, which step to read back, and to send only the missing step.
+
+```json
+{ "ok": false, "error": "write_partially_applied", "write_applied": true, "comment_posted": true, "verdict_written": false, "verdict": { "reason": "rate_limited", "retry_after_s": 60 }, "hint": "The comment is posted; the approval is not. Read the pull request, then send only the approval." }
+```
+
+More on writes with several parts:
+
+- When no step is known to have landed and at least one is unknown, answer `write_outcome_unknown`. With a landed step beside it, a plain unknown would invite a second send of the step that did land.
+- A step counts as landed only when it left something a person or a later read can see. An upload ticket or a token does not count, so "prepare landed, commit got a 5xx" is unknown.
+- When every part failed and none is unknown, `error` is the code the refused parts share, or `bad_request` when they differ. A part that was never sent does not vote. When every refused part is a 429, answer `write_not_sent` with reason `rate_limited`. Set `nothing_written: true` and release the key.
+- When the contract calls a second write best effort, a refusal of it leaves the answer `ok: true`, with a field that says it was not done and its code. If that second write is unknown, or cut by the deadline, the answer is partially applied. Name the action in the app's docs.
+
+Three answers from the kit itself still add text after the code: the latch's own `write_outcome_unknown: ...` and `write_in_progress: ...` refusals, and `write_not_sent: ...` from a refused undo. Match those by prefix.
+
+### Sending rules
+
+- One deadline for the whole tool call, inside the platform's write cut. A request that would start with too little time left is not started: not sent, reason `deadline`.
+- Once the request that writes is issued, nothing resends it: no retry on a 5xx or a dropped connection.
+- The exception is a write the destination itself makes repeat-safe (a PUT pinned to a sha, a DELETE, a write sent with the destination's own idempotency key). It may be sent once more with the same key or pin after a 5xx, a timeout or a dropped connection, inside the one deadline. Any non-2xx or unreadable answer on that resend is unknown, never refused, because the first attempt may have applied.
+- After a 429 the write may be sent again, after the upstream's wait when it sent one, if the next attempt still fits inside the deadline. When it does not fit, or the app's attempt limit is reached, answer not sent with reason `rate_limited`. An upstream known to do work before answering 429 is the exception; the app names it in its own doc.
+
+### With a write key
+
+Guard every write action with the write key (above). The latch stores a returned result and releases the key only on an error `releaseOnError` accepts, so the app decides which answers free it:
+
+- Ok, applied unconfirmed, partially applied and unknown are returned, so the latch stores them (state `done`). A same-key repeat gets `{ status: 'replayed', result }` and sends nothing. The latch adds no flag, and `idempotentToolResult` passes the stored answer through unchanged: the app adds `idempotent_replay: true` itself when `outcome.status === 'replayed'`.
+- Only not sent and refused release the key: throw them as an error `releaseOnError` accepts, and return the carried answer from the `catch`.
+- An unexpected error after the request that writes went out must not be released (`releaseOnError` returns false). The latch marks the claim `interrupted`; it is not stored as an answer.
+- The stale-claim rule: a claim that is `interrupted`, or still `running` after `staleRunningSec` (120 s by default), answers the next same-key call once with the latch's own `write_outcome_unknown` refusal, and the claim turns `unknown`. The identical call after that takes the claim over and runs the write again. The latch's hint says so ("an identical retry will run the write again").
+- If the key store itself fails before the write starts, answer not sent with reason `write_key_unavailable`. If it fails after, the write's own answer stands.
+
+A write that goes through the approval gate carries a key too (sprigr-team#16108). It is never the key of the pass that asked, so a stored `_approval` answer is not replayed in place of the write. What names the approval decides which writes share a key:
+
+| How the write was approved | Two calls with the same input share a key when |
+| --- | --- |
+| A person tapped Approve | they come from the same tap |
+| No tap in a workflow step: the step's standing approval, its before-gate approval, its recipient list, or `unattended: 'proceed'` | they are in the same step of the same workflow run, in any turn |
+| Neither names it | they are in the same turn |
+
+**Two identical approved writes in one workflow step become one.** A step that loops and writes the same input twice on purpose, such as two identical lines on an order, sends one write; the second call gets the first one's stored answer. When both are wanted, make the inputs differ: add a line reference or a position to the action's input and send it with each call.
+
+### The hint on an unknown
+
+With a write key, an unknown the app returned is stored, so the first answer and each replay carry the same hint: read the destination; if the write is not there, tell the person it did not go through, and a send in their next message will post. Never tell the agent to retry now, resend or reword: a resend in the same turn carries the same key and only replays that stored answer. The exception is the latch's own refuse-once `write_outcome_unknown` under the stale-claim rule: nothing is stored there, and the next identical call runs the write, so its hint says to read back first and send only if the write is not there. Without a key, the hint says to check first and send again only if the write is not there, because a resend does write.
 
 ## The lint
 

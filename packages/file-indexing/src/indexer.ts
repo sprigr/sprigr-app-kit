@@ -21,6 +21,8 @@ import { enrichObjectsWithContent, type ExtractionBudget } from './content';
 import {
   CONTENT_FILL_BUDGET_MS,
   IDLE_CONTENT_FILL_BUDGET_MS,
+  IDLE_CONTENT_FILL_CONCURRENCY,
+  IDLE_CONTENT_FILL_MAX_BINARIES,
   contentFillToken,
   drainContentFills,
   storeSupportsContentFills,
@@ -38,7 +40,7 @@ import {
   parseQueuedPurge,
   storeSupportsPurgeQueue,
 } from './purge-pending';
-import { EMIT_BUDGET_MS, budgetBelow, deadlinePassed } from './tick-budget';
+import { EMIT_BUDGET_MS, budgetBelow, deadlinePassed, remainingBudgetMs } from './tick-budget';
 import type {
   ChangePage,
   ExtraScopesResult,
@@ -68,6 +70,11 @@ export const IDENTITY_LINK_BACKOFF_MS = 24 * 60 * 60 * 1000;
  *  it the hold has no time limit and is reported on every pass. */
 export const MAX_UNRESOLVED_HOLD_MS = 6 * 60 * 60 * 1000;
 
+/** How long a caught-up pass (cursor unchanged, nothing indexed, last status
+ *  ok) skips rewriting its state row (sprigr-app-kit#292). Past it the row is
+ *  written again, so `listEnabled`'s `last_indexed_at` order stays fair. */
+export const CURSOR_HEARTBEAT_MS = 30 * 60 * 1000;
+
 /** Ids per delete call in a purge: small, so the deadline is re-checked often. */
 export const PURGE_DELETE_CHUNK = 250;
 
@@ -88,6 +95,8 @@ export interface IndexActorFilesBudget {
   emitBudgetMs?: number;
   /** Override MAX_UNRESOLVED_HOLD_MS. */
   maxUnresolvedHoldMs?: number;
+  /** 0.2.12: override CURSOR_HEARTBEAT_MS (0 writes the row on every pass). */
+  cursorHeartbeatMs?: number;
   /** The content-fill drain's slice at the end of the pass (default
    *  CONTENT_FILL_BUDGET_MS; 0 turns the drain off for this pass). The pass
    *  deadline bounds it as well, so it never runs a pass past its deadline. */
@@ -95,13 +104,17 @@ export interface IndexActorFilesBudget {
   /** Rows the content-fill drain reads this pass (default MAX_CONTENT_FILLS_PER_PASS). */
   maxContentFills?: number;
   /** 0.1.3: rows the content-fill drain works on at once (default
-   *  CONTENT_FILL_CONCURRENCY). */
+   *  CONTENT_FILL_CONCURRENCY; IDLE_CONTENT_FILL_CONCURRENCY on an idle pass). */
   contentFillConcurrency?: number;
   /** 0.1.3: the drain's slice on a pass with a deadline whose walk started no
    *  content fetch (default: the larger of IDLE_CONTENT_FILL_BUDGET_MS and
    *  `contentFillBudgetMs`). Still bounded by the deadline. Ignored when
    *  `contentFillBudgetMs` is 0. */
   idleContentFillBudgetMs?: number;
+  /** sprigr-team#13478: binaries the idle drain may extract this pass
+   *  (default IDLE_CONTENT_FILL_MAX_BINARIES). A busy pass keeps
+   *  MAX_EXTRACTIONS_PER_RUN, shared with its walk. */
+  idleContentFillMaxBinaries?: number;
   /** 0.1.4 (sprigr-team#10300): do not START a binary extraction (download,
    *  stage, extract) when less than this much of the walk's content deadline
    *  remains; the file is recorded for a content fill instead, exactly like a
@@ -110,6 +123,10 @@ export interface IndexActorFilesBudget {
    *  kill) one started near the deadline overruns it. Default: no reserve
    *  (scheduled ticks keep their behaviour). */
   binaryStartReserveMs?: number;
+  /** sprigr-team#13478: scopes still to run in this tick, this one included.
+   *  With a deadline, the drain's slice is at most the time left divided by
+   *  this, so a scope that runs first cannot spend the scopes after it. */
+  contentFillScopesLeft?: number;
 }
 
 export interface FileIndexingOutcome {
@@ -461,7 +478,8 @@ async function indexScope<TEntry, TEnv extends FileIndexingEnv>(
   // A backlog keeps its share of the pass (sprigr-apps#2725): the walk stops
   // STARTING fetches early, and what it leaves joins the queue the drain
   // works on concurrently.
-  const enrichDeadline = await walkContentDeadline(store, ctx, deadline, budget, now, label);
+  const walkFills = await walkContentDeadline(store, ctx, deadline, budget, now, label);
+  const enrichDeadline = walkFills.deadline;
   const enriched = await enrichObjectsWithContent(adapter, store, ctx, objects, {
     mimeByObjectId,
     budget: extractBudget,
@@ -699,7 +717,26 @@ async function indexScope<TEntry, TEnv extends FileIndexingEnv>(
     // instead of waiting for someone to toggle indexing (sprigr-apps#2690).
     await store.recordSuccess(scope, null, indexed, skipped);
   } else {
-    await store.recordSuccess(scope, nextCursor ?? row.cursor, indexed, skipped);
+    const cursor = nextCursor ?? row.cursor;
+    // sprigr-app-kit#292: a caught-up pass would rewrite the same row every
+    // fire. Skip it inside the heartbeat; anything that moved still writes.
+    const age = row.last_indexed_at === null ? null : now() - row.last_indexed_at;
+    const unchanged =
+      cursor === row.cursor &&
+      indexed === 0 &&
+      skipped === 0 &&
+      unresolved === 0 &&
+      !walkActive &&
+      !held &&
+      extraError === undefined &&
+      !row.walk_list_token &&
+      !row.walk_start_token &&
+      row.last_status === 'ok' &&
+      !row.last_error &&
+      age !== null &&
+      age >= 0 &&
+      age < (budget.cursorHeartbeatMs ?? CURSOR_HEARTBEAT_MS);
+    if (!unchanged) await store.recordSuccess(scope, cursor, indexed, skipped);
   }
   if (store.hasHeldSinceColumn) {
     if (heldPage !== null && heldSince === null) await store.setUnresolvedHeldSince(scope, now());
@@ -724,7 +761,17 @@ async function indexScope<TEntry, TEnv extends FileIndexingEnv>(
   // A pass whose walk fetched no text (nothing changed, or only metadata)
   // gives the drain the larger idle slice; it needs a deadline to bound it.
   const idle = deadline !== undefined && !cut && contentAttempted === 0 && contentDeferred === 0;
-  const fill = await runContentFills(adapter, store, ctx, budget, { budget: extractBudget, throttled, label, idle });
+  // The walk's COUNT still holds when nothing this pass could have queued or
+  // forgotten a fill row: no objects, no removals, no reconcile (#292).
+  const queueUntouched = objects.length === 0 && removed.length === 0 && reconciled === undefined;
+  const knownPending = queueUntouched ? walkFills.waiting : undefined;
+  const fill = await runContentFills(adapter, store, ctx, budget, {
+    budget: extractBudget,
+    throttled,
+    label,
+    idle,
+    ...(knownPending !== undefined ? { knownPending } : {}),
+  });
 
   return {
     ...base(),
@@ -749,7 +796,7 @@ async function indexScope<TEntry, TEnv extends FileIndexingEnv>(
  * tick and the 91 rows already waiting got nothing). Files the walk does not
  * start are recorded for a fill, the same as at the deadline, and the drain
  * fetches them concurrently. Otherwise the pass deadline, unchanged. One
- * COUNT read, only on a pass that may drain.
+ * COUNT read, only on a pass that may drain; `waiting` hands it to the drain.
  */
 async function walkContentDeadline(
   store: FileIndexingStore,
@@ -758,20 +805,20 @@ async function walkContentDeadline(
   budget: IndexActorFilesBudget,
   now: () => number,
   label: string,
-): Promise<Deadline | undefined> {
+): Promise<{ deadline: Deadline | undefined; waiting?: number }> {
   const sliceMs = budget.contentFillBudgetMs ?? CONTENT_FILL_BUDGET_MS;
-  if (!deadline || sliceMs <= 0 || !ctx.walkKey || !store.countPendingContentFills) return deadline;
+  if (!deadline || sliceMs <= 0 || !ctx.walkKey || !store.countPendingContentFills) return { deadline };
   const left = deadline.at - now();
-  if (left <= 0) return deadline;
+  if (left <= 0) return { deadline };
   let waiting: number;
   try {
     waiting = await store.countPendingContentFills(contentFillToken(ctx.walkKey));
   } catch (err) {
     console.warn(`${label} content-fill count failed for ${ctx.walkKey}; the walk keeps the whole deadline:`, errMsg(err));
-    return deadline;
+    return { deadline };
   }
-  if (waiting === 0) return deadline;
-  return { at: deadline.at - Math.min(sliceMs, Math.floor(left / 2)) };
+  if (waiting === 0) return { deadline, waiting };
+  return { deadline: { at: deadline.at - Math.min(sliceMs, Math.floor(left / 2)) }, waiting };
 }
 
 /**
@@ -785,29 +832,42 @@ async function runContentFills<TEntry, TEnv extends FileIndexingEnv>(
   store: FileIndexingStore,
   ctx: FileIndexingContext<TEnv>,
   budget: IndexActorFilesBudget,
-  shared: { budget: ExtractionBudget; throttled: Set<string>; label: string; idle: boolean },
+  shared: { budget: ExtractionBudget; throttled: Set<string>; label: string; idle: boolean; knownPending?: number },
 ): Promise<{ filled: number; pending?: number }> {
   if (!storeSupportsContentFills(store) || !ctx.walkKey || !store.countPendingContentFills) return { filled: 0 };
   const token = contentFillToken(ctx.walkKey);
   let pending: number;
-  try {
-    pending = await store.countPendingContentFills(token);
-  } catch (err) {
-    console.warn(`${shared.label} content-fill count failed for ${ctx.walkKey}:`, errMsg(err));
-    return { filled: 0 };
+  if (shared.knownPending !== undefined) {
+    pending = shared.knownPending;
+  } else {
+    try {
+      pending = await store.countPendingContentFills(token);
+    } catch (err) {
+      console.warn(`${shared.label} content-fill count failed for ${ctx.walkKey}:`, errMsg(err));
+      return { filled: 0 };
+    }
   }
   const busySliceMs = budget.contentFillBudgetMs ?? CONTENT_FILL_BUDGET_MS;
   if (pending === 0 || busySliceMs <= 0) return { filled: 0, pending };
-  const sliceMs = shared.idle
+  let sliceMs = shared.idle
     ? (budget.idleContentFillBudgetMs ?? Math.max(busySliceMs, IDLE_CONTENT_FILL_BUDGET_MS))
     : busySliceMs;
+  const share = budget.contentFillScopesLeft;
+  if (ctx.deadline && share !== undefined && share > 1) {
+    sliceMs = Math.min(sliceMs, Math.max(0, Math.floor(remainingBudgetMs(ctx.deadline, ctx.now) / share)));
+  }
   const startedAt = ctx.now();
   const out: ContentFillOutcome = await drainContentFills(adapter, store, ctx, {
     ...(ctx.deadline ? { deadline: ctx.deadline } : {}),
     budgetMs: sliceMs,
     ...(budget.maxContentFills !== undefined ? { maxFills: budget.maxContentFills } : {}),
-    ...(budget.contentFillConcurrency !== undefined ? { concurrency: budget.contentFillConcurrency } : {}),
+    ...(budget.contentFillConcurrency !== undefined
+      ? { concurrency: budget.contentFillConcurrency }
+      : shared.idle
+        ? { concurrency: IDLE_CONTENT_FILL_CONCURRENCY }
+        : {}),
     budget: shared.budget,
+    ...(shared.idle ? { maxBinaries: budget.idleContentFillMaxBinaries ?? IDLE_CONTENT_FILL_MAX_BINARIES } : {}),
     throttled: shared.throttled,
     label: shared.label,
     ...(budget.binaryStartReserveMs !== undefined ? { binaryStartReserveMs: budget.binaryStartReserveMs } : {}),

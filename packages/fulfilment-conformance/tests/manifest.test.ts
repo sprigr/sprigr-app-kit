@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { ORDER_SOURCE_OPS } from '../src/contract';
 import { checkAdapterManifest } from '../src/manifest';
 import { formatReport } from '../src/report';
 import { providerManifest } from './fixtures';
@@ -119,6 +120,191 @@ describe('checkAdapterManifest', () => {
   it('fails create_inbound claimed without its answer events', () => {
     const m = withCreateInbound('1.5.0', ['provider.inbound.accepted']);
     expect(failed(checkAdapterManifest(m, 'fulfilment_provider'))).toEqual(['events.required_emits_declared']);
+  });
+
+  // cancel_inbound (1.7.0, decision 0397) and amend_inbound (1.8.0) answer
+  // synchronously and emit nothing, so claiming one needs no events; neither
+  // may be pinned earlier.
+  function withInboundOp(op: string, version: string): Record<string, unknown> {
+    const m = withCreateInbound('1.6.0', INBOUND_EMITS);
+    (m.tools as Record<string, unknown>[]).push({
+      name: `tiny_wh_${op}`,
+      handler: 'src/handlers/provider.ts',
+      effects: 'write',
+    });
+    (m.cross_tenant_tools as Record<string, unknown>[]).push({
+      tool_name: `tiny_wh_${op}`,
+      resource_type: 'fulfilment',
+      action: 'write',
+      description: `op ${op}`,
+      input_schema: { type: 'object', properties: {} },
+      provides: { interface: 'fulfilment-hub/fulfilment_provider', op, version },
+    });
+    return m;
+  }
+  const withCancelInbound = (version: string) => withInboundOp('cancel_inbound', version);
+
+  it('accepts amend_inbound pinned at 1.8.0 or later, with no events of its own (#289)', () => {
+    for (const v of ['1.8.0', '1.9.1', '1.0.0']) {
+      const report = checkAdapterManifest(withInboundOp('amend_inbound', v), 'fulfilment_provider');
+      expect(failed(report), `${v}\n${formatReport(report)}`).toEqual([]);
+    }
+  });
+
+  it('fails amend_inbound pinned before it existed', () => {
+    for (const v of ['1.7.0', '2.0.0']) {
+      expect(failed(checkAdapterManifest(withInboundOp('amend_inbound', v), 'fulfilment_provider')), v).toEqual([
+        'provides.amend_inbound.version',
+      ]);
+    }
+  });
+
+  it('still passes a 1.7.0 provider that does not claim amend_inbound', () => {
+    const report = checkAdapterManifest(withCancelInbound('1.7.0'), 'fulfilment_provider');
+    expect(failed(report), formatReport(report)).toEqual([]);
+  });
+
+  it('accepts cancel_inbound pinned at 1.7.0 or later, with no events of its own', () => {
+    for (const v of ['1.7.0', '1.8.2', '1.0.0']) {
+      const report = checkAdapterManifest(withCancelInbound(v), 'fulfilment_provider');
+      expect(failed(report), `${v}\n${formatReport(report)}`).toEqual([]);
+    }
+  });
+
+  it('fails cancel_inbound pinned before it existed', () => {
+    for (const v of ['1.6.0', '2.0.0']) {
+      expect(failed(checkAdapterManifest(withCancelInbound(v), 'fulfilment_provider')), v).toEqual([
+        'provides.cancel_inbound.version',
+      ]);
+    }
+  });
+
+  it('still passes a 1.6.0 provider that does not claim cancel_inbound', () => {
+    const report = checkAdapterManifest(withCreateInbound('1.6.0', INBOUND_EMITS), 'fulfilment_provider');
+    expect(failed(report), formatReport(report)).toEqual([]);
+  });
+
+  // variants_by_sku_prefix (order_source 1.12.0, decision 0397) is a read the
+  // hub's parent-SKU check asks; it may not be pinned before it existed.
+  const SOURCE_UNCLAIMED = [
+    'list_locations', 'register_location', 'get_order', 'accept_request', 'reject_request',
+    'mark_shipped', 'hold', 'release', 'cancel', 'split', 'set_stock_level', 'add_note',
+  ];
+  function sourceManifest(prefixOpVersion?: string): Record<string, unknown> {
+    const ops: [string, string][] = [['describe', '1.0.0']];
+    if (prefixOpVersion) ops.push(['variants_by_sku_prefix', prefixOpVersion]);
+    return {
+      metadata: { slug: 'tiny-src' },
+      tools: ops.map(([op]) => ({ name: `tiny_src_${op}`, handler: 'src/handlers/source.ts' })),
+      cross_tenant_tools: ops.map(([op, version]) => ({
+        tool_name: `tiny_src_${op}`,
+        resource_type: 'orders',
+        action: 'read',
+        description: `op ${op}`,
+        input_schema: { type: 'object', properties: {} },
+        provides: { interface: 'fulfilment-hub/order_source', op, version },
+      })),
+      events: { emits: [{ name: 'source.order.created' }, { name: 'source.request.submitted' }] },
+    };
+  }
+
+  it('accepts variants_by_sku_prefix pinned at 1.12.0 or later', () => {
+    for (const v of ['1.12.0', '1.13.4']) {
+      const report = checkAdapterManifest(sourceManifest(v), 'order_source', { allowUnclaimedOps: SOURCE_UNCLAIMED });
+      expect(failed(report), `${v}\n${formatReport(report)}`).toEqual([]);
+    }
+  });
+
+  it('fails variants_by_sku_prefix pinned before it existed', () => {
+    for (const v of ['1.11.0', '2.0.0']) {
+      expect(
+        failed(checkAdapterManifest(sourceManifest(v), 'order_source', { allowUnclaimedOps: SOURCE_UNCLAIMED })),
+        v,
+      ).toEqual(['provides.variants_by_sku_prefix.version']);
+    }
+  });
+
+  it('still passes an order source that does not claim variants_by_sku_prefix', () => {
+    const report = checkAdapterManifest(sourceManifest(), 'order_source', { allowUnclaimedOps: SOURCE_UNCLAIMED });
+    expect(failed(report), formatReport(report)).toEqual([]);
+  });
+
+  // A real order source (the Shopify adapter) pins every op at the hub's
+  // current minor, 1.0.0 ops included. The hub accepts ^1.
+  const SOURCE_EMITS = ['source.order.created', 'source.request.submitted'];
+  function fullSourceManifest(
+    pin: (op: string) => unknown,
+    claims: (op: string) => boolean = () => true,
+  ): Record<string, unknown> {
+    const SOURCE_OPS = ORDER_SOURCE_OPS.map((o) => o.name).filter(claims);
+    const writes = new Set(ORDER_SOURCE_OPS.filter((o) => o.effects === 'write').map((o) => o.name));
+    return {
+      metadata: { slug: 'tiny-src' },
+      tools: SOURCE_OPS.map((op) => ({
+        name: `tiny_src_${op}`,
+        handler: 'src/handlers/source.ts',
+        ...(writes.has(op) ? { effects: 'write' } : {}),
+      })),
+      cross_tenant_tools: SOURCE_OPS.map((op) => ({
+        tool_name: `tiny_src_${op}`,
+        resource_type: 'orders',
+        action: writes.has(op) ? 'write' : 'read',
+        description: `op ${op}`,
+        input_schema: { type: 'object', properties: {} },
+        provides: { interface: 'fulfilment-hub/order_source', op, version: pin(op) },
+      })),
+      events: { emits: SOURCE_EMITS.map((name) => ({ name })) },
+    };
+  }
+
+  it('passes an order source pinning every op it has at 1.12.0 (the Shopify shape)', () => {
+    const minor = (v: string) => Number(v.split('.')[1]);
+    const exists = (op: string) => minor(ORDER_SOURCE_OPS.find((o) => o.name === op)!.optionalSince ?? '1.0.0') <= 12;
+    const report = checkAdapterManifest(fullSourceManifest(() => '1.12.0', exists), 'order_source');
+    expect(failed(report), formatReport(report)).toEqual([]);
+  });
+
+  it('passes an order source pinning every 1.0.0 op at exactly 1.0.0', () => {
+    const report = checkAdapterManifest(
+      fullSourceManifest((op) => ORDER_SOURCE_OPS.find((o) => o.name === op)!.optionalSince ?? '1.0.0'),
+      'order_source',
+    );
+    expect(failed(report), formatReport(report)).toEqual([]);
+  });
+
+  it('fails a 1.0.0 op pinned below 1.0.0, outside 1.x, as a range, or as a non-string', () => {
+    for (const v of ['0.9.0', '2.0.0', '1.x', '^1', '1.2', 1, null, undefined]) {
+      const report = checkAdapterManifest(
+        fullSourceManifest((op) => (op === 'describe' ? v : '1.14.0')),
+        'order_source',
+      );
+      expect(failed(report), String(v)).toEqual(['provides.describe.version']);
+    }
+  });
+
+  it('still demands the exact 1.0.0 pin from a fulfilment provider', () => {
+    const m = providerManifest();
+    (m.cross_tenant_tools as { provides: { version: string } }[])[0]!.provides.version = '1.12.0';
+    expect(failed(checkAdapterManifest(m, 'fulfilment_provider'))).toEqual(['provides.describe.version']);
+  });
+
+  it('fails an optionalSince op pinned below its version', () => {
+    const report = checkAdapterManifest(
+      fullSourceManifest((op) => (op === 'get_stock_levels' ? '1.13.0' : '1.14.0')),
+      'order_source',
+    );
+    expect(failed(report)).toEqual(['provides.get_stock_levels.version']);
+  });
+
+  it('passes an order source that claims none of the optional ops', () => {
+    const optional = new Set(ORDER_SOURCE_OPS.filter((o) => o.optionalSince).map((o) => o.name));
+    const m = fullSourceManifest(() => '1.0.0');
+    m.tools = (m.tools as { name: string }[]).filter((t) => !optional.has(t.name.replace('tiny_src_', '')));
+    m.cross_tenant_tools = (m.cross_tenant_tools as { tool_name: string }[]).filter(
+      (t) => !optional.has(t.tool_name.replace('tiny_src_', '')),
+    );
+    const report = checkAdapterManifest(m, 'order_source');
+    expect(failed(report), formatReport(report)).toEqual([]);
   });
 
   it('fails a write op with no effects: write', () => {

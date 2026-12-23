@@ -3,14 +3,14 @@
  * key is dropped on the wire, so these assert the compiler refuses it.
  */
 import { describe, expectTypeOf, it } from 'vitest';
-import type { SprigrHostApis } from '../src/index';
+import type { SprigrHostApis, SprigrSchedulesApi } from '../src/index';
 
 declare const sprigr: SprigrHostApis;
 
 describe('SprigrHostApis', () => {
-  it('exposes every namespace the wrapper serves', () => {
+  it('exposes the namespaces the wrapper serves, without the retired fulfillment_services', () => {
     expectTypeOf<keyof SprigrHostApis>().toEqualTypeOf<
-      'usage' | 'acl' | 'connect' | 'integrations' | 'run_workflow' | 'browser' | 'schedules' | 'store' | 'collections' | 'fulfillment_services' | 'ftp'
+      'usage' | 'acl' | 'connect' | 'integrations' | 'run_workflow' | 'browser' | 'schedules' | 'store' | 'collections' | 'ftp'
     >();
   });
 
@@ -24,15 +24,25 @@ describe('SprigrHostApis', () => {
     sprigr.collections.ingest({ collection: 'c', records: [], merge_policy: 'source_priority' });
   });
 
-  it('schedules.create needs exactly one of cron or fireAt and refuses pipe tasks', () => {
-    sprigr.schedules.create({ name: 'n', cron: '0 * * * *', prompt: 'p' });
-    sprigr.schedules.create({ name: 'n', fireAt: '2026-11-02T00:00:00Z', taskType: 'reminder', reminderMessage: 'r' });
-    // @ts-expect-error both triggers
-    sprigr.schedules.create({ name: 'n', cron: '0 * * * *', fireAt: '2026-11-02T00:00:00Z' });
-    // @ts-expect-error no trigger
-    sprigr.schedules.create({ name: 'n', prompt: 'p' });
-    // @ts-expect-error pipe is refused
-    sprigr.schedules.create({ name: 'n', cron: '0 * * * *', taskType: 'pipe' });
+  it('collections take what the platform added since: prune, sums, list fields, dry runs and history pages', () => {
+    sprigr.collections.prune({ collection: 'c', field: 'run_id', keep: ['r2'], cursor: null, max_records: 500 });
+    // @ts-expect-error keep is required: without it the route refuses the call
+    sprigr.collections.prune({ collection: 'c', field: 'run_id' });
+    sprigr.collections.query({ collection: 'c', aggregations: [{ name: 'total', op: 'sum', field: 'amount', group_by: 'status' }, { name: 'n', op: 'count' }] });
+    // @ts-expect-error the route refuses a sum with no field
+    sprigr.collections.query({ collection: 'c', aggregations: [{ name: 'total', op: 'sum' }] });
+    // @ts-expect-error the route refuses a count with a field
+    sprigr.collections.query({ collection: 'c', aggregations: [{ name: 'n', op: 'count', field: 'amount' }] });
+    sprigr.collections.define({
+      scope: 'company', name_suffix: 's', description: 'd', key: { strategy: 'natural', fields: ['id'] },
+      fields: [{ name: 'id' }, { name: 'tags', type: 'list', items: 'string', facet: true }],
+    });
+    sprigr.collections.ingest({ collection: 'c', records: [], dry_run: true });
+    sprigr.collections.history({ collection: 'c', limit: 50, page: 2 });
+  });
+
+  it('schedules is the API typed beside its own request and results', () => {
+    expectTypeOf(sprigr.schedules).toEqualTypeOf<SprigrSchedulesApi>();
   });
 
   it('usage.report takes a string dedupId only', () => {
@@ -41,11 +51,13 @@ describe('SprigrHostApis', () => {
     sprigr.usage.report({ billedTokens: 10, dedupId: null });
   });
 
-  it('store values are strings and get resolves null for a miss', () => {
+  it('store values are strings, get resolves null for a miss, and a call can be cut short', () => {
     expectTypeOf(sprigr.store.get('k')).resolves.toEqualTypeOf<string | null>();
     expectTypeOf(sprigr.store.list()).resolves.toEqualTypeOf<string[]>();
     // @ts-expect-error the store holds strings only
     sprigr.store.put('k', { a: 1 });
+    sprigr.store.get('k', { timeoutMs: 2000, signal: new AbortController().signal });
+    sprigr.store.put('k', 'v', { ttlSeconds: 60, timeoutMs: 2000 });
   });
 
   it('ftp and connect use the wire spellings', () => {
@@ -55,10 +67,12 @@ describe('SprigrHostApis', () => {
     sprigr.connect.complete({ viewer_token: 'v', bind: { kind: 'agent', agent_id: 'a' }, account: { email: 'e' } });
     // @ts-expect-error an agent bind needs agent_id
     sprigr.connect.complete({ viewer_token: 'v', bind: { kind: 'agent', agentId: 'a' }, account: { email: 'e' } });
+    sprigr.connect.restored('u:1');
+    sprigr.connect.checkAgentBind('agt', 'e', { recheck: true });
   });
 
   it('run_workflow resolves a result instead of throwing', () => {
     expectTypeOf(sprigr.run_workflow('wf', { timeout_ms: 500 })).resolves.toHaveProperty('ok');
-    expectTypeOf(sprigr.fulfillment_services.update()).resolves.toBeNever();
+    expectTypeOf(sprigr.run_workflow('wf')).resolves.toHaveProperty('timedOut');
   });
 });

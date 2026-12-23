@@ -58,6 +58,18 @@ Put `.theme-dark` on your dashboard root for dark mode, and one of `.density-com
 | `ToastProvider`, `useToast` | Bottom-right auto-dismissing toasts. |
 | `TONE_C` | The shared tone-to-CSS-var map used by timelines, tiles and toasts. |
 | `relTime`, `relFromMs`, `ageLabel`, `money` | Formatting helpers. |
+| `invokeTool`, `useTool`, `readInstallIdFromHash`, `gatewayBase` | Calling this install's tools from the dashboard. See below. |
+
+### Calling your app's tools
+
+A dashboard opens with `#install_id=...` in its URL and the user's session cookie. `invokeTool` reads that id and POSTs `{ args }` to the gateway, staging on a staging host and prod otherwise:
+
+```tsx
+const rows = await invokeTool<Row[]>("orders_list", { page: 2 });
+const { data, loading, error, reload } = useTool<Row[]>("orders_list", { page });
+```
+
+It returns the reply's `result`. A non-2xx reply throws an error naming the tool, the status and the response body, and a URL with no valid install id throws before any request. `useTool(null)` stays idle. Pass `{ base }` as the third argument to `invokeTool` to point it at another gateway, such as a local stack.
 
 ### AuditTimeline event tones
 

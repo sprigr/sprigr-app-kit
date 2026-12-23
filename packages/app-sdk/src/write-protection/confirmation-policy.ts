@@ -27,6 +27,12 @@ export interface PolicySource {
    * turn (the card) instead of twice.
    */
   approval?: ApprovalCoverage;
+  /**
+   * Actions that never deliver a message to a person. Each gets
+   * `deliversMessage: false` on its rule (sprigr-team decision 0414). A name
+   * with no rule throws, because it would declare nothing.
+   */
+  noMessage?: Iterable<string>;
 }
 
 /**
@@ -77,6 +83,12 @@ export function buildConfirmationPolicy(src: PolicySource): ConfirmationPolicy {
   const cov = coverageSets(src.approval);
   for (const name of cov?.covered ?? []) {
     if (actions[name] && !cov?.conditional.has(name)) actions[name] = { ...actions[name], attended: 'approval_card' };
+  }
+  for (const name of src.noMessage ?? []) {
+    const rule = actions[name];
+    if (!rule) throw new Error(`buildConfirmationPolicy: noMessage names "${name}", which has no rule`);
+    if (rule.deliversMessage === true) throw new Error(`buildConfirmationPolicy: noMessage names "${name}", whose rule says deliversMessage: true`);
+    actions[name] = { ...rule, deliversMessage: false };
   }
   return { actions: Object.fromEntries(Object.entries(actions).sort(([a], [b]) => a.localeCompare(b))) };
 }
@@ -187,7 +199,14 @@ export function checkConfirmationPolicy(input: PolicyCheckInput): string[] {
     if (!cov?.covered.has(name)) out.push(`approval.conditional: "${name}" has no approval spec (not in covered)`);
   }
 
+  if (input.policy.deliversMessage !== undefined) {
+    out.push("policy: deliversMessage belongs on an action rule; a whole tool declares the manifest's delivers_message");
+  }
+
   for (const [name, rule] of Object.entries(actions)) {
+    if (rule.deliversMessage !== undefined && typeof rule.deliversMessage !== 'boolean') {
+      out.push(`${name}: deliversMessage must be a boolean (got ${JSON.stringify(rule.deliversMessage)})`);
+    }
     out.push(...attendedFindings(name, rule, input.approval ?? null));
     if (!registry.has(name)) out.push(`dead rule: "${name}" is not in the registry, so it gates nothing`);
     if (!rule.always && conditions(rule).length === 0) out.push(`${name}: rule says nothing (no always, no when)`);

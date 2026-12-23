@@ -31,6 +31,10 @@ and the fakes apply the platform's rules, not a restatement of them. That direct
 published unchanged. To update this package, copy the directory again and
 bump the version: the platform and the apps must agree on every rule.
 
+From 0.3.0 a `home` block may declare `identity` with `provides: []`: the app
+answers the connection read without feeding Home (sprigr-team decision 0408).
+It still names its routed Home tool, which serves the identity read.
+
 ## Write a Home tool
 
 The platform calls your manifest's `home.tool` (`get_<slug>_home`, `internal: true`)
@@ -127,6 +131,24 @@ local-midnight window for the day and zone, daylight saving included.
 `sortBy: 'field:asc|desc'`, paging and `attributesToRetrieve`. Every write
 rejects with `err.code === 'home_read_only'` and is listed in
 `refusedWrites`.
+
+## Telling Home your data changed
+
+```ts
+import { invalidateHome } from '@sprigr/apps-home';
+
+await invalidateHome(env, { provider: 'money' });
+```
+
+Call it after a write that changes what a provider answers. It uses
+`env.SPRIGR.home.invalidate` when the handler has it, and otherwise POSTs to
+the platform with the install token, so an inline route (a webhook receiver, a
+public API) can call it too. It never throws and gives up on either path after
+2 s: a failure resolves `{ ok: false, error }` and logs one `[home-invalidate]`
+warning (`no_route`, with neither path available, is not logged), and the
+provider's `ttl_seconds` is the backstop. On a Home dispatch, where reading
+`env.SPRIGR` throws, it resolves `home_read_only` and sends nothing: the
+install-token POST is not a way around the read-only guard.
 
 ## Lower level
 

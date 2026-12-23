@@ -293,9 +293,10 @@ After [sprigr-team #836] + [#851], every per-install WFP script gets these bindi
 | `KV` | KV namespace | per-install, allocated on first build | Cache / settings KV (optional, only emitted if used) |
 | `IMAGES` | Workers Images binding | platform | Image transforms |
 | `INSTALL_ID` | plain_text | `app_installations.id` | OAuth state, webhook URLs, audit row stamping |
+| `SPRIGR_INSTALL_URL` | plain_text | `<portal>/dashboard/apps/installed/<INSTALL_ID>`: `https://team.sprigr.com/...` (prod) or `https://staging-team.sprigr.com/...` (staging), no trailing slash (sprigr-team #13588) | The install's page in the Sprigr portal, where a person manages it. Use it whenever a notice or your agent must tell someone where to fix something (reconnect, re-sign-in, pick a business). Append your own path for a deeper page: `${env.SPRIGR_INSTALL_URL}/settings`. Absent when the uploader has no portal URL configured, so treat it as optional and fall back to no link rather than hard-coding a host |
 | `COMPANY_ID` | plain_text | `app_installations.company_id` | Stamp on outbound requests |
 | `APP_SLUG` | plain_text | `marketplace_apps.slug` | Self-identification in logs |
-| `COMPANY_TIMEZONE` | plain_text | `companies.timezone`, only when it is a valid IANA zone (sprigr-team #11038) | The tenant's "today" or a local cut-off. Read it with `getCompanyTimezone(env)` (app-sdk 0.24.0), which returns `undefined` rather than a default when the company has no zone. Fixed at upload: a zone change reaches the install on its next build |
+| `COMPANY_TIMEZONE` | plain_text | `companies.timezone`, only when it is a valid IANA zone (sprigr-team #11038) | The tenant's "today" or a local cut-off. Read it with `getCompanyTimezone(env)` (app-sdk 0.24.0), which returns `undefined` rather than a default when the company has no zone; for the day itself use `companyToday` (below). Fixed at upload: a zone change reaches the install on its next build |
 | `SPRIGR_INSTALL_TOKEN` | plain_text | HMAC, signed at upload | Bearer for every `env.SPRIGR.*` call back to the platform |
 | `SPRIGR_PLATFORM_BASE` | plain_text | env-aware URL | The platform host `env.SPRIGR` calls: `https://webhooks.sprigr.com` (prod) or `https://staging-webhooks.sprigr.com` (staging). Read it from env; never hard-code it. It is not the API gateway, which does not serve `/internal/*` |
 | Plus every manifest `secrets[]` entry | secret_text | the install's encrypted secret store | Per-install OAuth keys, webhook signing keys, etc. Bound at runtime only, never at build time |
@@ -311,6 +312,7 @@ export interface ProcoreEnv {
   PROCORE_CLIENT_ID: string;
   PROCORE_CLIENT_SECRET: string;
   INSTALL_ID?: string;     // populated post-#851
+  SPRIGR_INSTALL_URL?: string;  // the install's portal page, when bound
   COMPANY_ID?: string;
   APP_SLUG?: string;
   COMPANY_TIMEZONE?: string;   // the company's IANA zone, when it has one
@@ -337,6 +339,29 @@ const { env } = await getCloudflareContext({ async: true });
 // call sites and had to fix them in v0.2.6.
 const { env } = await getCloudflareContext<ProcoreEnv>();
 ```
+
+### "Today" is the tenant's day, not the UTC day
+
+Your worker runs in UTC. `new Date().toISOString().slice(0, 10)` is the UTC day: in Sydney that is yesterday until 10 or 11am, and on the US west coast it is tomorrow from the afternoon. Use the UTC day for anything a person sees or a provider stores (a default payment date, a timecard, "days overdue", a daily sales bucket, a "today" range) and the customer gets the wrong day (sprigr-team#15956).
+
+Resolve the day with `companyToday` from `@sprigr/apps-app-sdk` (0.65.0):
+
+```ts
+import { addDays, companyToday, startOfLocalDay } from '@sprigr/apps-app-sdk';
+
+const providerZone = await readOrgTimezone(env); // the Xero org, simPRO business, Shopify shop; null if none
+const today = companyToday(env, { providerZone });
+// { date: '2026-11-18', zone: 'Australia/Sydney', source: 'provider' | 'company' | 'utc' }
+const dueDefault = addDays(today.date, 30);
+const since = startOfLocalDay(Date.now(), today.zone); // unix ms of local midnight
+```
+
+The precedence is fixed: the provider's own zone first, because the provider's records use it; then the company zone (`COMPANY_TIMEZONE`); then UTC. An invalid or empty provider zone falls through rather than throwing.
+
+- Echo `today.zone` (and `today.date` as `as_of`) in read results, so the agent can say which day and zone a figure used.
+- Use `addDays` on dates, never `ms + n * 86_400_000` on a local midnight: a DST change day is 23 or 25 hours long.
+- `source: 'utc'` means neither the provider nor the company has a zone. Say so rather than presenting the UTC day as local.
+- Keep UTC for housekeeping (TTLs, sweep cut-offs, cursors). Nobody reads those as a day.
 
 ### Never rebuild the dispatch env by spread (`{ ...env }` loses every binding)
 
@@ -433,7 +458,7 @@ Tool / event / webhook handlers also get an injected `env.SPRIGR` host object. E
 | `emit(name, payload, opts?)` | Emit a marketplace event (subscribers / cross-tenant fan-out) |
 | `collections.{define,ingest,ingestFromTable,query,reconcile,describe,history}` | Typed + faceted data store (see below) |
 | `data.{import,partialUpdate,search,get,delete,listIds,exists}` | Raw private discovery index (`<companyId>-app-<slug>`) for search-then-fetch-live; `partialUpdate` merges fields without a read; `delete`/`listIds`/`exists` maintain a mirror (see below) |
-| `schedules.create(args)` | Self-provision an agent-side scheduled task |
+| `schedules.{create,list,delete}` | Self-provision an agent-side scheduled task; `taskType: 'app_tool'` with `tool` and `args` runs one of your tools on each fire as the signed-in person who created it. `list()` and `delete({ id })` see only the schedules your install created at runtime (types: `SprigrSchedulesApi`) |
 | `integrations.invoke(req)` / `invoke(tool, args)` | Call a built-in integration / cross-tenant tool |
 | `run_workflow(id, opts)` | Synchronously run a tenant workflow (Decision Points) |
 | `inbox.append(args)` / `registerChannel(...)` / `usage.report(...)` | Inbox mirror, shared-channel routing, usage metering |
@@ -691,7 +716,7 @@ Make `category` a stable outcome name (`webhook.ok`, `webhook.duplicate`, `sync.
 
 **Caps are rejections, not truncation.** An oversize or malformed entry THROWS synchronously, naming the field, its length and the cap, and nothing is sent; the platform applies the same caps and answers 400 (`summary_too_long`, `detail_too_long`, `metadata_too_large`, `too_many_entries`, `invalid_category`) with `max` and `length` in the body, all-or-nothing for a batch. Fix the entry (move the long part into `metadata`, split rows); never slice it yourself. **Fire-and-forget after validation.** The host member registers its fetch with `ctx.waitUntil`, so the row lands even when you do not await it, and the promise never rejects: `{ ok: true, written }` or `{ ok: false, error, status?, detail? }` (also a `console.warn`).
 
-Inline route handlers do not get `env.SPRIGR`, so use the SDK there: `logToPlatform(env, entry, { waitUntil: ctx.waitUntil.bind(ctx) })` picks the injected member when present and otherwise POSTs `{ entries }` to `${SPRIGR_PLATFORM_BASE}/internal/wfp/log` with the `SPRIGR_INSTALL_TOKEN` bearer (5s timeout, never throws after validation); `withSprigrLogFallback(env, { waitUntil })` installs `env.SPRIGR.log` once for many call sites, composable with `withSprigrEmitFallback`. Declare the member on your env type as `log?: SprigrLogFn` (optional: wrapper builds older than sprigr-team#7214 do not carry it; the SDK helpers degrade to the HTTP path). `validateLogEntries` is exported on its own for tests and for hand-rolled transports.
+Inline route handlers do not get `env.SPRIGR`, so use the SDK there: `logToPlatform(env, entry, { waitUntil: ctx.waitUntil.bind(ctx) })` picks the injected member when present and otherwise POSTs `{ entries }` to `${SPRIGR_PLATFORM_BASE}/internal/wfp/log` with the `SPRIGR_INSTALL_TOKEN` bearer (never throws after validation). `timeoutMs` (default 5 s) bounds the wait on both paths: from app-sdk 0.69.2 a hung injected member resolves `{ ok: false, error: 'log_timeout' }` and the host still delivers the row through `ctx.waitUntil`; `withSprigrLogFallback(env, { waitUntil })` installs `env.SPRIGR.log` once for many call sites, composable with `withSprigrEmitFallback`. Declare the member on your env type as `log?: SprigrLogFn` (optional: wrapper builds older than sprigr-team#7214 do not carry it; the SDK helpers degrade to the HTTP path). `validateLogEntries` is exported on its own for tests and for hand-rolled transports.
 
 ### Feeding the Sprigr Home: the `home` block and `env.SPRIGR.home.invalidate`
 
@@ -723,7 +748,8 @@ const r = await fetch(`${base}/chat/completions`, {
 With the OpenAI SDK (or any tool that reads `OPENAI_BASE_URL` / `OPENAI_API_KEY`), set `base_url` to the prefix and `api_key` to `SPRIGR_INSTALL_TOKEN`.
 
 - **Auth**: the same per-install HMAC token as `env.SPRIGR.emit()`. The platform re-checks `app_installations.status='active'` per call.
-- **Billing**: real input/output/cached token counts land under `agent_id = app:{slug}:{company_id}`. Known models price from the platform model table; unknown models bill at a flat $1-wholesale/1M-tokens rate. There is **no model allowlist** — but you also can't pick a model the platform key can't reach.
+- **Billing**: real input/output/cached token counts land under `agent_id = app:{slug}:{company_id}`. Each model prices from the platform model table.
+- **Models**: only a model on the platform's list is sent; any other is refused with 403 `model_not_listed`. `GET /internal/wfp/ai/models` returns the list. Declare the ones your app uses in the manifest, `"ai": { "models": ["gpt-4o-mini"] }`, and the platform refuses it any other with 403 `model_not_declared` (see [`ai`](reference/manifest.md#ai)). Without the block, an app may call any listed model.
 - **Limits**: non-streaming only (`stream: true` returns 400 — usage can't be metered mid-stream). Endpoints with no `usage` object (e.g. image generation) still count as one API call but bill 0 tokens.
 - **The platform key never leaves Cloudflare**; your install token is stripped before the request is forwarded to OpenAI.
 
@@ -745,7 +771,7 @@ What happens server-side:
 
 ### Install
 - A user clicks Install in the portal → `POST /api/data/apps/:slug/install` → provisioning's `handleAppInstall` creates an `app_installations` row → `provisionMarketplaceInstall` creates a `websites` row (slug shape: `<appSlug>-<lastEightOfInstallId>`, e.g. `procore-5oema5wd`) → grants the installer access in `website_users` → enqueues a build job to `BUILD_JOBS_QUEUE`.
-- The build-runner installs strictly from your lockfile (`pnpm install --frozen-lockfile`), runs the framework build (OpenNext for Next.js) and uploads the bundle to WFP as one script per deployment. A version is compiled once; every other install of that version reuses the compiled output with its own bindings.
+- The build-runner installs strictly from your lockfile (`pnpm install --frozen-lockfile`), runs the framework build (OpenNext for Next.js, at a version the platform picks from your `next` version, not your `@opennextjs/cloudflare` pin; see build-guide ground rule 4) and uploads the bundle to WFP as one script per deployment. A version is compiled once; every other install of that version reuses the compiled output with its own bindings.
 - Build-runner's `site-resources.ts` allocates the per-install D1 + KV if missing, then attaches all the bindings above.
 - After upload, `applyMigrationsForBuild` runs the manifest's `migrations[]` against the per-install D1.
 
@@ -816,6 +842,10 @@ Common failure modes:
 - **"redirect uri is malformed or doesn't match"** → either you're hitting a stale OAuth state from before you fixed the redirect URI, OR the Procore dev app hasn't been registered with the staging bouncer URL. Solution: refresh, then check the URL in the address bar — `redirect_uri=staging-oauth-bouncer.sprigr.com/...` is correct.
 - **`state.installId='unknown'`** → the install was built before #851 and `env.INSTALL_ID` is unbound. Solution: bump app version, trigger `/install/upgrade`.
 - **CSRF mismatch on callback** → state's `csrf` isn't matching the install D1's `oauth_csrf` setting. Usually happens when you start two OAuth flows in parallel (each clobbers the other). Fix: just retry from scratch.
+
+### Computed figures
+
+A tool answer that sums, counts or averages over rows carries `complete` and `rows_counted` (plus `cap` and `error` when they apply), and a read cut short returns a `resume` token, never a bare total. See `marketplace-app-development.md`, "6d. Computed figures say what they covered".
 
 ## 7. Local dev
 

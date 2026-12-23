@@ -1,7 +1,8 @@
 /**
  * Types for the `env.SPRIGR` namespaces the platform wrapper serves but the
  * SDK did not type: usage, acl, connect, integrations, run_workflow, browser,
- * schedules, store, collections, fulfillment_services and ftp (#247).
+ * store, collections and ftp (#247). `schedules`, and `connect.restored` and
+ * `reportState`, are typed beside their helpers and only composed here.
  *
  * Field names are spelled as the wrapper and the platform route read them.
  * A misspelled key is dropped on the wire rather than refused, so the types
@@ -11,6 +12,9 @@
  * Unless noted, a method rejects on failure with an Error carrying `code`
  * (the platform's `error`, or a per-method fallback) and `status`.
  */
+
+import type { SprigrConnectApi } from './connection-lost';
+import type { SprigrSchedulesApi } from './index';
 
 /** A platform JSON body the wrapper returns as-is. */
 export type SprigrPlatformBody = Record<string, unknown>;
@@ -68,7 +72,8 @@ export interface SprigrConnectDisconnectInput {
   account_email?: string;
 }
 
-export interface SprigrConnectApi {
+/** The rest of `env.SPRIGR.connect`, beside {@link SprigrConnectApi}. Apps report a lost connection with `reportConnectionLost`. */
+export interface SprigrConnectFlowApi {
   checkAgentBind(agentId: string, email: string, opts?: SprigrConnectCheckAgentBindOpts): Promise<SprigrPlatformBody & { allowed: boolean }>;
   complete(input: SprigrConnectCompleteInput): Promise<SprigrPlatformBody & { ok?: boolean; actor_key?: string }>;
   disconnect(input: SprigrConnectDisconnectInput): Promise<SprigrPlatformBody>;
@@ -130,32 +135,6 @@ export interface SprigrBrowserApi {
   fetch(url: string, opts?: SprigrBrowserFetchOpts): Promise<SprigrPlatformBody>;
   screenshot(url: string, opts?: { fullPage?: boolean }): Promise<SprigrPlatformBody>;
   session: SprigrBrowserSessionApi;
-}
-
-// ---------------------------------------------------------------- schedules
-
-interface SprigrScheduleCreateBase {
-  name: string;
-  /** Defaults to 'message'. 'pipe' is refused. */
-  taskType?: 'message' | 'reminder' | 'script';
-  /** Required when taskType is 'message'. */
-  prompt?: string;
-  agentSlug?: string;
-  reminderMessage?: string;
-  notifyChannel?: 'webchat' | 'whatsapp' | 'telegram' | 'none';
-  scriptPath?: string;
-  timezone?: string;
-  enabled?: boolean;
-}
-
-/** Exactly one of `cron` or `fireAt`; any other field is refused with unsupported_field. */
-export type SprigrScheduleCreateInput =
-  | (SprigrScheduleCreateBase & { cron: string; fireAt?: never })
-  | (SprigrScheduleCreateBase & { fireAt: string; cron?: never });
-
-export interface SprigrSchedulesApi {
-  /** Idempotent on `name`: a repeat returns the existing schedule with `existing: true`. */
-  create(input: SprigrScheduleCreateInput): Promise<SprigrPlatformBody & { scheduleId: string; agentSlug: string; existing: boolean }>;
 }
 
 // ---------------------------------------------------------------- store
@@ -258,16 +237,6 @@ export interface SprigrCollectionsApi {
   clear(input: { collection: string; cursor?: string | null; max_records?: number }): Promise<SprigrPlatformBody | null>;
 }
 
-// ---------------------------------------------------------------- fulfillment_services
-
-export interface SprigrFulfillmentServicesApi {
-  register(input: { serviceKey: string; serviceName: string } & Record<string, unknown>): Promise<SprigrPlatformBody>;
-  list(input?: Record<string, unknown>): Promise<SprigrPlatformBody>;
-  /** Always rejects with code not_supported. */
-  update(): Promise<never>;
-  delete(input: { serviceKey: string } & Record<string, unknown>): Promise<SprigrPlatformBody>;
-}
-
 // ---------------------------------------------------------------- ftp
 
 export interface SprigrFtpUploadInput {
@@ -290,17 +259,19 @@ export interface SprigrFtpApi {
 
 // ---------------------------------------------------------------- composed
 
-/** The namespaces above, as they appear on `env.SPRIGR`. Intersect with the other typed APIs your app uses. */
+/**
+ * The namespaces above, as they appear on `env.SPRIGR`. Intersect with the other typed APIs your app uses.
+ * `fulfillment_services` is left out: the platform retired it and every call rejects (sprigr-team#14832).
+ */
 export interface SprigrHostApis {
   usage: SprigrUsageApi;
   acl: SprigrAclApi;
-  connect: SprigrConnectApi;
+  connect: SprigrConnectApi & SprigrConnectFlowApi;
   integrations: SprigrIntegrationsApi;
   run_workflow: SprigrRunWorkflow;
   browser: SprigrBrowserApi;
   schedules: SprigrSchedulesApi;
   store: SprigrStoreApi;
   collections: SprigrCollectionsApi;
-  fulfillment_services: SprigrFulfillmentServicesApi;
   ftp: SprigrFtpApi;
 }

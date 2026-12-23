@@ -17,9 +17,10 @@ The package owns everything that must behave the same for every provider:
 
 | Concern | What the package guarantees |
 |---|---|
-| Principal grammar | `user:` / `group:` / `org:` / `public`, byte-identical to the platform (`__tests__/doc-acl-platform-parity.test.ts`, a fixture generated from sprigr-team `packages/shared/src/utils/doc-acl.ts`) |
+| Principal grammar | `user:` / `group:` / `org:` / `public`, byte-identical to the platform (`__tests__/doc-acl-platform-parity.test.ts`, a fixture generated from sprigr-team `packages/shared/src/utils/doc-acl.ts`). A principal may hold no whitespace, U+0085 included, which the engine trims and JS does not. `keepValidPrincipals(candidates, scope)` drops invalid ones and warns once without the values |
 | Fail closed | A file whose permissions cannot be read is skipped, never stamped `public`. A row whose principals do not validate is never sent, so one bad row cannot reject a whole batch |
 | Cursor discipline | The cursor moves only after its rows are imported, seen IDs recorded, deletions applied and events emitted. Any failure keeps the old cursor |
+| Caught-up passes | A pass that moved nothing (same cursor, nothing indexed or skipped, last status ok) writes no state row until `last_indexed_at` is older than `CURSOR_HEARTBEAT_MS` (30 min; `cursorHeartbeatMs` overrides it), so `listEnabled` keeps its order. It counts the content-fill queue once (sprigr-app-kit#292) |
 | Unreadable permissions | A transient permission failure holds the cursor at that page so the file is retried (sprigr-apps#2419), bounded by `MAX_UNRESOLVED_HOLD_MS` |
 | Content | Text-like files up to 256 KB, native exports, and PDF/OOXML through the platform extract bridge (5 per pass, staged under random single-use keys); pptx drains as a durable job. Binaries of 16 MiB or more stay metadata-only. Text is capped at 32000 chars, and a cut is logged and marked |
 | Content backlog | A file the pass could not fetch text for (the deadline passed, the 5-binary cap was spent, its drive answered 429, or the fetch threw) is queued for a content fill and filled by later passes of the same scope, 4 rows at a time (sprigr-apps#2725); `outcome.contentPending` counts what still waits (sprigr-apps#2702) |
@@ -56,6 +57,39 @@ export async function runIndexFiles(env: DropboxEnv) {
   await drainPendingExtractions(store, env); // its own 15 s slice
 }
 ```
+
+## Timing a tick that runs long
+
+When a tick runs past its budget, the step that was running tells you little.
+`newCallTiming` records each call's count, total and slowest ms, and the ms it
+ran past the deadline (`late`, the column to read):
+
+```ts
+const timing = newCallTiming({ deadlineAt: deadline.at, now });
+const timedEnv = withD1Timing(withCallTiming(env, timing), timing); // files.*, data.*, emit, d1.*
+const adapter = timeAdapter(myAdapter, timing, 'ms');              // ms.fullWalk, ms.downloadBinary, ...
+await timing.time('step.pass', () => indexActorFiles(adapter, store, timedEnv, scope, { deadline }));
+log({ calls: callsForRow(timing.calls), open: timing.open(), untimed: timing.untimed() });
+```
+
+`callsForRow` keeps the slowest calls within a size cap (default 1,800 chars) and counts the rest in `_omitted`.
+
+A tick the dispatch wall cuts never reaches that log line. `watchLate` writes a
+row at a mark short of the wall instead: once, never after `stop()`, with a
+failing write warned rather than thrown into the tick.
+
+```ts
+const late = watchLate({
+  lateAfterMs: 100_000,                       // the app's own mark
+  onLate: (elapsedMs) => log({ elapsedMs, ...lateTimingFields(timing) }),
+  waitUntil: ctx.waitUntil.bind(ctx),
+  label: '[my-tick]',
+});
+try { await runTick(); } finally { late.stop(); await late.settled(); }
+```
+
+`lateTimingFields` returns `{ calls, open, untimed }` (calls capped at 1,200
+chars by default); the row's category, key names and writer stay with the app.
 
 ## Worked example: a Dropbox adapter
 

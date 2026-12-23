@@ -28,3 +28,10 @@ export { ToastProvider, useToast } from './kit/toast';
 export { TONE_C, type Tone } from './kit/tones';
 export { relTime, relFromMs, ageLabel, toEpochMs } from './kit/time';
 export { money } from './kit/money';
+export {
+  gatewayBase,
+  readInstallIdFromHash,
+  invokeTool,
+  type InvokeToolOptions,
+} from './kit/gateway';
+export { useTool, type ToolData } from './kit/useTool';

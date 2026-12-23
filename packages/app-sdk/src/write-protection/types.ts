@@ -54,6 +54,17 @@ export interface ConfirmRule {
    * and keeps asking twice.
    */
   attended?: 'approval_card';
+  /**
+   * ACTION RULES ONLY (`actions[name]`): whether the action delivers a message
+   * to a person. `false` (an order, a record update, a refund) lets a workflow
+   * step's standing-approval card hide "let it message anyone its code picks",
+   * once every call on the card says `false`. `true` (an email, a chat) makes a
+   * workflow step report a failed call as not sent. Unset when unsure.
+   * Set `false` through `noMessage` on the policy builders. A whole tool uses
+   * the manifest's `delivers_message` instead; publish refuses this key there
+   * (sprigr-team decision 0414).
+   */
+  deliversMessage?: boolean;
 }
 
 export interface ConfirmCondition {
@@ -134,6 +145,13 @@ export interface AppApprovalEnvelope {
    * person's verified address; an older platform ignores the field.
    */
   audience?: AppApprovalAudience;
+  /**
+   * Technical context for the person deciding: an id, the query, the raw
+   * change. The card shows it collapsed under the summary (sprigr-team
+   * decision 0360). Display only and not part of the hash. Keep the plain
+   * account in `question` and `summary`; an older platform ignores this.
+   */
+  details?: string;
 }
 
 /** `_approval.audience`: every address the call delivers to, and how it is sent. */
@@ -142,6 +160,14 @@ export interface AppApprovalAudience {
   recipients: string[];
   /** 'actor': through the actor's own per-actor connection. 'other': a shared, delegate or service mailbox. */
   sender: 'actor' | 'other';
+  /**
+   * `names[i]` is the display name of `recipients[i]`, '' when unknown, at
+   * most 128 chars each (sprigr-team decision 0318). An unattended workflow
+   * step may only reach people it names; a name lets "message Riley" match
+   * Riley's address. Exactly one entry per recipient, or the platform drops
+   * the whole audience. Optional; an older platform ignores it.
+   */
+  names?: string[];
 }
 
 /** A slot bound to an argument name or dotted path, or a value you state. */
