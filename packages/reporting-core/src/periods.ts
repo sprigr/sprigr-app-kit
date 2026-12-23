@@ -327,7 +327,9 @@ function wholeMonths(window: PeriodWindow): number | null {
 export function comparisonWindow(window: PeriodWindow, kind: 'previous_year' | 'previous_period' | { years_back: number }): PeriodWindow {
   if (kind !== 'previous_period') {
     const months = kind === 'previous_year' ? 12 : kind.years_back * 12;
-    return { from: addMonths(window.from, -months), to: addMonths(window.to, -months) };
+    const to = addMonths(window.to, -months);
+    // `to` is exclusive: an end of 29 February that clamps to the 28th would drop the 28th, so it is 1 March.
+    return { from: addMonths(window.from, -months), to: to.slice(8) === window.to.slice(8) ? to : addDays(to, 1) };
   }
   const months = wholeMonths(window);
   if (months !== null) return { from: addMonths(window.from, -months), to: window.from };
