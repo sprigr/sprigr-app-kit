@@ -31,10 +31,40 @@ export interface MakeSettingsStoreOpts {
   db: D1Like;
   /** Table name. Must already exist via the app's migration. */
   table: string;
+  /**
+   * Remember what `get` read, a missing key included, for `ttlMs` in this
+   * isolate. For settings read on every request. A write through any store on
+   * the same `db` and table is seen at once here; other isolates may serve the
+   * old value until their `ttlMs` passes. Leave it out for a sync cursor or
+   * anything two isolates must agree on.
+   */
+  cached?: { ttlMs: number };
+}
+
+/** What this isolate has read of one table. `writes` tells a read that a write overtook it. */
+interface TableCache {
+  writes: number;
+  values: Map<string, { value: string | null; expires: number }>;
+}
+
+/** Keyed by the binding, so stores built per request share it and two databases never do. */
+const caches = new WeakMap<D1Like, Map<string, TableCache>>();
+/** Settings tables hold a few dozen keys. This only stops a caller-made key from growing the map for ever. */
+const MAX_CACHED_KEYS = 1_000;
+
+function cacheFor(db: D1Like, table: string): TableCache {
+  let tables = caches.get(db);
+  if (!tables) caches.set(db, (tables = new Map()));
+  let cache = tables.get(table);
+  if (!cache) tables.set(table, (cache = { writes: 0, values: new Map() }));
+  return cache;
 }
 
 export function makeSettingsStore(opts: MakeSettingsStoreOpts): SettingsStore {
-  const { db, table } = opts;
+  const { db, table, cached } = opts;
+  if (cached && !(Number.isFinite(cached.ttlMs) && cached.ttlMs > 0)) {
+    throw new Error('d1-kv: cached.ttlMs must be a number of milliseconds above 0');
+  }
   // Table name comes from the app's own manifest-declared migrations,
   // never from user input. SQLite cannot parameterise identifiers, so
   // direct interpolation is the only option. Reject anything that
@@ -42,28 +72,62 @@ export function makeSettingsStore(opts: MakeSettingsStoreOpts): SettingsStore {
   // sloppy about constants.
   assertIdent(table);
 
+  const read = async (key: string): Promise<string | null> => {
+    const row = await db
+      .prepare(`SELECT value FROM ${table} WHERE key = ?`)
+      .bind(key)
+      .first<{ value: string }>();
+    return row?.value ?? null;
+  };
+
+  // Forgets the key before the write and again after it, so a read that ran
+  // beside the write never leaves the old value behind. A failed write forgets
+  // it too: D1 may have applied it.
+  const write = async (key: string, run: () => Promise<unknown>): Promise<void> => {
+    const forget = (): void => {
+      const cache = caches.get(db)?.get(table);
+      if (!cache) return;
+      cache.writes += 1;
+      cache.values.delete(key);
+    };
+    forget();
+    try {
+      await run();
+    } finally {
+      forget();
+    }
+  };
+
   return {
     async get(key) {
-      const row = await db
-        .prepare(`SELECT value FROM ${table} WHERE key = ?`)
-        .bind(key)
-        .first<{ value: string }>();
-      return row?.value ?? null;
+      if (!cached) return read(key);
+      const cache = cacheFor(db, table);
+      const hit = cache.values.get(key);
+      if (hit && hit.expires > Date.now()) return hit.value;
+      const { writes } = cache;
+      const value = await read(key);
+      if (cache.writes === writes) {
+        if (cache.values.size >= MAX_CACHED_KEYS) cache.values.clear();
+        cache.values.set(key, { value, expires: Date.now() + cached.ttlMs });
+      }
+      return value;
     },
     async set(key, value) {
-      await db
-        .prepare(
-          `INSERT INTO ${table} (key, value, updated_at)
+      await write(key, () =>
+        db
+          .prepare(
+            `INSERT INTO ${table} (key, value, updated_at)
              VALUES (?, ?, datetime('now'))
            ON CONFLICT(key) DO UPDATE SET
              value = excluded.value,
              updated_at = datetime('now')`,
-        )
-        .bind(key, value)
-        .run();
+          )
+          .bind(key, value)
+          .run(),
+      );
     },
     async delete(key) {
-      await db.prepare(`DELETE FROM ${table} WHERE key = ?`).bind(key).run();
+      await write(key, () => db.prepare(`DELETE FROM ${table} WHERE key = ?`).bind(key).run());
     },
     async getAll() {
       const rows = await db

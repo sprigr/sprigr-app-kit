@@ -12,6 +12,22 @@ NOT NULL)`, which the app owns via its own migration:
 This is the canonical source. `sprigr-apps` apps take it from npm at an exact
 pin; the vendored mirror that repo once carried at `packages/d1-kv` is gone.
 
+## Settings read on every request (`cached`, 0.3.0)
+
+`makeSettingsStore({ db, table, cached: { ttlMs: 60_000 } })` remembers what
+`get` read, a missing key included, for `ttlMs` in the isolate that read it.
+Stores built per request share it, as long as they are given the same `db`
+binding and table.
+
+- A `set` or `delete` through any store on that `db` and table, cached or not,
+  is seen by the next `get` in the same isolate.
+- Another isolate keeps serving the old value until its own `ttlMs` passes, and
+  so does this one after a write that did not go through a store. Leave
+  `cached` out for a sync cursor, a lock, or anything two isolates must agree
+  on.
+- `getAll` always reads D1.
+- A `ttlMs` that is not a finite number above 0 throws at construction.
+
 ## At-rest encryption (`makeD1TokenStore`)
 
 `makeD1TokenStore` holds provider credentials (OAuth refresh tokens, access
