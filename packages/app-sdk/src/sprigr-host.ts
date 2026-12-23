@@ -114,8 +114,8 @@ export interface SprigrRunWorkflowOpts {
 /** What a run came to, as far as it got within `timeout_ms`. */
 export interface SprigrRunWorkflowResult extends SprigrPlatformBody {
   ok: boolean;
-  /** A word such as `held`, not an HTTP status. */
-  status?: string;
+  /** On a 2xx the run's own word, such as `held`. On a refusal the HTTP status, a number. */
+  status?: string | number;
   executionId?: string;
   durationMs?: number;
   /** The wait ended before the run did; the run carries on. */
@@ -123,6 +123,8 @@ export interface SprigrRunWorkflowResult extends SprigrPlatformBody {
   held?: boolean;
   output?: unknown;
   error?: string;
+  /** Set on a refusal: the platform's detail, else the first 200 characters of its answer. */
+  detail?: string;
 }
 
 /** Never rejects for a platform refusal: resolves `ok: false` with `error` instead. */
@@ -166,6 +168,8 @@ export interface SprigrStoreCallOpts {
   timeoutMs?: number;
   /** Stop waiting when it aborts (`store_<op>_aborted`). Never sent. */
   signal?: AbortSignal;
+  /** Called with the call's ref before the request goes out, the same ref a later error carries as `callRef`. A throw from it is ignored. Never sent. */
+  onCallRef?: (ref: string) => void;
 }
 
 export interface SprigrStoreApi {
@@ -203,7 +207,7 @@ export interface SprigrCollectionDefineInput {
   searchable?: string[];
   sort_by?: string[];
   history?: boolean;
-  acl?: { enabled: boolean; user_fields?: string[]; group_fields?: string[]; company_fields?: string[]; public?: boolean };
+  acl?: { enabled: boolean; user_fields?: string[]; group_fields?: string[]; public?: boolean };
   lifetime?:
     | { ttl_days: number }
     | { expire_on: 'conversation_archived'; conversation_id: string; ttl_days?: number }
@@ -285,7 +289,7 @@ export interface SprigrCollectionsApi {
   query(input: SprigrCollectionQueryInput): Promise<SprigrPlatformBody | null>;
   reconcile(input: SprigrCollectionReconcileInput): Promise<SprigrPlatformBody | null>;
   describe(input: { collection: string }): Promise<SprigrPlatformBody | null>;
-  /** `limit` 1..200, default 50. */
+  /** `limit` 1..200, default 50. `page` starts at 0, the newest events. */
   history(input: { collection: string; object_id?: string; field?: string; limit?: number; page?: number }): Promise<SprigrPlatformBody | null>;
   /** Pass `ids` and/or `keys`; at least one record. */
   delete(input: { collection: string; ids?: string[]; keys?: Record<string, unknown>[] }): Promise<SprigrPlatformBody | null>;
