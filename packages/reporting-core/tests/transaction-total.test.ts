@@ -31,7 +31,7 @@ describe('a total row on a transaction list (#428)', () => {
       '), g AS (',
       'SELECT CAST(CAST(f."sale_date" AS DATE) AS VARCHAR) AS "date", f."product_code" AS "dim__product", f."branch_code" AS "dim__branch", f."doc_no" AS "col__doc", '
         + 'CAST(f."amount" AS DOUBLE) AS "m__sales", CAST(1 AS DOUBLE) AS "m__lines", '
-        + 'CAST((((f."amount") - (f."cost")) / NULLIF((f."amount"), 0)) AS DOUBLE) AS "m__gp", 0 AS "__total"',
+        + 'CAST(((((f."amount") - (f."cost"))) / NULLIF((f."amount"), 0)) AS DOUBLE) AS "m__gp", 0 AS "__total"',
       'FROM v AS f',
       '), r AS (',
       'SELECT g.*, row_number() OVER (ORDER BY "date" DESC NULLS LAST, "dim__product" ASC, "dim__branch" ASC, "col__doc" ASC, "m__sales" ASC, "m__lines" ASC, "m__gp" ASC) AS "__rn",',
@@ -39,7 +39,7 @@ describe('a total row on a transaction list (#428)', () => {
       'FROM g',
       '), sm AS (',
       'SELECT CAST(SUM(f."amount") AS DOUBLE) AS "m__sales", CAST(COUNT(*) AS DOUBLE) AS "m__lines", '
-        + 'CAST((((SUM(f."amount")) - (SUM(f."cost"))) / NULLIF((SUM(f."amount")), 0)) AS DOUBLE) AS "m__gp", 1 AS "__total", 0 AS "__rn", CAST(count(*) AS INTEGER) AS "__rows"',
+        + 'CAST(((((SUM(f."amount")) - (SUM(f."cost")))) / NULLIF((SUM(f."amount")), 0)) AS DOUBLE) AS "m__gp", 1 AS "__total", 0 AS "__rn", CAST(count(*) AS INTEGER) AS "__rows"',
       'FROM v AS f',
       ')',
       'SELECT * EXCLUDE ("__rn") FROM (',

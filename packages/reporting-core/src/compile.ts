@@ -2054,7 +2054,8 @@ function compileTransactions(model: ReportingModel, view: ViewState, ctx: Compil
   const options: ViewOptions = view.options ?? {};
   if (view.levels !== undefined) fail('option_unsupported', 'a transaction list has no nested rows');
   if (options.activity !== undefined && options.activity !== 'with') fail('option_unsupported', 'a transaction list shows rows that exist; activity does not apply');
-  if (options.total_row || options.others_row || options.average_row || options.sum_row) fail('option_unsupported', 'a transaction list has no total, others, average or sum row');
+  if (options.others_row || options.average_row || options.sum_row) fail('option_unsupported', 'a transaction list has no others, average or sum row');
+  const totalRow = options.total_row === true;
 
   const scope = scopeOf(model, view, ctx);
   const { stream, measureByKey } = scope;
@@ -2119,24 +2120,55 @@ function compileTransactions(model: ReportingModel, view: ViewState, ctx: Compil
     `${q(sortName)} ${sort.dir === 'asc' ? 'ASC' : 'DESC'} NULLS LAST`,
     ...columns.filter((c) => c.name !== sortName).map((c) => `${q(c.name)} ASC`),
   ];
+  if (totalRow) columns.push({ name: '__total', kind: 'meta', label: 'Total row' });
   columns.push({ name: '__rows', kind: 'meta', label: 'Row count' });
-  const { limit, offset } = pageOf(view, ctx, 0);
+  const { limit, offset } = pageOf(view, ctx, totalRow ? 1 : 0);
 
-  const sql = [
-    'WITH g AS (',
-    `SELECT ${select.join(', ')}`,
+  const kept = [
     `FROM (SELECT * FROM ${sourceOf(stream)} WHERE ${date} >= ${sqlDate(period.window.from)} AND ${date} < ${sqlDate(period.window.to)}) AS ${FACT}`,
     ...scope.joins.values(),
     ...(scope.where.length > 0 ? [`WHERE ${scope.where.join(' AND ')}`] : []),
+  ];
+  const ranked = [
     '), r AS (',
     `SELECT g.*, row_number() OVER (ORDER BY ${order.join(', ')}) AS "__rn",`,
     'CAST(count(*) OVER () AS INTEGER) AS "__rows"',
     'FROM g',
+  ];
+  const page = `WHERE "__rn" > ${offset} AND "__rn" <= ${offset + limit}`;
+  // The total is each measure over every line kept, as a grouped total row works it out, so a ratio is the ratio of the sums.
+  // Stage v holds those lines once, for the list and the total to read.
+  const reads: MeasureSource = { stream, measureByKey, parsed, countAll: 'COUNT(*)', days: windowDays, uses: new Set() };
+  const sql = (totalRow ? [
+    'WITH v AS (',
+    `SELECT ${FACT}.*`,
+    ...kept,
+    '), g AS (',
+    `SELECT ${select.join(', ')}, 0 AS "__total"`,
+    `FROM v AS ${FACT}`,
+    ...ranked,
+    '), sm AS (',
+    `SELECT ${shown.map((m) => `CAST(${measureOver(reads, m.key, null)} AS DOUBLE) AS ${q(`m__${m.key}`)}`).join(', ')}, 1 AS "__total", 0 AS "__rn", CAST(count(*) AS INTEGER) AS "__rows"`,
+    `FROM v AS ${FACT}`,
+    ')',
+    'SELECT * EXCLUDE ("__rn") FROM (',
+    'SELECT * FROM r',
+    page,
+    // The total has no date, dimension or column, so the columns are matched by name.
+    'UNION ALL BY NAME',
+    'SELECT * FROM sm',
+    ') AS p',
+    'ORDER BY "__total" DESC, "__rn" ASC',
+  ] : [
+    'WITH g AS (',
+    `SELECT ${select.join(', ')}`,
+    ...kept,
+    ...ranked,
     ')',
     'SELECT * EXCLUDE ("__rn") FROM r',
-    `WHERE "__rn" > ${offset} AND "__rn" <= ${offset + limit}`,
+    page,
     'ORDER BY "__rn" ASC',
-  ].join('\n');
+  ]).join('\n');
   checkLength(sql, ctx);
 
   return { ok: true, sql, columns, window: period.window, buckets: [], months: monthsRange(period.window) };
