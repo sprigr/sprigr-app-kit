@@ -31,6 +31,7 @@ run(out.sql, { params: out.params, months: out.months });
 - A label is at most `MAX_LABEL_LENGTH` (120) characters after trimming. A longer one refuses the model with `label_too_long` at the label's path; it is never cut.
 - A list or an object of the model sent as another type, or a `snapshot` that is not true or false, refuses the model with `wrong_type` at its path (0.0.25). Left out or null, it is empty. A field `validateModel` does not know is still left out of the model it returns without a problem, because a host may keep fields of its own beside it.
 - A dimension's lookup table must hold one row per code, or sums multiply.
+- A dimension may name the heading a host lists it under, in `group` (0.0.27): at most `MAX_GROUP_LENGTH` (80) characters after trimming, refused as a long label is. It need not follow `via`, and it changes no statement. Blank is the same as left out.
 - "Today" is passed in, in the tenant's time zone.
 
 ## A stream's own filter
