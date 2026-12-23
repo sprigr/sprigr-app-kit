@@ -125,3 +125,111 @@ describe('0.8.5: note suffix and array guard', () => {
     expect(restore).not.toHaveBeenCalled();
   });
 });
+
+describe('a restore whose outcome is unknown (sprigr-app-kit#320)', () => {
+  function withRestore(restore: () => Promise<unknown>) {
+    const journal = { loadBefore: vi.fn(async () => ({ entity: 'e', original_id: 'P1', connection: 'm1', before: { title: 'A' } }) as never), dropBefore: vi.fn(async () => {}) };
+    const opts = { env: {}, journal, specs: { e: { resource: 'product', fidelity: 'full' as const, restore: restore as never } }, pin: (e: object) => e };
+    return { opts, journal };
+  }
+
+  it('a result marked writeMayHaveApplied answers write_outcome_unknown, never "refused"', async () => {
+    const { opts, journal } = withRestore(async () => ({ ok: false, error: 'timed out after send', writeMayHaveApplied: true }));
+    const r = await runUndoApply({ ref: 'cap_1' }, opts);
+    expect(r).toMatchObject({ ok: false, error: 'write_outcome_unknown', write_may_have_applied: true });
+    expect((r as { note: string }).note).toMatch(/may have been restored/);
+    expect((r as { note: string }).note).not.toMatch(/Nothing was restored/);
+    expect(journal.dropBefore).not.toHaveBeenCalled();
+  });
+
+  it('a thrown error carrying writeMayHaveApplied answers the same', async () => {
+    const { opts, journal } = withRestore(async () => {
+      throw Object.assign(new Error('POST dropped after send'), { writeMayHaveApplied: true });
+    });
+    const r = await runUndoApply({ ref: 'cap_1' }, opts);
+    expect(r).toMatchObject({ ok: false, error: 'write_outcome_unknown', write_may_have_applied: true });
+    expect((r as { note: string }).note).toMatch(/POST dropped after send/);
+    expect(journal.dropBefore).not.toHaveBeenCalled();
+  });
+
+  it('a plain refusal or throw stays restore_failed with no outcome flag', async () => {
+    const refusals = [
+      async () => ({ ok: false, error: '422' }),
+      async () => ({ ok: false, error: '422', writeMayHaveApplied: false }),
+      async () => { throw new Error('422'); },
+    ];
+    for (const restore of refusals) {
+      const r = await runUndoApply({ ref: 'cap_1' }, withRestore(restore).opts);
+      expect(r).toMatchObject({ ok: false, error: 'restore_failed' });
+      expect(r).not.toHaveProperty('write_may_have_applied');
+    }
+  });
+
+  // #400: each marker works on a returned result and on a thrown error.
+  const failing = (fields: Record<string, unknown>) => [
+    async () => ({ ok: false, error: 'boom', ...fields }),
+    async () => { throw Object.assign(new Error('boom'), fields); },
+  ];
+  type Failure = { error: string; note: string } & Record<string, unknown>;
+  const run = async (fields: Record<string, unknown>) => {
+    const out: Failure[] = [];
+    for (const restore of failing(fields)) {
+      const { opts, journal } = withRestore(restore);
+      out.push((await runUndoApply({ ref: 'cap_1' }, opts)) as unknown as Failure);
+      expect(journal.dropBefore).not.toHaveBeenCalled();
+    }
+    return out;
+  };
+
+  it('a write that was never sent says so, and does not blame the provider', async () => {
+    for (const r of await run({ nothingWritten: true, reason: 'rate_limited' })) {
+      expect(r).toMatchObject({ ok: false, error: 'write_not_sent: rate_limited', reason: 'rate_limited', nothing_written: true });
+      expect(r.note).toMatch(/was not sent/);
+      expect(r.note).not.toMatch(/refused/);
+    }
+  });
+
+  it('a not-sent failure with no usable reason falls back to the error text', async () => {
+    for (const reason of [undefined, '', 7]) {
+      for (const r of await run({ nothingWritten: true, reason })) {
+        expect(r.error).toMatch(/^write_not_sent: .*boom$/);
+      }
+    }
+  });
+
+  it('reached_upstream is passed on only when the restore set it to true', async () => {
+    for (const r of await run({ writeMayHaveApplied: true, reachedUpstream: true })) {
+      expect(r).toMatchObject({ error: 'write_outcome_unknown', reached_upstream: true });
+    }
+    for (const reachedUpstream of [undefined, false, 'yes']) {
+      for (const r of await run({ writeMayHaveApplied: true, reachedUpstream })) {
+        expect(r).not.toHaveProperty('reached_upstream');
+      }
+    }
+  });
+
+  it('a hint reaches the caller in the answer and in its note', async () => {
+    const hint = 'get_item on 42';
+    for (const marker of ['writeMayHaveApplied', 'nothingWritten']) {
+      for (const r of await run({ [marker]: true, hint })) {
+        expect(r.hint).toBe(hint);
+        expect(r.note).toContain(hint);
+      }
+    }
+    for (const r of await run({ hint })) {
+      expect(r.error).toBe('restore_failed');
+      expect(r.note).toContain(hint);
+    }
+  });
+
+  it('unknown wins over not sent, so a contradiction never invites a second restore', async () => {
+    for (const r of await run({ writeMayHaveApplied: true, nothingWritten: true, reason: 'x' })) {
+      expect(r.error).toBe('write_outcome_unknown');
+      expect(r).not.toHaveProperty('nothing_written');
+    }
+  });
+
+  it('only a literal true marks a write as not sent', async () => {
+    for (const r of await run({ nothingWritten: 'true' })) expect(r.error).toBe('restore_failed');
+  });
+});

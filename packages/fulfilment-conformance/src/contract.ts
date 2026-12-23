@@ -12,9 +12,18 @@
  * this file is fixed.
  */
 
+import { checkOrderAmounts } from './amounts';
 import type { ObjectSpec } from './shape';
 
+/** The 1.0.0 baseline every adapter was written against; a 1.0.0 op may still be pinned here. */
 export const INTERFACE_VERSION = '1.0.0';
+
+/**
+ * The order_source version whose ops this contract transcribes from the hub
+ * manifest: no op's `optionalSince` may exceed it. 1.15.0 adds a field and no
+ * op (see amounts.ts); this moves to it when the hub's manifest does.
+ */
+export const ORDER_SOURCE_INTERFACE_VERSION = '1.14.0';
 
 export type AdapterRole = 'order_source' | 'fulfilment_provider';
 
@@ -96,6 +105,8 @@ export const EXCEPTION_SEVERITIES = ['info', 'warning', 'critical'] as const;
 // interchangeable with one that fills it, which is the whole point of the
 // interface. Empty strings are allowed where the contract says a value may be
 // absent (`hold_reason` when not held, `order_id` before the hub assigns it).
+// The one exception is a money field the source could not read (1.15.0):
+// it is left out and named in `amounts_unreadable`, checked by checkOrderAmounts.
 // ---------------------------------------------------------------------------
 
 export const ADDRESS_SPEC: ObjectSpec = {
@@ -121,12 +132,17 @@ export const ORDER_SPEC: ObjectSpec = {
     status: { enum: ORDER_STATUSES },
     placed_at: 'iso_utc',
     currency: 'currency_code',
-    total_minor: 'integer',
     customer_email: 'string',
     ship_to_json: 'string',
     tags_json: 'string',
     hold_reason: 'string',
     updated_at: 'iso_utc',
+  },
+  optional: {
+    total_minor: 'integer',
+    shipping_minor: 'integer',
+    discount_minor: 'integer',
+    amounts_unreadable: 'string_array',
   },
 };
 
@@ -138,9 +154,11 @@ export const ORDER_LINE_SPEC: ObjectSpec = {
     sku: 'nonempty_string',
     title: 'string',
     quantity: 'integer',
-    unit_price_minor: 'integer',
     currency: 'currency_code',
     requires_shipping: 'boolean',
+  },
+  optional: {
+    unit_price_minor: 'integer',
   },
 };
 
@@ -175,6 +193,8 @@ export interface OpSpec {
   readonly ackStatuses: readonly string[];
   /** Output field that must be a non-empty string when the ack is not `rejected`. */
   readonly ackRefField?: string;
+  /** Cross-field rules a field-by-field shape cannot express; issues join output_shape. */
+  readonly outputCheck?: (value: Record<string, unknown>) => string[];
   /**
    * Set on an op added AFTER 1.0.0, naming the version that added it.
    *
@@ -292,6 +312,7 @@ export const ORDER_SOURCE_OPS: readonly OpSpec[] = [
       required: { found: 'boolean' },
       optional: { order: { object: ORDER_SPEC }, lines: { array_of: ORDER_LINE_SPEC } },
     },
+    outputCheck: (value) => checkOrderAmounts(value, 'get_order'),
   },
   {
     name: 'accept_request',
@@ -350,11 +371,41 @@ export const ORDER_SOURCE_OPS: readonly OpSpec[] = [
     output: { required: SOURCE_ACK, optional: { reason: 'string' } },
   },
   {
+    /** 1.10.0. Batch of `set_stock_level`: many `{ sku, on_hand }` for ONE location (up to 250), each item acked on its own. */
+    name: 'set_stock_levels',
+    optionalSince: '1.10.0',
+    effects: 'write',
+    ack: false,
+    ackStatuses: [],
+    output: {
+      required: {
+        results: {
+          array_of: {
+            required: { sku: 'nonempty_string', status: { enum: ORDER_SOURCE_ACK_STATUSES } },
+            optional: { reason: 'string', inventory_item_ref: 'string' },
+          },
+        },
+      },
+    },
+  },
+  {
     name: 'add_note',
     effects: 'write',
     ack: true,
     ackStatuses: ORDER_SOURCE_ACK_STATUSES,
     output: { required: SOURCE_ACK, optional: { reason: 'string' } },
+  },
+  {
+    /** 1.3.0. Write a variant's barcode. Answers `{ ok, applied?, variant_ref?, reason? }`, not a status ack; `reason` is required when `ok` is false. */
+    name: 'set_barcode',
+    optionalSince: '1.3.0',
+    effects: 'write',
+    ack: false,
+    ackStatuses: [],
+    output: {
+      required: { ok: 'boolean' },
+      optional: { variant_ref: 'string', applied: 'boolean', reason: 'string' },
+    },
   },
   {
     /**
@@ -383,6 +434,109 @@ export const ORDER_SOURCE_OPS: readonly OpSpec[] = [
     ack: true,
     ackStatuses: ORDER_SOURCE_ACK_STATUSES,
     output: { required: SOURCE_ACK, optional: { reason: 'string' } },
+  },
+  {
+    /** 1.5.0. Turn a cancellation request down at the source when the warehouse cannot cancel. */
+    name: 'reject_cancellation',
+    optionalSince: '1.5.0',
+    effects: 'write',
+    ack: true,
+    ackStatuses: ORDER_SOURCE_ACK_STATUSES,
+    output: { required: SOURCE_ACK, optional: { reason: 'string' } },
+  },
+  {
+    /** 1.6.0. Write a variant's declared customs value. Answers `{ ok, applied?, variant_ref?, reason? }`, not a status ack. */
+    name: 'set_customs_value',
+    optionalSince: '1.6.0',
+    effects: 'write',
+    ack: false,
+    ackStatuses: [],
+    output: {
+      required: { ok: 'boolean' },
+      optional: { variant_ref: 'string', applied: 'boolean', reason: 'string' },
+    },
+  },
+  {
+    /** 1.7.0. Read half of `set_stock_level`: the level now, so the hub can settle a write whose dispatch timed out. */
+    name: 'get_stock_level',
+    optionalSince: '1.7.0',
+    effects: 'read',
+    ack: false,
+    ackStatuses: [],
+    output: {
+      required: { found: 'boolean' },
+      optional: { on_hand: 'integer', reason: 'string' },
+    },
+  },
+  {
+    /** 1.14.0. Batch of `get_stock_level`: many SKUs at ONE location (up to 250). */
+    name: 'get_stock_levels',
+    optionalSince: '1.14.0',
+    effects: 'read',
+    ack: false,
+    ackStatuses: [],
+    output: {
+      required: {
+        results: {
+          array_of: {
+            required: { sku: 'nonempty_string', found: 'boolean' },
+            optional: { on_hand: 'integer', reason: 'string' },
+          },
+        },
+      },
+    },
+  },
+  {
+    /** 1.9.0. The selling system's own barcode and title for up to 100 SKUs, read live. */
+    name: 'get_variants',
+    optionalSince: '1.9.0',
+    effects: 'read',
+    ack: false,
+    ackStatuses: [],
+    output: {
+      required: {
+        variants: {
+          array_of: {
+            required: { sku: 'nonempty_string', found: 'boolean' },
+            optional: { barcode: 'string', title: 'string', variant_ref: 'string', reason: 'string' },
+          },
+        },
+      },
+    },
+  },
+  {
+    /**
+     * 1.12.0. The variants whose SKU starts with each prefix, so the hub can
+     * tell a parent (colour-level) code on an inbound PO from a product of
+     * its own, even for sizes it never sold or stocked (decision 0397).
+     *
+     * `{ prefixes: string[] }`: 1 to 50, each at least 3 characters. Per
+     * prefix, at most 100 variants matched case-insensitively by plain
+     * prefix, with `truncated: true` when there were more. The hub decides
+     * which of them are sizes. A prefix the source could not read is LEFT OUT
+     * of `results`, never answered with an empty list: an empty list reads
+     * as "no sizes", while a missing prefix makes the hub refuse the send.
+     * Read only, no capability flag, no events: the hub calls it only on a
+     * binding that claims the op.
+     */
+    name: 'variants_by_sku_prefix',
+    optionalSince: '1.12.0',
+    effects: 'read',
+    ack: false,
+    ackStatuses: [],
+    output: {
+      required: {
+        results: {
+          array_of: {
+            required: {
+              prefix: 'nonempty_string',
+              variants: { array_of: { required: { sku: 'nonempty_string' }, optional: { title: 'string', barcode: 'string' } } },
+            },
+            optional: { truncated: 'boolean' },
+          },
+        },
+      },
+    },
   },
 ];
 
@@ -487,6 +641,20 @@ export const FULFILMENT_PROVIDER_OPS: readonly OpSpec[] = [
      */
     name: 'cancel_inbound',
     optionalSince: '1.7.0',
+    effects: 'write',
+    ack: true,
+    ackStatuses: ['accepted', 'rejected'],
+    output: { required: { status: { enum: ['accepted', 'rejected'] } }, optional: { provider_ref: 'nonempty_string', reason: 'string' } },
+  },
+  {
+    /**
+     * 1.8.0. Replace an inbound purchase order's lines, whole, before any
+     * delivery is counted against it. Idempotent on `inbound_id` plus the line
+     * set. `accepted`: the PO now carries these lines; `rejected` with a
+     * reason: it cannot. No capability flag and no events.
+     */
+    name: 'amend_inbound',
+    optionalSince: '1.8.0',
     effects: 'write',
     ack: true,
     ackStatuses: ['accepted', 'rejected'],

@@ -10,7 +10,8 @@
  *
  * 2. Fetching a caller-supplied URL with no size limit and holding the whole
  *    body in memory. `fetchFileBytes` enforces a byte ceiling (checks the
- *    Content-Length header up front AND the materialised body) so an oversized
+ *    Content-Length header up front AND counts the body while reading it,
+ *    via `readBodyCapped`) so an oversized
  *    file fails fast with a clear error instead of OOMing the worker.
  *
  * App workers run under Worker-for-Platforms dispatch with the same ~128 MB
@@ -19,6 +20,8 @@
  * unbounded remote file fully into memory. For files larger than a few MB,
  * prefer a Sprigr file-proxy URL reference over inline bytes.
  */
+
+import { BodyTooLargeError, readBodyCapped } from './read-body-capped';
 
 const CHUNK = 0x8000; // 32 KB: under V8's argument-arity cap, keeps encode linear
 
@@ -273,21 +276,26 @@ export async function fetchFileBytes(
   }
   const declared = Number(res.headers.get('content-length') || '');
   if (Number.isFinite(declared) && declared > maxBytes) {
+    await res.body?.cancel().catch(() => {});
     throw new Error(
       `fetchFileBytes: file is ${declared} bytes, over the ${maxBytes}-byte cap — ` +
         `use a smaller file or a segmented upload`,
     );
   }
-  const buf = await res.arrayBuffer();
-  if (buf.byteLength > maxBytes) {
+  // Capped while reading: a missing or understated Content-Length still stops at maxBytes (#290).
+  let bytes: Uint8Array;
+  try {
+    bytes = await readBodyCapped(res.body, maxBytes);
+  } catch (err) {
+    if (!(err instanceof BodyTooLargeError)) throw err;
     throw new Error(
-      `fetchFileBytes: file is ${buf.byteLength} bytes, over the ${maxBytes}-byte cap — ` +
+      `fetchFileBytes: file is over the ${maxBytes}-byte cap — ` +
         `use a smaller file or a segmented upload`,
     );
   }
   const contentType =
     res.headers.get('content-type')?.split(';')[0]?.trim() || 'application/octet-stream';
-  return { bytes: new Uint8Array(buf), contentType, size: buf.byteLength };
+  return { bytes, contentType, size: bytes.byteLength };
 }
 
 /** Convenience: {@link fetchFileBytes} then base64-encode the result. */

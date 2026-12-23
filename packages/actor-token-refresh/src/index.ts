@@ -29,6 +29,9 @@
 import { withRefreshLease, type RefreshLeaseConfig } from './refresh-lease';
 
 export {
+  REFRESH_LEASE_MAX_WAIT_MS,
+  REFRESH_LEASE_NO_DEADLINE_WAIT_MS,
+  REFRESH_LEASE_POLL_MS,
   REFRESH_LEASE_TTL_MS,
   REFRESH_LEASE_WAIT_MS,
   RefreshLeaseBusyError,
@@ -98,7 +101,7 @@ export const ACTOR_KEY_MISSING_MESSAGE = 'actor missing both platformUserId and 
 /** A caller outwaited one shared refresh and then its replacement too. */
 export class RefreshJoinTimeoutError extends Error {
   constructor(readonly actorKey: string) {
-    super(`refresh for ${actorKey} did not settle within the join wait, twice; not refreshing again`);
+    super(`refresh did not settle within the join wait, twice; not refreshing again`);
     this.name = 'RefreshJoinTimeoutError';
   }
 }
@@ -178,7 +181,7 @@ export class ActorRefreshLatch<T> {
         if (replacement) return this.join(key, replacement, refresh, lease, true);
         this.inFlight.delete(key);
         console.warn(
-          `[actor-token-refresh] refresh for ${key} still pending after ${REFRESH_JOIN_WAIT_MS}ms; ` +
+          `[actor-token-refresh] refresh still pending after ${REFRESH_JOIN_WAIT_MS}ms; ` +
             `dropped it and refreshing on this request`,
         );
         entry.replacedBy = this.start(key, refresh, lease);

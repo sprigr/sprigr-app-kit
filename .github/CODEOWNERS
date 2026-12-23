@@ -1,0 +1,3 @@
+# Every file is owned by @greben99, so GitHub requests his review on every PR.
+# No ruleset requires a code-owner review; main is gated by protect-main's one approving review instead.
+* @greben99

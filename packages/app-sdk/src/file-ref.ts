@@ -264,7 +264,19 @@ export async function openFileRef(env: FileRefEnv, ref: FileRef | null | undefin
     return new FileRefError('read_failed', `Could not read ${label}: ${message}`);
   };
 
-  const openUrl = async (url: string, via: FileRefVia, filename: string): Promise<FileRefStream> => {
+  // The key a 404 names: the decoded link path, less this company's own leading segment.
+  const linkKey = (url: string): string => {
+    let path: string;
+    try {
+      path = decodeURIComponent(new URL(url).pathname).replace(/^\/+/, '');
+    } catch {
+      return url;
+    }
+    const [first, ...rest] = path.split('/');
+    return env.COMPANY_ID && first === env.COMPANY_ID && rest.length > 0 ? rest.join('/') : path;
+  };
+
+  const openUrl = async (url: string, via: FileRefVia, filename: string, missingKey: string): Promise<FileRefStream> => {
     let res: Response;
     try {
       // 'manual', not 'error': the Workers runtime throws on redirect: 'error'
@@ -282,7 +294,14 @@ export async function openFileRef(env: FileRefEnv, ref: FileRef | null | undefin
     }
     if (!res.ok) {
       await res.body?.cancel().catch(() => {});
-      if (res.status === 404) throw new FileRefError('not_found', `There is no file at ${label} (the link or key may have expired or been deleted).`);
+      // The proxy answers an expired or bad link with 401; a 404 means the link
+      // was accepted and no object exists at that key (#392).
+      if (res.status === 404) {
+        throw new FileRefError(
+          'not_found',
+          `There is no file at ${label}: the link was accepted, but no file exists at "${missingKey}". It was deleted or moved, or the link points at the wrong key.`,
+        );
+      }
       throw new FileRefError('read_failed', `Could not read ${label}: the file host answered HTTP ${res.status}.`);
     }
     const declared = Number(res.headers.get('content-length') || '');
@@ -322,13 +341,13 @@ export async function openFileRef(env: FileRefEnv, ref: FileRef | null | undefin
     return { body, size, contentType, filename, via };
   };
 
-  if (resolved.kind === 'url') return openUrl(resolved.url, 'url', resolved.filename);
+  if (resolved.kind === 'url') return openUrl(resolved.url, 'url', resolved.filename, linkKey(resolved.url));
 
   const files = (env.SPRIGR as { files?: { url?: (key: string, o: { expiresIn: number }) => Promise<{ url?: string } | null> } } | undefined)?.files;
   if (typeof files?.url === 'function') {
     const minted = await files.url(resolved.appKey, { expiresIn: STORED_READ_URL_TTL_SECONDS });
     if (!minted?.url) throw new FileRefError('not_found', `This app's file store has no file at "${resolved.appKey}".`);
-    return openUrl(minted.url, 'bridge', resolved.filename);
+    return openUrl(minted.url, 'bridge', resolved.filename, resolved.appKey);
   }
   if (env.SPRIGR_INSTALL_TOKEN && env.SPRIGR_PLATFORM_BASE) {
     let got: Awaited<ReturnType<typeof getAppFile>>;

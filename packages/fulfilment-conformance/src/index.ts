@@ -21,6 +21,7 @@ export { CheckCollector, formatReport } from './report';
 export type { ConformanceCheck, ConformanceReport } from './report';
 export type { AdapterHandler, AdapterHandlers, ConformanceOptions } from './types';
 export { checkShape, isIsoUtc, isPlainObject } from './shape';
+export { checkOrderAmounts } from './amounts';
 export type { FieldKind, ObjectSpec } from './shape';
 export {
   ACK_STATUSES_NEEDING_REASON,
@@ -40,6 +41,7 @@ export {
   ORDER_SOURCE_ACK_STATUSES,
   ORDER_SOURCE_CAPABILITIES_SPEC,
   ORDER_SOURCE_EVENTS,
+  ORDER_SOURCE_INTERFACE_VERSION,
   ORDER_SOURCE_OPS,
   ORDER_SPEC,
   ORDER_STATUSES,

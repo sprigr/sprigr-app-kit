@@ -67,6 +67,7 @@ The tech-lead-reviewer posts one machine-readable verdict per review round:
 | `isUnparsedVerdictShaped(body)` | COUNT-ONLY: looks like a verdict but did not parse. Never gate on it. |
 | `isUnactionableRuling(body)` | The body's own anchored ruling is one the merge gate cannot act on (ESCALATE), so a quoted APPROVE further down cannot hide it. The only shape a gate may fail closed on. |
 | `isMalformedVerdictPost(body)` | POST-TIME ONLY: opens as a reviewer comment, states `VERDICT:` near the top, and fails the form pattern. Refuse the post so the author finds out now. |
+| `isLaneTaggedVerdictPost(body)` | POST-TIME ONLY: the same, but only for a lane reviewer's own tag (`[tech-lead-reviewer-apps]`), which no reader accepts. False for the shared tag. |
 | `verdictNamedSha(body)` | The head SHA a verdict names (marker first, then the `on head \`<sha>\`` prose form), lowercased, or `undefined`. |
 | `TechLeadVerdict`, `TechLeadRuling` | The ruling union types. |
 

@@ -17,6 +17,19 @@
  * caller passes a new `walkId` (a UTC day, say). A mode change starts a fresh
  * walk, so report counts never mix with delete counts.
  *
+ * HORIZON (0.2.0, sprigr-apps#6896). Expiry is judged against the tick's own
+ * time (`asOf`), not the walk's start, so a walk that runs for days keeps
+ * removing what ages out while it runs. Under 0.1.0 a walk that fell behind
+ * could only delete what had expired on its first day.
+ *
+ * ROLLOVER. With `maxWalkAgeMs` set, an unfinished walk older than that is
+ * closed when the caller passes a new `walkId`: its totals come back once as
+ * `rolled_over` and a fresh walk starts. With it unset, an unfinished walk
+ * resumes until done, as before.
+ *
+ * STOP REASON. Every result says why the tick ended (`stop_reason`), and the
+ * state keeps the last one (`last_stop`).
+ *
  * FAIL CLOSED. A key is judged only when `classify` names it. Anything it
  * returns null for (a directory marker, a key in a shape the app never
  * writes) is counted as skipped and never deleted. An entry with no parseable
@@ -25,10 +38,23 @@
  * BOUNDS per tick: `maxListingsPerTick` listings and `maxDeletesPerTick`
  * deletes, each started only while `hasBudget()` says so and each waited on
  * for at most `callTimeoutMs`. Never throws: a failed listing or delete ends
- * the tick and the walk resumes from the same page next tick.
+ * the tick and the walk resumes from the same page next tick. A listing whose
+ * answer has no `files` array is a failed listing, never an empty last page.
  */
 
 export type FileSweepMode = 'report' | 'delete';
+
+/** Why a tick ended. */
+export type FileSweepStopReason =
+  | 'finished'
+  | 'already_done'
+  | 'listing_cap'
+  | 'delete_cap'
+  | 'budget'
+  | 'listing_failed'
+  | 'delete_failed'
+  | 'state_unreadable'
+  | 'no_files_api';
 
 /** One entry of a `files.list` page, as the platform returns it. */
 export interface SweepFileEntry {
@@ -71,6 +97,23 @@ export interface FileSweepState {
   samples: string[];
   listings: number;
   done_at: number | null;
+  /** Why the walk's last tick ended (0.2.0; absent on a 0.1.0 state). */
+  last_stop?: FileSweepStopReason | null;
+}
+
+/** An unfinished walk closed by `maxWalkAgeMs`, with what it had done. */
+export interface RolledOverWalk {
+  walk_id: string;
+  mode: FileSweepMode;
+  started_at: number;
+  prefix_index: number;
+  /** Listings it completed. Zero means it judged nothing. */
+  listings: number;
+  seen: Record<string, Tally>;
+  expired: Record<string, Tally>;
+  deleted: Record<string, Tally>;
+  skipped: Tally;
+  samples: string[];
 }
 
 export interface FileSweepStateStore {
@@ -84,11 +127,19 @@ export interface FileSweepOptions {
   prefixes: readonly string[];
   /** The kind label for a key this sweep may judge, or null to leave it alone. */
   classify(key: string, prefix: string): string | null;
-  /** True when an entry uploaded at `uploadedMs` is past its life at `startedAt`. */
-  isExpired(uploadedMs: number, startedAt: number, kind: string): boolean;
+  /**
+   * True when an entry uploaded at `uploadedMs` is past its life at `asOf`,
+   * this tick's own time (0.2.0; under 0.1.0 it was the walk's start).
+   */
+  isExpired(uploadedMs: number, asOf: number, kind: string): boolean;
   mode: FileSweepMode;
   /** Identifies a walk. A finished walk starts again only under a new id. */
   walkId: string;
+  /**
+   * Close an unfinished walk older than this when `walkId` has moved on, and
+   * start a fresh one. Unset (the default): an unfinished walk resumes until done.
+   */
+  maxWalkAgeMs?: number;
   state: FileSweepStateStore;
   /** Extra fields for `files.delete`, per entry (an owner_ref, say). */
   deleteOptions?(entry: SweepFileEntry): Record<string, unknown> | undefined;
@@ -114,6 +165,10 @@ export interface FileSweepResult {
   deleted: number;
   /** The walk's state after this tick, or null when nothing could be read. */
   state: FileSweepState | null;
+  /** Why this tick ended. */
+  stop_reason: FileSweepStopReason;
+  /** The walk this tick closed under `maxWalkAgeMs`, or null. */
+  rolled_over: RolledOverWalk | null;
 }
 
 export const DEFAULT_MAX_LISTINGS_PER_TICK = 16;
@@ -194,29 +249,45 @@ export async function runFileSweep(opts: FileSweepOptions): Promise<FileSweepRes
   const sampleSize = opts.sampleSize ?? DEFAULT_SAMPLE_SIZE;
   const tag = opts.logTag ?? '[file-sweep]';
   const { files, prefixes, mode } = opts;
-  const idle = (state: FileSweepState | null): FileSweepResult => ({
-    done: state?.done_at != null, finished_now: false, listings: 0, deleted: 0, state,
+  const idle = (state: FileSweepState | null, stop_reason: FileSweepStopReason): FileSweepResult => ({
+    done: state?.done_at != null, finished_now: false, listings: 0, deleted: 0, state, stop_reason, rolled_over: null,
   });
 
-  if (typeof files?.list !== 'function') return idle(null);
-  if (mode === 'delete' && typeof files.delete !== 'function') return idle(null);
+  if (typeof files?.list !== 'function') return idle(null, 'no_files_api');
+  if (mode === 'delete' && typeof files.delete !== 'function') return idle(null, 'no_files_api');
 
+  // The tick's own time: what expiry is judged against, and what ages a walk.
+  const asOf = now();
   let state: FileSweepState;
+  let rolledOver: RolledOverWalk | null = null;
   try {
     const saved = parseFileSweepState(await opts.state.read(), mode);
-    state = saved && (saved.done_at === null || saved.walk_id === opts.walkId)
-      ? saved
-      : freshState(mode, opts.walkId, now());
+    if (saved && saved.done_at === null && isPastAge(saved, opts, asOf)) {
+      rolledOver = rolledOverOf(saved);
+      state = freshState(mode, opts.walkId, asOf);
+    } else {
+      state = saved && (saved.done_at === null || saved.walk_id === opts.walkId)
+        ? saved
+        : freshState(mode, opts.walkId, asOf);
+    }
   } catch (err) {
     console.warn(`${tag} state read failed; retried next tick: ${errText(err)}`);
-    return idle(null);
+    return idle(null, 'state_unreadable');
   }
-  if (state.done_at !== null) return idle(state);
+  if (state.done_at !== null) return idle(state, 'already_done');
 
-  const startedAt = state.started_at;
+  let stop: FileSweepStopReason | null = null;
   let listings = 0;
   let deletedThisTick = 0;
-  while (state.prefix_index < prefixes.length && listings < maxListings && hasBudget()) {
+  while (state.prefix_index < prefixes.length) {
+    if (listings >= maxListings) {
+      stop = 'listing_cap';
+      break;
+    }
+    if (!hasBudget()) {
+      stop = 'budget';
+      break;
+    }
     const prefix = prefixes[state.prefix_index]!;
     let page: SweepFileEntry[];
     let next: string | null;
@@ -226,10 +297,13 @@ export async function runFileSweep(opts: FileSweepOptions): Promise<FileSweepRes
         callTimeoutMs,
         `listing ${prefix}`,
       );
-      page = Array.isArray(listed?.files) ? listed.files : [];
-      next = listed?.truncated === true && typeof listed.cursor === 'string' && listed.cursor ? listed.cursor : null;
+      // No files array ({ok:false}, null) is a failed listing, never an empty last page.
+      if (!Array.isArray(listed?.files)) throw new Error('the answer carried no files array');
+      page = listed.files;
+      next = listed.truncated === true && typeof listed.cursor === 'string' && listed.cursor ? listed.cursor : null;
     } catch (err) {
       console.warn(`${tag} listing ${prefix} failed; retried next tick: ${errText(err)}`);
+      stop = 'listing_failed';
       break;
     }
     listings++;
@@ -252,12 +326,13 @@ export async function runFileSweep(opts: FileSweepOptions): Promise<FileSweepRes
       }
       addTally(pageSeen, kind, bytes);
       const uploadedAt = typeof entry.uploaded === 'string' ? Date.parse(entry.uploaded) : NaN;
-      if (!Number.isFinite(uploadedAt) || !opts.isExpired(uploadedAt, startedAt, kind)) continue;
+      if (!Number.isFinite(uploadedAt) || !opts.isExpired(uploadedAt, asOf, kind)) continue;
       addTally(pageExpired, kind, bytes);
       if (state.samples.length + pageSamples.length < sampleSize) pageSamples.push(key);
       if (mode === 'report') continue;
       // ── delete mode only ──
       if (deletedThisTick >= maxDeletes || !hasBudget()) {
+        stop = deletedThisTick >= maxDeletes ? 'delete_cap' : 'budget';
         complete = false;
         break;
       }
@@ -265,6 +340,7 @@ export async function runFileSweep(opts: FileSweepOptions): Promise<FileSweepRes
         await bounded(files.delete!(key, opts.deleteOptions?.(entry)), callTimeoutMs, 'delete');
       } catch (err) {
         console.warn(`${tag} delete failed; stopping until the next tick: ${errText(err)}`);
+        stop = 'delete_failed';
         complete = false;
         break;
       }
@@ -294,12 +370,33 @@ export async function runFileSweep(opts: FileSweepOptions): Promise<FileSweepRes
 
   const finishedNow = state.prefix_index >= prefixes.length;
   if (finishedNow) state.done_at = now();
-  if (listings > 0 || finishedNow) {
+  const stopReason: FileSweepStopReason = stop ?? 'finished';
+  state.last_stop = stopReason;
+  // A rollover is written even when this tick listed nothing, so the old walk is closed once.
+  if (listings > 0 || finishedNow || rolledOver) {
     try {
       await opts.state.write(JSON.stringify(state));
     } catch (err) {
       console.warn(`${tag} state write failed: ${errText(err)}`);
     }
   }
-  return { done: finishedNow, finished_now: finishedNow, listings, deleted: deletedThisTick, state };
+  return {
+    done: finishedNow, finished_now: finishedNow, listings, deleted: deletedThisTick, state,
+    stop_reason: stopReason, rolled_over: rolledOver,
+  };
+}
+
+/** An unfinished walk is past its age only when the caller set a limit and has moved to a new walk id. */
+function isPastAge(saved: FileSweepState, opts: FileSweepOptions, asOf: number): boolean {
+  const max = opts.maxWalkAgeMs;
+  if (typeof max !== 'number' || !Number.isFinite(max) || max < 0) return false;
+  return saved.walk_id !== opts.walkId && asOf - saved.started_at > max;
+}
+
+function rolledOverOf(s: FileSweepState): RolledOverWalk {
+  return {
+    walk_id: s.walk_id, mode: s.mode, started_at: s.started_at, prefix_index: s.prefix_index,
+    listings: s.listings, seen: s.seen, expired: s.expired, deleted: s.deleted, skipped: s.skipped,
+    samples: s.samples,
+  };
 }
