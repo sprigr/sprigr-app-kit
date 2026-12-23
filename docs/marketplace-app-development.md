@@ -203,6 +203,8 @@ Typical candidates: `*_or_create_*` composites, `sync_*`, `reconcile_*`, and any
 
 In TypeScript the field is on `ManifestToolLike` in `@sprigr/apps-app-sdk`, typed `AppToolEffectsDeclaration`.
 
+A tool that writes to another system needs more than the tier: when to ask a person first, how to stop a retry writing twice, and what to answer when a write failed or may have landed. All of that is in [write-protection](write-protection.md); read it before you write the handler.
+
 ### Telling agents which of your tools to use (`metadata.agent_routing`)
 
 **`metadata.agent_routing`** (optional string). One plain sentence telling agents which of THIS app's tools answer which requests. At most 300 characters after trimming; blank counts as absent. It is shown under your app's namespace in the code_mode tool catalog of every agent in every company that installs the app, as `Routing (from the app): <text>`, so agents pick your tools over generic platform tools before they ever call `tools.describe`.
@@ -1003,6 +1005,7 @@ Test plan:
 | Zero-to-published setup (account, CLI, first publish) | [docs/getting-started.md](getting-started.md) |
 | Step-by-step app walkthrough (agent-followable) | [docs/build-guide.md](build-guide.md) |
 | Capability coverage index (manifest field → sample → local/staging → exemplar) | [docs/capability-cookbook.md](capability-cookbook.md) |
+| Writes: confirmation, approval, undo, write keys and the answer to a failed or uncertain write | [docs/write-protection.md](write-protection.md) |
 | Publishing the kit packages to npm (maintainers) + why exact pins | [docs/publishing.md](publishing.md) |
 | Faceted-search catalog UI | [docs/faceted-search.md](faceted-search.md) |
 | Complete reference app (real OAuth provider) | [examples/harvest](../examples/harvest) |
