@@ -1176,6 +1176,10 @@ export type {
   CollectionTaskWaitResult,
 } from './collection-task';
 
+// sprigr-team decision 0524: the manifest `ai` block, the models an app calls.
+export { validateAi } from './ai';
+export type { AiBlock } from './ai';
+
 // sprigr-team decision 0408: the manifest `setup` block for the guided setup on Home.
 export { SETUP_SLOTS, validateSetup } from './setup';
 export type {
