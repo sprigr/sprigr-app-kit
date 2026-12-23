@@ -55,6 +55,11 @@ export interface SprigrAclApi {
 export interface SprigrConnectCheckAgentBindOpts {
   accountKey?: string;
   personalConnectionOf?: string[];
+  /**
+   * Asks about a connection that already exists and writes nothing. The answer then carries `recheck: true`;
+   * stop when it does not, since an older platform ran the connect check instead, side effects included.
+   */
+  recheck?: boolean;
 }
 
 export interface SprigrConnectCompleteInput {
@@ -74,7 +79,7 @@ export interface SprigrConnectDisconnectInput {
 
 /** The rest of `env.SPRIGR.connect`, beside {@link SprigrConnectApi}. Apps report a lost connection with `reportConnectionLost`. */
 export interface SprigrConnectFlowApi {
-  checkAgentBind(agentId: string, email: string, opts?: SprigrConnectCheckAgentBindOpts): Promise<SprigrPlatformBody & { allowed: boolean }>;
+  checkAgentBind(agentId: string, email: string, opts?: SprigrConnectCheckAgentBindOpts): Promise<SprigrPlatformBody & { allowed: boolean; recheck?: true }>;
   complete(input: SprigrConnectCompleteInput): Promise<SprigrPlatformBody & { ok?: boolean; actor_key?: string }>;
   disconnect(input: SprigrConnectDisconnectInput): Promise<SprigrPlatformBody>;
 }
@@ -106,8 +111,22 @@ export interface SprigrRunWorkflowOpts {
   decision_point?: string;
 }
 
+/** What a run came to, as far as it got within `timeout_ms`. */
+export interface SprigrRunWorkflowResult extends SprigrPlatformBody {
+  ok: boolean;
+  /** A word such as `held`, not an HTTP status. */
+  status?: string;
+  executionId?: string;
+  durationMs?: number;
+  /** The wait ended before the run did; the run carries on. */
+  timedOut?: boolean;
+  held?: boolean;
+  output?: unknown;
+  error?: string;
+}
+
 /** Never rejects for a platform refusal: resolves `ok: false` with `error` instead. */
-export type SprigrRunWorkflow = (workflowId: string, opts?: SprigrRunWorkflowOpts) => Promise<SprigrPlatformBody & { ok: boolean; error?: string; status?: number }>;
+export type SprigrRunWorkflow = (workflowId: string, opts?: SprigrRunWorkflowOpts) => Promise<SprigrRunWorkflowResult>;
 
 // ---------------------------------------------------------------- browser
 
@@ -141,20 +160,30 @@ export interface SprigrBrowserApi {
 
 export type SprigrStoreScope = 'company' | 'publisher';
 
+export interface SprigrStoreCallOpts {
+  scope?: SprigrStoreScope;
+  /** Stop waiting after this many ms (`store_<op>_timeout`). The platform call may still complete. Never sent. */
+  timeoutMs?: number;
+  /** Stop waiting when it aborts (`store_<op>_aborted`). Never sent. */
+  signal?: AbortSignal;
+}
+
 export interface SprigrStoreApi {
   /** Resolves null for a missing key. */
-  get(key: string, opts?: { scope?: SprigrStoreScope }): Promise<string | null>;
-  put(key: string, value: string, opts?: { scope?: SprigrStoreScope; ttlSeconds?: number }): Promise<SprigrPlatformBody>;
-  delete(key: string, opts?: { scope?: SprigrStoreScope }): Promise<SprigrPlatformBody>;
+  get(key: string, opts?: SprigrStoreCallOpts): Promise<string | null>;
+  put(key: string, value: string, opts?: SprigrStoreCallOpts & { ttlSeconds?: number }): Promise<SprigrPlatformBody>;
+  delete(key: string, opts?: SprigrStoreCallOpts): Promise<SprigrPlatformBody>;
   /** Resolves the key names. */
-  list(opts?: { scope?: SprigrStoreScope; prefix?: string }): Promise<string[]>;
+  list(opts?: SprigrStoreCallOpts & { prefix?: string }): Promise<string[]>;
 }
 
 // ---------------------------------------------------------------- collections
 
 export interface SprigrCollectionField {
   name: string;
-  type?: 'string' | 'number' | 'boolean' | 'enum' | 'date';
+  type?: 'string' | 'number' | 'boolean' | 'enum' | 'date' | 'list';
+  /** What a `list` field holds. */
+  items?: 'string' | 'number' | 'enum' | 'date';
   facet?: boolean;
   searchable?: boolean;
   required?: boolean;
@@ -174,7 +203,7 @@ export interface SprigrCollectionDefineInput {
   searchable?: string[];
   sort_by?: string[];
   history?: boolean;
-  acl?: { enabled: boolean; user_fields?: string[]; group_fields?: string[]; public?: boolean };
+  acl?: { enabled: boolean; user_fields?: string[]; group_fields?: string[]; company_fields?: string[]; public?: boolean };
   lifetime?:
     | { ttl_days: number }
     | { expire_on: 'conversation_archived'; conversation_id: string; ttl_days?: number }
@@ -192,6 +221,8 @@ export interface SprigrCollectionIngestInput {
   records: Record<string, unknown>[];
   merge_policy?: 'last_write_wins' | 'merge' | 'conflict_hold';
   source?: SprigrCollectionSource;
+  /** Checks the records and writes nothing. */
+  dry_run?: boolean;
 }
 
 export interface SprigrCollectionIngestFromTableInput {
@@ -200,7 +231,13 @@ export interface SprigrCollectionIngestFromTableInput {
   mapping: Record<string, unknown>;
   constant_fields?: Record<string, unknown>;
   source?: SprigrCollectionSource;
+  dry_run?: boolean;
 }
+
+/** Worked out over every matching record, not only the page returned. A count takes no field. */
+export type SprigrCollectionAggregation =
+  | { name: string; op: 'sum' | 'avg' | 'min' | 'max'; field: string; group_by?: string }
+  | { name: string; op: 'count'; group_by?: string };
 
 export interface SprigrCollectionQueryInput {
   collection: string;
@@ -212,6 +249,25 @@ export interface SprigrCollectionQueryInput {
   /** 1..100, default 20. */
   hits_per_page?: number;
   attributes_to_retrieve?: string[];
+  aggregations?: SprigrCollectionAggregation[];
+}
+
+export interface SprigrCollectionPruneInput {
+  collection: string;
+  field: string;
+  /** Values to keep. A record whose `field` is blank or not a string is kept too. */
+  keep: string[];
+  cursor?: string | null;
+  max_records?: number;
+}
+
+export interface SprigrCollectionPruneResult extends SprigrPlatformBody {
+  collection: string;
+  deleted: number;
+  scanned: number;
+  history_events: number;
+  done: boolean;
+  cursor: string | null;
 }
 
 export interface SprigrCollectionReconcileInput {
@@ -230,11 +286,13 @@ export interface SprigrCollectionsApi {
   reconcile(input: SprigrCollectionReconcileInput): Promise<SprigrPlatformBody | null>;
   describe(input: { collection: string }): Promise<SprigrPlatformBody | null>;
   /** `limit` 1..200, default 50. */
-  history(input: { collection: string; object_id?: string; field?: string; limit?: number }): Promise<SprigrPlatformBody | null>;
+  history(input: { collection: string; object_id?: string; field?: string; limit?: number; page?: number }): Promise<SprigrPlatformBody | null>;
   /** Pass `ids` and/or `keys`; at least one record. */
   delete(input: { collection: string; ids?: string[]; keys?: Record<string, unknown>[] }): Promise<SprigrPlatformBody | null>;
   /** Loop, passing back the returned cursor, until the result says done. */
   clear(input: { collection: string; cursor?: string | null; max_records?: number }): Promise<SprigrPlatformBody | null>;
+  /** Deletes the records whose `field` is text that `keep` does not list. Loop on the cursor as `clear` does. */
+  prune(input: SprigrCollectionPruneInput): Promise<SprigrCollectionPruneResult | null>;
 }
 
 // ---------------------------------------------------------------- ftp
