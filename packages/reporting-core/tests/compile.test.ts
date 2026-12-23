@@ -383,7 +383,35 @@ describe('compileView, variance mode', () => {
     expect(out.months).toEqual({ from: '2026-09', to: '2026-10' });
   });
 
+  it('compares the current month with the same month two years earlier (#427)', () => {
+    const december = compileView(fixtureModel(), { ...base, ...view, compare: { years_back: 2 }, period: { preset: 'current_month' } } as unknown as ViewState, { today: '2026-12-10' });
+    if (!december.ok) throw new Error(december.reason);
+    expect(december.window).toEqual({ from: '2026-12-01', to: '2027-01-01' });
+    expect(december.comparison).toEqual({ from: '2024-12-01', to: '2025-01-01' });
+    expect(december.columns.find((c) => c.name === 'prev__sales')).toMatchObject({ label: 'Sales 2 years earlier', part: 'previous' });
+  });
+
   it.each([
+    ['2026-01-01', '2026-01-31', 2, { from: '2024-01-01', to: '2024-02-01' }],
+    ['2026-01-10', '2026-03-05', 2, { from: '2024-01-10', to: '2024-03-06' }],
+    ['2024-02-01', '2024-02-29', 1, { from: '2023-02-01', to: '2023-03-01' }],
+  ])('%s to %s keeps its own dates %d years earlier across a 29 February (#427)', (from, to, years_back, comparison) => {
+    expect(compiled({ ...view, period: { custom: { from, to } }, compare: { years_back } }).comparison).toEqual(comparison);
+  });
+
+  it('one year back is previous_year, label and all (#427)', () => {
+    const one = compiled({ ...view, compare: { years_back: 1 } });
+    const named = compiled({ ...view, compare: 'previous_year' });
+    expect([one.sql, one.columns, one.months]).toEqual([named.sql, named.columns, named.months]);
+  });
+
+  it.each([
+    [{ compare: { years_back: 0 } }, 'option_unsupported'],
+    [{ compare: { years_back: 1.5 } }, 'option_unsupported'],
+    [{ compare: { years_back: '2' } }, 'option_unsupported'],
+    [{ compare: { years_back: 101 } }, 'option_unsupported'],
+    [{ compare: { years_back: 2, period: { preset: 'current_month' } } }, 'option_unsupported'],
+    [{ compare: { years_back: 2, shift: { days: -364 } } }, 'option_unsupported'],
     [{ compare: {} }, 'option_unsupported'],
     [{ compare: { period: 'last year' } }, 'option_unsupported'],
     [{ compare: { period: { named: 'nope' } } }, 'unknown_period'],
