@@ -333,6 +333,15 @@ export interface SprigrDataSearchResult {
   index: string;
   /** Multi-index apps: the physical index/shard names this read covered. */
   physical_indexes?: string[];
+  /**
+   * Filter attributes the engine ignored because the index has not taken them
+   * as facetable yet (a sharded read gives the union). Present only when
+   * something was dropped. A non-empty list means this answer ignored part of
+   * the request, not that the hits matched it.
+   */
+  dropped_filters?: string[];
+  /** Facet attributes the engine ignored, on the same terms as `dropped_filters`. */
+  dropped_facets?: string[];
 }
 
 /** Options shared by data methods that can target a logical index. */
@@ -1148,6 +1157,24 @@ export type { JobDirective, JobStepArgs, SprigrJobsApi, SprigrJobsListResult, Sp
 // sprigr/sprigr-team#18073: the reserved `_page` key that says a list is not the whole set.
 export { ListPageError, listPage, withPage } from './list-page';
 export type { ListPageWire, PageInfo } from './list-page';
+
+// sprigr-app-kit#358: wait on a queued collections ingest (task_status op).
+export {
+  collectionTaskStatus,
+  waitForCollectionTask,
+  MAX_TASK_WAIT_MS,
+  DEFAULT_TASK_POLL_INTERVAL_MS,
+  MIN_TASK_POLL_INTERVAL_MS,
+} from './collection-task';
+export type {
+  CollectionTaskStatus,
+  CollectionTaskStatusReply,
+  CollectionIngestQueued,
+  CollectionTaskArgs,
+  CollectionTaskStatusOptions,
+  WaitForCollectionTaskArgs,
+  CollectionTaskWaitResult,
+} from './collection-task';
 
 // sprigr-team decision 0408: the manifest `setup` block for the guided setup on Home.
 export { SETUP_SLOTS, validateSetup } from './setup';
