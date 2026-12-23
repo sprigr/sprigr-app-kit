@@ -52,10 +52,15 @@ export const MEASURE_CMPS = ['=', '<>', '<', '<=', '>', '>='] as const;
 export const VARIANCE_PARTS = ['current', 'previous', 'variance', 'variance_pct'] as const;
 export type VariancePart = (typeof VARIANCE_PARTS)[number];
 /**
- * The same dates a year earlier, the period just before, a period of its own, or the period moved by `days`
- * and lasting `length_days` (the period's own length when left out), so it moves with the period.
+ * The same dates a year earlier, the period just before, a period of its own, the period moved by `days`
+ * and lasting `length_days` (the period's own length when left out), so it moves with the period, or the
+ * same dates `years_back` calendar years earlier.
  */
-export type ViewCompare = 'previous_year' | 'previous_period' | { period: PeriodSpec } | { shift: { days: number; length_days?: number } };
+export type ViewCompare =
+  | 'previous_year' | 'previous_period' | { period: PeriodSpec } | { shift: { days: number; length_days?: number } } | { years_back: number };
+
+/** How many years back a comparison may reach. */
+const MAX_YEARS_BACK = 100;
 
 /** How far, in days, a shifted comparison may move or last: a hundred years. */
 const MAX_SHIFT_DAYS = 36600;
@@ -1396,9 +1401,18 @@ function shiftedWindow(window: PeriodWindow, shift: unknown): PeriodWindow {
 function comparedWith(model: ReportingModel, view: ViewState, ctx: CompileContext, window: PeriodWindow): { comparison: PeriodWindow; current: PeriodBucket; previous: PeriodBucket } {
   const compare = view.compare ?? 'previous_year';
   let comparison: PeriodWindow;
+  let label = compare === 'previous_year' ? 'Previous year' : compare === 'previous_period' ? 'Previous period' : 'Comparison';
   if (typeof compare === 'object' && compare !== null && 'shift' in compare) {
-    if ('period' in compare) fail('option_unsupported', 'a comparison takes a period or a shift, not both');
+    if ('period' in compare || 'years_back' in compare) fail('option_unsupported', 'a comparison takes one of a period, a shift or years_back');
     comparison = shiftedWindow(window, compare.shift);
+  } else if (typeof compare === 'object' && compare !== null && 'years_back' in compare) {
+    if ('period' in compare) fail('option_unsupported', 'a comparison takes a period or years_back, not both');
+    const years = compare.years_back;
+    if (!Number.isInteger(years) || years < 1 || years > MAX_YEARS_BACK) {
+      fail('option_unsupported', `"years_back" is a whole number of years from 1 to ${MAX_YEARS_BACK}`);
+    }
+    comparison = comparisonWindow(window, compare);
+    label = years === 1 ? 'Previous year' : `${years} years earlier`;
   } else if (typeof compare === 'object' && compare !== null) {
     // A window of its own. It may overlap the period, or come after it.
     if (typeof compare.period !== 'object' || compare.period === null) fail('option_unsupported', 'a comparison given as an object needs a period');
@@ -1407,11 +1421,11 @@ function comparedWith(model: ReportingModel, view: ViewState, ctx: CompileContex
     if (compare !== 'previous_year' && compare !== 'previous_period') fail('option_unsupported', `"${String(compare)}" is not a comparison`);
     comparison = comparisonWindow(window, compare);
   }
-  const whole = (key: string, label: string, w: PeriodWindow): PeriodBucket => ({ key, label, from: w.from, to: w.to, days: daysBetween(w.from, w.to) });
+  const whole = (key: string, name: string, w: PeriodWindow): PeriodBucket => ({ key, label: name, from: w.from, to: w.to, days: daysBetween(w.from, w.to) });
   return {
     comparison,
     current: whole('current', 'Current', window),
-    previous: whole('previous', compare === 'previous_year' ? 'Previous year' : compare === 'previous_period' ? 'Previous period' : 'Comparison', comparison),
+    previous: whole('previous', label, comparison),
   };
 }
 
