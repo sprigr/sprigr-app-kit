@@ -583,3 +583,24 @@ export function measureAvailability(model: ReportingModel, schema: Record<string
   };
   return Object.fromEntries(model.measures.map((m) => [m.key, available(m.key, 0)]));
 }
+
+/** What one stream can answer on its own: keys only, in the model's order. */
+export interface StreamCatalogue { measures: string[]; dimensions: string[] }
+
+/**
+ * By stream key, the measures and dimensions a view of that stream alone can take: the stream's own measures and
+ * the formulas that read no other stream, and the dimensions it holds or reaches through `via`. It takes a checked
+ * model and knows nothing of roles; `measureAvailability` cuts the measures by those.
+ */
+export function streamCatalogue(model: ReportingModel): Record<string, StreamCatalogue> {
+  const measureByKey = new Map(model.measures.map((m) => [m.key, m]));
+  const readsOnly = (stream: string, key: string): boolean => {
+    const m = measureByKey.get(key);
+    if (!m) return false;
+    return isFormulaMeasure(m) ? formulaRefs(parseFormula(m.formula)).every((ref) => readsOnly(stream, ref)) : m.stream === stream;
+  };
+  return Object.fromEntries(model.streams.map((stream) => [stream.key, {
+    measures: model.measures.filter((m) => readsOnly(stream.key, m.key)).map((m) => m.key),
+    dimensions: model.dimensions.filter((d) => wayTo(model.dimensions, stream, d.key) !== null).map((d) => d.key),
+  }]));
+}
