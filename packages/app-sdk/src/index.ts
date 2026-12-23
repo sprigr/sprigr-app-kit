@@ -1176,6 +1176,45 @@ export type {
   CollectionTaskWaitResult,
 } from './collection-task';
 
+// env.SPRIGR namespaces the platform wrapper serves (#247).
+export type {
+  SprigrAclApi,
+  SprigrAclOwner,
+  SprigrBrowserApi,
+  SprigrBrowserFetchOpts,
+  SprigrBrowserSessionApi,
+  SprigrCollectionAggregation,
+  SprigrCollectionDefineInput,
+  SprigrCollectionField,
+  SprigrCollectionIngestFromTableInput,
+  SprigrCollectionIngestInput,
+  SprigrCollectionNormalizeOp,
+  SprigrCollectionPruneInput,
+  SprigrCollectionPruneResult,
+  SprigrCollectionQueryInput,
+  SprigrCollectionReconcileInput,
+  SprigrCollectionSource,
+  SprigrCollectionsApi,
+  SprigrConnectCheckAgentBindOpts,
+  SprigrConnectCompleteInput,
+  SprigrConnectDisconnectInput,
+  SprigrConnectFlowApi,
+  SprigrFtpApi,
+  SprigrFtpUploadInput,
+  SprigrHostApis,
+  SprigrIntegrationsApi,
+  SprigrIntegrationsInvokeInput,
+  SprigrPlatformBody,
+  SprigrRunWorkflow,
+  SprigrRunWorkflowOpts,
+  SprigrRunWorkflowResult,
+  SprigrStoreApi,
+  SprigrStoreCallOpts,
+  SprigrStoreScope,
+  SprigrUsageApi,
+  SprigrUsageReportInput,
+} from './sprigr-host';
+
 // sprigr-team decision 0524: the manifest `ai` block, the models an app calls.
 export { validateAi } from './ai';
 export type { AiBlock } from './ai';
