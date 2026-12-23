@@ -19,6 +19,7 @@ Every package under `packages/` publishes to npm, so apps (internal and external
 | `@sprigr/apps-faceted-search` | React; peer deps react/react-dom >= 18. Extra `./embed` entry. |
 | `@sprigr/apps-dashboard-kit` | React; peer deps react/react-dom >= 18 and lucide-react. Ships CSS at `./styles` and needs Tailwind v4 plus an `@source` line in the consuming app. |
 | `@sprigr/apps-timezone-picker` | React; peer dep react ^19. |
+| `@sprigr/apps-test-clock` | Test only; peer dep vitest >= 2. |
 
 ## Which packages publish
 
