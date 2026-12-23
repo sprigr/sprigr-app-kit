@@ -323,9 +323,12 @@ function wholeMonths(window: PeriodWindow): number | null {
   return (b.y - a.y) * 12 + (b.m - a.m);
 }
 
-/** The window a variance compares against: the same dates a year earlier, or the period just before. */
-export function comparisonWindow(window: PeriodWindow, kind: 'previous_year' | 'previous_period'): PeriodWindow {
-  if (kind === 'previous_year') return { from: addMonths(window.from, -12), to: addMonths(window.to, -12) };
+/** The window a variance compares against: the same dates a year or `years_back` years earlier, or the period just before. */
+export function comparisonWindow(window: PeriodWindow, kind: 'previous_year' | 'previous_period' | { years_back: number }): PeriodWindow {
+  if (kind !== 'previous_period') {
+    const months = kind === 'previous_year' ? 12 : kind.years_back * 12;
+    return { from: addMonths(window.from, -months), to: addMonths(window.to, -months) };
+  }
   const months = wholeMonths(window);
   if (months !== null) return { from: addMonths(window.from, -months), to: window.from };
   return { from: addDays(window.from, -daysBetween(window.from, window.to)), to: window.from };
