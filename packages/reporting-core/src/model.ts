@@ -141,6 +141,7 @@ export const MODEL_PROBLEMS = [
   'measure_dimension_not_on_stream', 'rollup_dimension_not_on_stream', 'rollup_measure_unknown', 'rollup_measure_not_additive',
   'reserved_table_name', 'reserved_name', 'stream_filter_invalid', 'stream_filter_not_on_stream',
   'history_invalid', 'history_dimension_not_on_stream', 'history_on_flow_stream', 'label_too_long',
+  'wrong_type',
 ] as const;
 /** The longest label a model holds, counted after trimming. A longer one is a problem, never cut (#340). */
 export const MAX_LABEL_LENGTH = 120;
@@ -176,6 +177,16 @@ export function validateModel(input: unknown): ModelValidation {
     return { ok: false, problems: [{ reason: 'unsupported_model_version', path: 'model_version', detail: `this package reads model_version ${MODEL_VERSION}` }] };
   }
 
+  // A field left out or null is empty. One of another type is a problem, or the save would drop what was sent (#340).
+  const listAt = (v: unknown, path: string): unknown[] => {
+    if (v !== undefined && v !== null && !Array.isArray(v)) bad('wrong_type', path, 'this must be a list');
+    return list(v);
+  };
+  const recAt = (v: unknown, path: string): Rec => {
+    if (isRec(v)) return v;
+    if (v !== undefined && v !== null) bad('wrong_type', path, 'this must be an object');
+    return {};
+  };
   const key = (v: unknown, path: string): string | null => {
     if (typeof v === 'string' && KEY_RX.test(v)) return v;
     bad('bad_key', path, 'a key is lower case letters, digits and underscores, starting with a letter');
@@ -212,7 +223,7 @@ export function validateModel(input: unknown): ModelValidation {
   // Dimensions first, since streams and each other refer to them.
   const dimensions: ModelDimension[] = [];
   const dimKeys = new Set<string>();
-  list(input.dimensions).forEach((raw, i) => {
+  listAt(input.dimensions, 'dimensions').forEach((raw, i) => {
     const path = `dimensions[${i}]`;
     if (!isRec(raw)) { bad('missing_field', path, 'a dimension must be an object'); return; }
     const k = key(raw.key, `${path}.key`);
@@ -227,7 +238,7 @@ export function validateModel(input: unknown): ModelValidation {
       bad('dimension_table_incomplete', path, 'code, name and properties need a table');
     }
     const propKeys = new Set<string>(['code', 'name']);
-    list(raw.properties).forEach((rawProp, j) => {
+    listAt(raw.properties, `${path}.properties`).forEach((rawProp, j) => {
       const propPath = `${path}.properties[${j}]`;
       if (!isRec(rawProp)) { bad('missing_field', propPath, 'a property must be an object'); return; }
       const pk = key(rawProp.key, `${propPath}.key`);
@@ -306,7 +317,7 @@ export function validateModel(input: unknown): ModelValidation {
     const date = ident(raw.date, `${path}.date`);
     let ok = table !== null && date !== null;
     const dims: Record<string, string> = {};
-    Object.entries(isRec(raw.dimension_keys) ? raw.dimension_keys : {}).forEach(([dimKey, column]) => {
+    Object.entries(recAt(raw.dimension_keys, `${path}.dimension_keys`)).forEach(([dimKey, column]) => {
       const colPath = `${path}.dimension_keys.${dimKey}`;
       if (!has(keys, dimKey)) { bad('history_dimension_not_on_stream', colPath, `the stream has no dimension "${dimKey}"`); ok = false; return; }
       const col = ident(column, colPath);
@@ -327,7 +338,7 @@ export function validateModel(input: unknown): ModelValidation {
   const streams: ModelStream[] = [];
   const streamKeys = new Set<string>();
   const historyPaths = new Map<string, string>();
-  list(input.streams).forEach((raw, i) => {
+  listAt(input.streams, 'streams').forEach((raw, i) => {
     const path = `streams[${i}]`;
     if (!isRec(raw)) { bad('missing_field', path, 'a stream must be an object'); return; }
     const k = key(raw.key, `${path}.key`);
@@ -335,7 +346,7 @@ export function validateModel(input: unknown): ModelValidation {
     const date = ident(raw.date, `${path}.date`);
     if (k === null || table === null || date === null || !unique(streamKeys, k, `${path}.key`)) return;
     const dimension_keys: Record<string, string> = {};
-    Object.entries(isRec(raw.dimension_keys) ? raw.dimension_keys : {}).forEach(([dimKey, column]) => {
+    Object.entries(recAt(raw.dimension_keys, `${path}.dimension_keys`)).forEach(([dimKey, column]) => {
       const colPath = `${path}.dimension_keys.${dimKey}`;
       if (!dimByKey.has(dimKey)) { bad('unknown_dimension', colPath, `no dimension "${dimKey}"`); return; }
       const col = ident(column, colPath);
@@ -343,7 +354,7 @@ export function validateModel(input: unknown): ModelValidation {
     });
     const columns: ModelStreamColumn[] = [];
     const columnKeys = new Set<string>();
-    list(raw.columns).forEach((rawCol, j) => {
+    listAt(raw.columns, `${path}.columns`).forEach((rawCol, j) => {
       const colPath = `${path}.columns[${j}]`;
       if (!isRec(rawCol)) { bad('missing_field', colPath, 'a stream column must be an object'); return; }
       const ck = key(rawCol.key, `${colPath}.key`);
@@ -353,7 +364,7 @@ export function validateModel(input: unknown): ModelValidation {
     });
     const rollups: ModelRollup[] = [];
     const rollupKeys = new Set<string>();
-    list(raw.rollups).forEach((rawRollup, j) => {
+    listAt(raw.rollups, `${path}.rollups`).forEach((rawRollup, j) => {
       const rollupPath = `${path}.rollups[${j}]`;
       if (!isRec(rawRollup)) { bad('missing_field', rollupPath, 'a rollup must be an object'); return; }
       const rk = key(rawRollup.key, `${rollupPath}.key`);
@@ -361,7 +372,7 @@ export function validateModel(input: unknown): ModelValidation {
       const rollupDate = ident(rawRollup.date, `${rollupPath}.date`);
       if (rk === null || rollupTable === null || rollupDate === null || !unique(rollupKeys, rk, `${rollupPath}.key`)) return;
       const kept: Record<string, string> = {};
-      Object.entries(isRec(rawRollup.dimension_keys) ? rawRollup.dimension_keys : {}).forEach(([dimKey, column]) => {
+      Object.entries(recAt(rawRollup.dimension_keys, `${rollupPath}.dimension_keys`)).forEach(([dimKey, column]) => {
         const colPath = `${rollupPath}.dimension_keys.${dimKey}`;
         if (!has(dimension_keys, dimKey)) { bad('rollup_dimension_not_on_stream', colPath, `the stream has no dimension "${dimKey}"`); return; }
         const col = ident(column, colPath);
@@ -369,7 +380,7 @@ export function validateModel(input: unknown): ModelValidation {
       });
       // Which measures these may be is checked once the measures are read, below.
       const measure_columns: Record<string, string> = {};
-      Object.entries(isRec(rawRollup.measure_columns) ? rawRollup.measure_columns : {}).forEach(([measureKey, column]) => {
+      Object.entries(recAt(rawRollup.measure_columns, `${rollupPath}.measure_columns`)).forEach(([measureKey, column]) => {
         const col = ident(column, `${rollupPath}.measure_columns.${measureKey}`);
         if (col !== null) measure_columns[measureKey] = col;
       });
@@ -391,9 +402,10 @@ export function validateModel(input: unknown): ModelValidation {
 
   const measures: ModelMeasure[] = [];
   const measureKeys = new Set<string>();
-  list(input.measures).forEach((raw, i) => {
+  listAt(input.measures, 'measures').forEach((raw, i) => {
     const path = `measures[${i}]`;
     if (!isRec(raw)) { bad('missing_field', path, 'a measure must be an object'); return; }
+    if (raw.snapshot !== undefined && raw.snapshot !== null && typeof raw.snapshot !== 'boolean') bad('wrong_type', `${path}.snapshot`, 'this must be true or false');
     const k = key(raw.key, `${path}.key`);
     if (k === null || !unique(measureKeys, k, `${path}.key`)) return;
     let format: MeasureFormat = 'number';
@@ -485,14 +497,14 @@ export function validateModel(input: unknown): ModelValidation {
     if (isFormulaMeasure(m) && !visit(m.key)) bad('formula_cycle', `measures.${m.key}.formula`, 'the formula refers back to itself');
   });
 
-  const rawPeriods: Rec = isRec(input.periods) ? input.periods : {};
+  const rawPeriods = recAt(input.periods, 'periods');
   const fiscal = rawPeriods.fiscal_year_start_month === undefined ? 1 : rawPeriods.fiscal_year_start_month;
   if (typeof fiscal !== 'number' || !Number.isInteger(fiscal) || fiscal < 1 || fiscal > 12) bad('bad_fiscal_month', 'periods.fiscal_year_start_month', 'must be a whole number from 1 to 12');
   const weekStart = rawPeriods.week_start === undefined ? 'monday' : rawPeriods.week_start;
   if (weekStart !== 'monday' && weekStart !== 'sunday') bad('bad_week_start', 'periods.week_start', 'must be monday or sunday');
   const custom: NamedPeriod[] = [];
   const periodKeys = new Set<string>();
-  list(rawPeriods.custom).forEach((raw, i) => {
+  listAt(rawPeriods.custom, 'periods.custom').forEach((raw, i) => {
     const path = `periods.custom[${i}]`;
     if (!isRec(raw)) { bad('missing_field', path, 'a named period must be an object'); return; }
     const k = key(raw.key, `${path}.key`);
