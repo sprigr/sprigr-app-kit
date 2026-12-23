@@ -75,4 +75,25 @@ describe('SprigrHostApis', () => {
     expectTypeOf(sprigr.run_workflow('wf', { timeout_ms: 500 })).resolves.toHaveProperty('ok');
     expectTypeOf(sprigr.run_workflow('wf')).resolves.toHaveProperty('timedOut');
   });
+
+  it('run_workflow status is a word on a 2xx and the HTTP status on a refusal', () => {
+    type Result = Awaited<ReturnType<typeof sprigr.run_workflow>>;
+    expectTypeOf<Result['status']>().toEqualTypeOf<string | number | undefined>();
+    expectTypeOf<Result['detail']>().toEqualTypeOf<string | undefined>();
+  });
+
+  it('collections.define has no acl.company_fields, which the route refuses from an app', () => {
+    type Acl = NonNullable<Parameters<typeof sprigr.collections.define>[0]['acl']>;
+    expectTypeOf<Acl>().toHaveProperty('user_fields');
+    // Not a ts-expect-error: vitest's typecheck does not fail an unused one.
+    expectTypeOf<Acl>().not.toHaveProperty('company_fields');
+  });
+
+  it('every store call can hand over its call ref', () => {
+    const onCallRef = (ref: string) => { void ref; };
+    sprigr.store.get('k', { onCallRef });
+    sprigr.store.put('k', 'v', { onCallRef });
+    sprigr.store.delete('k', { onCallRef });
+    sprigr.store.list({ onCallRef });
+  });
 });
