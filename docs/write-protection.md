@@ -302,24 +302,24 @@ Two deliberately identical calls in the same turn and step share one key, and th
 
 ## Write outcomes: what a failed or uncertain write answers
 
-Any tool that writes upstream answers a failure in one of five shapes, so the agent can tell "it did not write" from "it may have written". The outcome code goes in `error`, the cause in `reason`, and the flags ride at the top level of the tool result, where the agent reads them.
+Any tool that writes upstream answers a failure in one of five shapes, so the agent can tell "it did not write" from "it may have written". `error` is the bare code and nothing else, so a caller can compare it exactly and a test can use `toBe`. The sentence for the agent goes in `hint`, and `detail` may carry the upstream's own text. The flags ride at the top level of the tool result, where the agent reads them.
 
-**Not sent.** The destination did not write: the request was never started, or the destination said it did not take it (a 429). `reason` is a string from an open list (today `deadline`, `rate_limited`, `quota`, `stage_failed`, `write_key_unavailable`); type it as a string, not a single literal. Add `retry_after_s` when the upstream sent a wait, and `stage` when the reason is `stage_failed`.
+**Not sent.** The destination did not write: the request was never started, or the destination said it did not take it (a 429). `reason` is a string from an open list (today `deadline`, `rate_limited`, `quota`, `stage_failed`, `write_key_unavailable`); type it as a string, not a single literal. This is the only answer with a top-level `reason`. Add `retry_after_s` when the upstream sent a wait, and `stage` when the reason is `stage_failed`.
 
 ```json
-{ "ok": false, "error": "write_not_sent: rate limited by Acme", "nothing_written": true, "reason": "rate_limited", "retry_after_s": 30 }
+{ "ok": false, "error": "write_not_sent", "nothing_written": true, "reason": "rate_limited", "retry_after_s": 30, "hint": "Acme is rate limiting. Nothing was written." }
 ```
 
-**Refused.** The upstream answered and did not write (a 4xx other than 429), or the app's own guard stopped it before any write. No `write_applied`.
+**Refused.** The upstream answered and did not write (a 4xx other than 429), or the app's own guard stopped it before any write. `error` is a code from the app's own closed list (`unauthorized`, `forbidden`, `not_found`, `bad_request`, `conflict` and so on). No `write_applied` and no `reason`. If an earlier attempt in the same call may have landed, it is unknown, not refused.
 
 ```json
-{ "ok": false, "error": "Acme refused the note: the project is archived", "nothing_written": true }
+{ "ok": false, "error": "conflict", "nothing_written": true, "hint": "Acme refused the note: the project is archived.", "detail": "Project is archived" }
 ```
 
 **Unknown.** The request that writes went out and no answer proves either way: a timeout, a dropped connection, a 5xx, a 202 accepted but not finished, or an unreadable answer from a service that reports failure inside a 2xx. `reached_upstream: true` only when the upstream answered; leave it out on a timeout or a dropped connection. Never `nothing_written`.
 
 ```json
-{ "ok": false, "error": "write_outcome_unknown: Acme answered 502", "write_may_have_applied": true, "reached_upstream": true, "hint": "Read the destination: if the note is not there, tell the person it did not go through, and a send in their next message will post." }
+{ "ok": false, "error": "write_outcome_unknown", "write_may_have_applied": true, "reached_upstream": true, "hint": "Acme answered 502. Read the destination: if the note is not there, tell the person it did not go through, and a send in their next message will post." }
 ```
 
 **Applied, unconfirmed.** The upstream answered 2xx for the write itself, but the body was empty or unreadable.
@@ -328,11 +328,20 @@ Any tool that writes upstream answers a failure in one of five shapes, so the ag
 { "ok": true, "result": { "outcome": "write_applied_unconfirmed", "write_applied": true, "note": "Acme accepted the note but sent no readable answer. It landed: do not send it again." } }
 ```
 
-**Partially applied.** A multi-step write where one step landed and a later one was not taken. Name each step in a flag, carry the failed step's own `reason` and `retry_after_s`, and never set `nothing_written`. The hint says what is posted and what is not, to read the destination, and to send only the missing step. When the later step's outcome is unknown, the whole write is unknown, with the landed step's flag beside it.
+**Partially applied.** A multi-step write where at least one step is known to have landed and another did not, or may not have. It always carries `write_applied: true` and never `nothing_written`. Name each step, and nest a failed step's own `reason` and `retry_after_s` under that step. Add `write_may_have_applied: true` only when some step's outcome is unknown, and name that step. The hint says what landed and what did not, which step to read back, and to send only the missing step.
 
 ```json
-{ "ok": false, "error": "write_partially_applied: the comment posted, the approval was rate limited", "comment_posted": true, "verdict_written": false, "reason": "rate_limited", "retry_after_s": 60, "hint": "The comment is posted; the approval is not. Read the pull request, then send only the approval." }
+{ "ok": false, "error": "write_partially_applied", "write_applied": true, "comment_posted": true, "verdict_written": false, "verdict": { "reason": "rate_limited", "retry_after_s": 60 }, "hint": "The comment is posted; the approval is not. Read the pull request, then send only the approval." }
 ```
+
+More on writes with several parts:
+
+- When no step is known to have landed and at least one is unknown, answer `write_outcome_unknown`. With a landed step beside it, a plain unknown would invite a second send of the step that did land.
+- A step counts as landed only when it left something a person or a later read can see. An upload ticket or a token does not count, so "prepare landed, commit got a 5xx" is unknown.
+- When every part failed and none is unknown, `error` is the code the refused parts share, or `bad_request` when they differ. A part that was never sent does not vote. When every refused part is a 429, answer `write_not_sent` with reason `rate_limited`. Set `nothing_written: true` and release the key.
+- When the contract calls a second write best effort, a refusal of it leaves the answer `ok: true`, with a field that says it was not done and its code. If that second write is unknown, or cut by the deadline, the answer is partially applied. Name the action in the app's docs.
+
+Three answers from the kit itself still add text after the code: the latch's own `write_outcome_unknown: ...` and `write_in_progress: ...` refusals, and `write_not_sent: ...` from a refused undo. Match those by prefix.
 
 ### Sending rules
 
