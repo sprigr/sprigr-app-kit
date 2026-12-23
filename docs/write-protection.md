@@ -375,7 +375,15 @@ Guard every write action with the write key (above). The latch stores a returned
 - The stale-claim rule: a claim that is `interrupted`, or still `running` after `staleRunningSec` (120 s by default), answers the next same-key call once with the latch's own `write_outcome_unknown` refusal, and the claim turns `unknown`. The identical call after that takes the claim over and runs the write again. The latch's hint says so ("an identical retry will run the write again").
 - If the key store itself fails before the write starts, answer not sent with reason `write_key_unavailable`. If it fails after, the write's own answer stands.
 
-A write that goes through the approval gate reaches the app with no key today (sprigr-team#16108). There the result flags and the error text are the only guard.
+A write that goes through the approval gate carries a key too (sprigr-team#16108). It is never the key of the pass that asked, so a stored `_approval` answer is not replayed in place of the write. What names the approval decides which writes share a key:
+
+| How the write was approved | Two calls with the same input share a key when |
+| --- | --- |
+| A person tapped Approve | they come from the same tap |
+| No tap in a workflow step: the step's standing approval, its before-gate approval, its recipient list, or `unattended: 'proceed'` | they are in the same step of the same workflow run, in any turn |
+| Neither names it | they are in the same turn |
+
+**Two identical approved writes in one workflow step become one.** A step that loops and writes the same input twice on purpose, such as two identical lines on an order, sends one write; the second call gets the first one's stored answer. When both are wanted, make the inputs differ: add a line reference or a position to the action's input and send it with each call.
 
 ### The hint on an unknown
 
