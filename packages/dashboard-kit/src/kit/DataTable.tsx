@@ -32,7 +32,7 @@ export function Checkbox({ checked, onChange }: { checked: boolean; onChange?: (
       className="inline-flex items-center justify-center transition-all shrink-0"
       style={{ width: 17, height: 17, borderRadius: 5, border: `1.5px solid ${checked ? 'var(--accent)' : 'var(--border-strong)'}`, background: checked ? 'var(--accent)' : 'var(--surface)' }}
     >
-      {checked && <Icon name="check" size={11} className="text-white" strokeWidth={3} />}
+      {checked && <Icon name="check" size={11} strokeWidth={3} style={{ color: 'var(--on-accent)' }} />}
     </button>
   );
 }

@@ -5,13 +5,13 @@ import { describe, it, expect } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import type { ReactElement } from 'react';
 import { readFileSync } from 'node:fs';
-import { Checkbox } from '../kit/DataTable';
-import { Toggle } from '../kit/filters';
-import { StatusBadge, SeverityBadge, FreshnessDot, ROUTING_TONES, SEV } from '../kit/badges';
+import { Checkbox } from './DataTable';
+import { Toggle } from './filters';
+import { StatusBadge, SeverityBadge, FreshnessDot, ROUTING_TONES, SEV } from './badges';
 
 // Vitest hands a CSS import over as an empty string, so read the files.
-const tokensCss: string = readFileSync(new URL('./tokens.css', import.meta.url), 'utf8');
-const componentsCss: string = readFileSync(new URL('./components.css', import.meta.url), 'utf8');
+const tokensCss: string = readFileSync(new URL('../styles/tokens.css', import.meta.url), 'utf8');
+const componentsCss: string = readFileSync(new URL('../styles/components.css', import.meta.url), 'utf8');
 
 type Theme = 'light' | 'dark';
 type Rgba = [number, number, number, number];
