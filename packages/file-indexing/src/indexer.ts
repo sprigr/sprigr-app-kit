@@ -52,7 +52,7 @@ import {
   storeSupportsPurgeQueue,
 } from './purge-pending';
 import { EMIT_BUDGET_MS, budgetBelow, deadlinePassed, remainingBudgetMs } from './tick-budget';
-import { isServerFailure, writePastFailures, type WritePastFailuresResult } from './write-past-failures';
+import { MIN_SPLIT_MS, isServerFailure, writePastFailures, type WritePastFailuresResult } from './write-past-failures';
 import type {
   ChangePage,
   ExtraScopesResult,
@@ -1643,6 +1643,27 @@ async function runAclRefresh<TEntry, TEnv extends FileIndexingEnv>(
     }
     return false;
   };
+  /** Records indexing owes: their row may still take the update. One that does
+   *  not never holds the page, since its owed record carries the principals. */
+  const restampOwedByIndexing = async (patches: Array<ReturnType<typeof patchOf>>): Promise<void> => {
+    const tryWrite = async (batch: typeof patches): Promise<boolean> => {
+      try {
+        const written = await restamp(env, batch);
+        out.restamped += written.updated;
+        out.missing += written.skippedMissing;
+        if (written.skippedMissing < batch.length) landed = true;
+        return true;
+      } catch (err) {
+        if (!isServerFailure(err)) throw err;
+        return false;
+      }
+    };
+    if (patches.length === 0 || (await tryWrite(patches)) || patches.length === 1) return;
+    for (const patch of patches) {
+      if (budgetBelow(MIN_SPLIT_MS, opts.deadline, now)) break;
+      await tryWrite([patch]);
+    }
+  };
 
   try {
     if (mayOwe) owed = await loadOwedImports(store, ctx.walkKey);
@@ -1667,11 +1688,11 @@ async function runAclRefresh<TEntry, TEnv extends FileIndexingEnv>(
         // re-synced) next time.
         if (mayOwe) {
           const byId = new Map(chunk.map((s) => [s.objectID, s]));
+          const byIndexing = new Set([...owed].filter(([, item]) => !item.aclOnly).map(([id]) => id));
           const written: WritePastFailuresResult = await writePastFailures(patches, {
             write: (batch) => restamp(env, batch),
-            owed: new Set([...owed].filter(([, item]) => item.aclOnly).map(([id]) => id)),
+            owed: new Set(owed.keys()),
             owe: async (id) => {
-              if (owed.has(id)) return;
               const s = byId.get(id)!;
               const object = adapter.toObject(s.entry, s.acl_principals, ctx);
               const mime = adapter.mimeTypeOf ? adapter.mimeTypeOf(s.entry) : String(object.mimeType ?? '');
@@ -1685,6 +1706,7 @@ async function runAclRefresh<TEntry, TEnv extends FileIndexingEnv>(
           out.restamped += written.updated;
           out.missing += written.skippedMissing;
           landed = written.landed;
+          await restampOwedByIndexing(patches.filter((patch) => byIndexing.has(patch.objectID)));
         } else {
           const written = await restamp(env, patches);
           out.restamped += written.updated;

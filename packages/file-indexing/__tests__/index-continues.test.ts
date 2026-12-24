@@ -126,9 +126,9 @@ describe('indexing continues past a failing batch', () => {
   });
 
   it.each([
-    ['the re-read fails', async () => { throw new Error('403 no access'); }, 1],
-    ['the re-read finds nothing', async () => null, undefined],
-  ] as const)('two people share one row: %s, and the row stays', async (_, refetchEntry, importOwed) => {
+    { name: 'the re-read fails', throws: true, importOwed: 1 },
+    { name: 'the re-read finds nothing', throws: false, importOwed: undefined },
+  ])('two people share one row: $name, and the row stays', async ({ throws, importOwed }) => {
     const r = await rig('drive');
     const bob = { actor: BOB };
     await r.store.enable(bob, { connectedEmail: 'bob@corp.com' });
@@ -142,7 +142,10 @@ describe('indexing continues past a failing batch', () => {
     r.src.touch('f02', { name: 'other.txt' });
     expect((await run(r)).importOwed).toBe(1);
 
-    r.adapter.refetchEntry = refetchEntry;
+    r.adapter.refetchEntry = async () => {
+      if (throws) throw new Error('403 no access');
+      return null;
+    };
     bad.clear();
     expect((await run(r)).importOwed).toBe(importOwed);
     expect(r.fp.acl.get('gw:file:f01')).toEqual(before);

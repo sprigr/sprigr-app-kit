@@ -51,6 +51,8 @@ export async function writePastFailures<T extends { objectID: string }>(
 ): Promise<WritePastFailuresResult> {
   const out = { updated: 0, skippedMissing: 0, landed: deps.landed === true };
   const failing: Array<{ id: string; error: unknown }> = [];
+  /** Part of this batch landed, as opposed to an earlier one. */
+  let landedHere = false;
   /** Why the caller must hold, whatever landed. */
   let hold: { error: unknown } | undefined;
 
@@ -60,6 +62,7 @@ export async function writePastFailures<T extends { objectID: string }>(
     const next: T[][] = [];
     let first: unknown;
     for (const batch of level) {
+      if (out.landed && failing.length > MAX_SET_ASIDE_PER_BATCH) break;
       if (first !== undefined && deps.remainingMs() < MIN_SPLIT_MS) {
         hold = { error: first };
         break;
@@ -68,7 +71,7 @@ export async function writePastFailures<T extends { objectID: string }>(
         const r = await deps.write(batch);
         out.updated += r.updated;
         out.skippedMissing += r.skippedMissing;
-        if (r.skippedMissing < batch.length) out.landed = true;
+        if (r.skippedMissing < batch.length) out.landed = landedHere = true;
       } catch (err) {
         if (!isServerFailure(err)) throw err;
         first ??= err;
@@ -80,8 +83,9 @@ export async function writePastFailures<T extends { objectID: string }>(
         for (let i = 0; i < batch.length; i += size) next.push(batch.slice(i, i + size));
       }
     }
-    // Ten parts and not one landed: splitting on would only load the index.
-    const noneLanded = level.length > 1 && !out.landed;
+    // Ten parts and not one landed: splitting on would only load the index,
+    // whatever landed in an earlier batch.
+    const noneLanded = level.length > 1 && !landedHere;
     if (next.length > 0 && (noneLanded || deps.remainingMs() < MIN_SPLIT_MS)) hold ??= { error: first };
     level = next;
   }

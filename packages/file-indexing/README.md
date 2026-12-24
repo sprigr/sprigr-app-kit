@@ -261,11 +261,13 @@ Since 0.2.13, an import batch the index answers with a 5xx is split in ten until
 - Each later pass starts by trying up to `OWED_IMPORTS_PER_PASS` (10) owed records, starting none after `OWED_IMPORT_BUDGET_MS` (5 s). One that fails again stays owed, for as many passes as it takes. An import's text follows as a content fill. A record owed by a re-stamp is tried as an update first, which keeps the row's text, then as an import.
 - The owed record is kept current: a walk that sees the file again updates it, a deletion or a completed full walk that no longer sees the file drops it, and so do `purgeActor` and `enable`.
 - `outcome.importOwed` counts what is owed after the pass (`owed` on a refresh's outcome). It is not an error.
-- The cursor still holds (`import_failed`) when the batch was refused rather than failed (a 4xx), when more than `MAX_SET_ASIDE_PER_BATCH` (5) records of one batch fail in a pass (the ones already set aside stay owed, so the next pass gets further), when `MAX_IMPORTS_OWED` (200) records already wait, when less than `MIN_SPLIT_MS` (5 s) is left, and when nothing lands. The refresh holds its page in the same cases.
+- A record the search engine itself refuses is split out too: the platform reports that as a 502. Only a 4xx, the platform refusing the call, is not split.
+- The cursor still holds (`import_failed`) on a 4xx, when more than `MAX_SET_ASIDE_PER_BATCH` (5) records of one batch fail in a pass (splitting stops there; those five stay owed and are left out, so the next pass gets further), when `MAX_IMPORTS_OWED` (200) records already wait, when less than `MIN_SPLIT_MS` (5 s) is left, when nothing has landed, and when none of a batch's ten parts lands, whatever landed before it. The refresh holds its page in the same cases.
+- A record already owed never holds the refresh. One owed by indexing still gets its update tried, so a permission change can reach the row while the import fails; if that fails too, the owed record carries the new permissions.
 - After an `import_failed` pass with a deadline, the next pass starts no pages or text fetches in the second half of its time, so it can split the batch.
 - A store without the content-fill methods behaves as before: the cursor holds.
 
-A content-fill chunk is split the same way. A row that keeps failing spends one of its `MAX_CONTENT_FILL_ATTEMPTS`; the others land.
+A content-fill chunk is split the same way. A row that fails spends one of its `MAX_CONTENT_FILL_ATTEMPTS` and the others land. When no fill lands in the pass, for example because the failing row is the only one ready, no attempt is spent and it stays queued.
 
 An app with its own batched index write can use `writePastFailures(records, deps)` directly: pass `write`, the ids already `owed`, `owe` (store one, throw when it could not be stored) and `remainingMs`. Pass the returned `landed` to the next batch, and `probe` when a batch may hold only failing records.
 
