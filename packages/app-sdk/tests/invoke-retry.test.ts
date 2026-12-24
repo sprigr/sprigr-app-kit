@@ -59,6 +59,15 @@ describe('invokeWithBusyRetry (#156)', () => {
     expect(sleep.mock.calls).toEqual([[5_000]]);
   });
 
+  it('names the same provider install on every attempt', async () => {
+    const { env, invoke } = envFrom(busy(), 'done');
+    await invokeWithBusyRetry(env, 't', { q: 1 }, { sleep: async () => {}, provider_install_id: 'inst_b' });
+    expect(invoke.mock.calls).toEqual([
+      ['t', { q: 1 }, { provider_install_id: 'inst_b' }],
+      ['t', { q: 1 }, { provider_install_id: 'inst_b' }],
+    ]);
+  });
+
   it('recognises only the platform busy refusal', () => {
     expect(isPlatformBusyError(busy())).toBe(true);
     expect(isPlatformBusyError(failure(503, 'target_timeout'))).toBe(false);
