@@ -128,6 +128,7 @@ Validation gotchas that reject a publish (details: reference §2):
 - Set `runtime.tier: "ssr"` and `runtime.framework: "next"` for a Next.js app. `tier` defaults to `ssr`, but a missing `framework` builds the app as static, which fails at build time, not at publish.
 - `tools[].handler` paths are relative to the app dir.
 - A tool other apps may call via `env.SPRIGR.integrations.invoke` must ALSO be in `cross_tenant_tools[]`, or callers get `400 unknown_tool`.
+- An app that calls Shopify tools, through `env.SPRIGR.invoke` or `env.SPRIGR.integrations.invoke`, lists each one in `app_dependencies[]` with `"app": "shopify"`. See [reference/manifest.md](reference/manifest.md#integration_dependencies).
 
 ---
 
