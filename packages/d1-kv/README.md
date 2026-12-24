@@ -57,7 +57,7 @@ blank. The store never falls back to cleartext on its own.
 
 The construction is the one `apps/email-imap-pop` already uses: SHA-256 of the
 KEK gives a 256-bit AES-GCM key, and each value is sealed under a fresh 96-bit
-IV. Sealed values carry a `sprigr.enc.v1.` prefix, which is what lets a reader
+IV. Sealed values carry a `sprigr.enc.v<n>.` prefix, which is what lets a reader
 tell them from pre-existing cleartext rows with no migration and no backfill.
 
 `decrypt-only` exists for the rollback-safe first release of an app: once a
@@ -73,6 +73,32 @@ in an app with live installs only once every one of them holds the key
 (`marketplace.upgrade.auto_secrets_backfilled` in system logs, and no
 `required_secrets_missing` for it), or each one without it will throw at
 construction.
+
+### Two formats, and a second key to read with
+
+| format | written | read |
+| --- | --- | --- |
+| `sprigr.enc.v1.<iv>.<ciphertext>` | yes | yes |
+| `sprigr.enc.v2.<key id>.<iv>.<ciphertext>` | not yet | yes |
+
+A v2 value names the key it was sealed with. The key id is the first 8 bytes,
+in hex, of SHA-256 over `sprigr.enc.key-id:` followed by the key bytes. The
+header up to and including the id is the AES-GCM additional data, so an altered
+id fails to open. This version reads v2 and does not write it, so that every
+reader can ship before the first v2 value exists.
+
+`secondaryKek` is an optional second key for reading. A v2 value opens with
+whichever key it names; a v1 value names none, so it is tried with `kek` and
+then with `secondaryKek`. Writes always use `kek`:
+
+```ts
+encryption: { mode: 'encrypt', kek, secondaryKek }
+await decryptValue(kek, stored, 'acme_users.refresh_token', { secondaryKek });
+```
+
+Test a stored value with `isEncryptedValue`, not with `ENVELOPE_PREFIX`: it
+answers true for every version of the format. A version this package cannot
+read throws, and is never returned as if it were a token.
 
 ### Sealing rows nobody reads
 
