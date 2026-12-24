@@ -254,18 +254,20 @@ Show the backlog. `outcome.contentPending` (and `countPendingContentFills(store,
 
 ## Failing batches: indexing continues
 
-Since 0.2.13, an import batch the index answers with a 5xx is split in ten until the failing record stands alone. That record is stored as owed in the pending-extraction table (no migration), its row is taken out of the index, and the rest of the batch and the cursor go on.
+Since 0.2.13, an import batch the index answers with a 5xx is split in ten until the failing record stands alone. That record is stored as owed in the pending-extraction table (no migration), and the rest of the batch and the cursor go on. The scheduled re-stamp (`refreshAclPrincipals`) does the same with its updates.
 
-- Each later pass starts by importing up to `OWED_IMPORTS_PER_PASS` (10) owed records, starting none after `OWED_IMPORT_BUDGET_MS` (5 s). One that fails again stays owed, for as many passes as it takes. Its text follows as a content fill.
+- **Nothing is owed until another write has landed.** While none has, the failure may be the index's, so the pass holds. A refresh page that holds only failing files first tries an update of up to 3 files from the top of the listing.
+- **A failed write never removes a row.** The index keeps the version it had until the owed write lands, as it did while the pass held. The other files are up to date.
+- Each later pass starts by trying up to `OWED_IMPORTS_PER_PASS` (10) owed records, starting none after `OWED_IMPORT_BUDGET_MS` (5 s). One that fails again stays owed, for as many passes as it takes. An import's text follows as a content fill. A record owed by a re-stamp is tried as an update first, which keeps the row's text, then as an import.
 - The owed record is kept current: a walk that sees the file again updates it, a deletion or a completed full walk that no longer sees the file drops it, and so do `purgeActor` and `enable`.
-- `outcome.importOwed` counts what is owed after the pass. It is not an error.
-- The cursor still holds (`import_failed`) when the batch was refused rather than failed (a 4xx), when more than `MAX_SET_ASIDE_PER_BATCH` (5) records of one batch fail in a pass (the ones already set aside stay owed, so the next pass gets further), when `MAX_IMPORTS_OWED` (200) records already wait, when less than `MIN_SPLIT_MS` (5 s) is left, and when nothing lands and the row cannot be removed either (the index is down).
+- `outcome.importOwed` counts what is owed after the pass (`owed` on a refresh's outcome). It is not an error.
+- The cursor still holds (`import_failed`) when the batch was refused rather than failed (a 4xx), when more than `MAX_SET_ASIDE_PER_BATCH` (5) records of one batch fail in a pass (the ones already set aside stay owed, so the next pass gets further), when `MAX_IMPORTS_OWED` (200) records already wait, when less than `MIN_SPLIT_MS` (5 s) is left, and when nothing lands. The refresh holds its page in the same cases.
 - After an `import_failed` pass with a deadline, the next pass starts no pages or text fetches in the second half of its time, so it can split the batch.
-- A store without the content-fill methods, or a platform without `data.delete`, behaves as before: the cursor holds.
+- A store without the content-fill methods behaves as before: the cursor holds.
 
 A content-fill chunk is split the same way. A row that keeps failing spends one of its `MAX_CONTENT_FILL_ATTEMPTS`; the others land.
 
-An app with its own batched index write can use `writePastFailures(records, deps)` directly: pass `write`, the ids already `owed`, `owe` (store one, throw when it could not be stored), `remove` and `remainingMs`.
+An app with its own batched index write can use `writePastFailures(records, deps)` directly: pass `write`, the ids already `owed`, `owe` (store one, throw when it could not be stored) and `remainingMs`. Pass the returned `landed` to the next batch, and `probe` when a batch may hold only failing records.
 
 ## The store
 
@@ -316,7 +318,7 @@ It purges nothing, and says why in `purgeSkipped`, when the rows cannot be told 
 - **`outcome.error = 'permissions_unresolved: ...'`, `held: true`**: some files' permissions could not be read; the cursor waits at that page and retries. After `MAX_UNRESOLVED_HOLD_MS` (6 h, needs `heldSinceColumn`) the pass skips them and reports `permissions_unresolved_released`.
 - **`import_failed` / `delete_failed` / `reconcile_failed` / `walk_seen_record_failed`**: the cursor did not move; the next pass re-walks. `import_failed` no longer means one bad record: see "Failing batches" above for when it still holds.
 - **`import_owed_read_failed: ...`**: the owed records could not be read, so the pass did nothing; the next one tries again.
-- **`outcome.importOwed > 0`**: records set aside because the index keeps failing on them; later passes import them. Not an error.
+- **`outcome.importOwed > 0`**: records set aside because the index keeps failing on them; later passes write them, and the index keeps their old version meanwhile. Not an error.
 - **`<cursorResetDetail>`**: the provider rejected the cursor; it is reset and the next pass does a full walk.
 - **`busy: true`**: `adapter.runExclusive` found another invocation holding the scope; nothing ran.
 - **`purgeSkipped: 'shared_prefix'` / `'no_indexing_row'`**: see "Disconnect purge" above. Indexing is still switched off and the identity unlinked.
@@ -381,12 +383,12 @@ It purges nothing, and says why in `purgeSkipped`, when the rows cannot be told 
 
 1. **An app that queries the pending-extraction table itself** must leave out every token that starts with `CONTENT_FILL_TOKEN_PREFIX`, as `createD1FileIndexingStore` does: owed records carry `content-fill:owed#<walkKey>`.
 2. **Optional: show `outcome.importOwed`** next to `contentPending`.
-3. **An app with its own copy of the batch-splitting helper** can delete it and import `writePastFailures`; it takes the same arguments.
+3. **An app with its own handling of a failing batch in its `restamp` hook** should drop it: the refresh does it. `restamp` is now called once per split batch, and `outcome.owed` counts the files set aside.
 4. **New store method, optional: `countPendingByToken`.** `createD1FileIndexingStore` has it. It replaces the content-fill count at the start of a pass, so a caught-up pass still makes one count.
 
 ## API
 
-Failing batches: `writePastFailures`, `WritePastFailuresDeps`, `isServerFailure`, `MAX_SET_ASIDE_PER_BATCH`, `MIN_SPLIT_MS`, `MAX_IMPORTS_OWED`, `OWED_IMPORTS_PER_PASS`, `OWED_IMPORT_BUDGET_MS`.
+Failing batches: `writePastFailures`, `WritePastFailuresDeps`, `WritePastFailuresResult`, `isServerFailure`, `MAX_SET_ASIDE_PER_BATCH`, `MIN_SPLIT_MS`, `MAX_IMPORTS_OWED`, `OWED_IMPORTS_PER_PASS`, `OWED_IMPORT_BUDGET_MS`.
 
 Grammar: `PUBLIC_PRINCIPAL`, `ACL_PRINCIPALS_ATTR`, `userPrincipal`, `groupPrincipal`, `orgPrincipal`, `isValidPrincipal`, `normalizePrincipal`, `stampedPrincipalsValid`.
 

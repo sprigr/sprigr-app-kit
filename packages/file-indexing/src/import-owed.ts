@@ -1,17 +1,20 @@
 /**
- * Owed imports: records an indexing pass set aside because the index kept
- * failing on them (write-past-failures.ts). They wait in the app's existing
- * pending-extraction table (no migration) and are imported whole, one at a
- * time, at the start of later passes, however many that takes.
+ * Owed writes: records an indexing pass or a scheduled re-stamp set aside
+ * because the index kept failing on them (write-past-failures.ts). They wait
+ * in the app's existing pending-extraction table (no migration) and are tried
+ * one at a time at the start of later passes, however many that takes. The row
+ * the index already holds stays as it is meanwhile.
  */
 
+import { partialUpdateData } from '@sprigr/apps-app-sdk';
 import { contentKindFor } from './content';
 import { CONTENT_FILL_TOKEN_PREFIX, contentFillToken, recordContentFills, storeSupportsContentFills } from './content-fill';
 import { importFileObjects, partitionValidObjects } from './import';
+import { syncPendingRecordPrincipals } from './pending';
 import { stampEntries } from './stamp';
 import { budgetBelow } from './tick-budget';
 import type { FileIndexingContext, FileIndexingEnv, FileIndexingStore, FileSourceAdapter, IndexedFileObject } from './types';
-import { MIN_SPLIT_MS } from './write-past-failures';
+import { MIN_SPLIT_MS, isServerFailure } from './write-past-failures';
 
 /** Most records one scope may have waiting. Past it the pass holds. */
 export const MAX_IMPORTS_OWED = 200;
@@ -34,15 +37,18 @@ export interface OwedImport {
   rowId: string;
   record: IndexedFileObject;
   mime: string;
+  /** Owed by a re-stamp: tried as an update first, which keeps the text the
+   *  row has. */
+  aclOnly: boolean;
 }
 
 /** A scope's owed records, by objectID. */
 export type OwedImports = Map<string, OwedImport>;
 
-/** Setting a record aside needs somewhere to keep it and a way to take its
- *  row out. Without both, a failing batch holds the cursor as it did. */
+/** Setting a record aside needs somewhere to keep it. Without it, a failing
+ *  batch holds as it did. */
 export function canOweImports(store: FileIndexingStore, ctx: FileIndexingContext<any>): boolean {
-  return storeSupportsContentFills(store) && !!ctx.walkKey && !!ctx.env.SPRIGR?.data?.delete;
+  return storeSupportsContentFills(store) && !!ctx.walkKey;
 }
 
 /** Waiting fills and owed imports of one scope, in one read when the store
@@ -58,8 +64,8 @@ export async function loadOwedImports(store: FileIndexingStore, walkKey: string)
   const out: OwedImports = new Map();
   if (!storeSupportsContentFills(store) || !walkKey) return out;
   for (const row of await store.listPendingContentFills!(importOwedToken(walkKey), MAX_IMPORTS_OWED)) {
-    const record = JSON.parse(row.record_json) as IndexedFileObject;
-    out.set(record.objectID, { rowId: row.object_id, record, mime: row.format });
+    const { _aclOnly, ...record } = JSON.parse(row.record_json) as IndexedFileObject & { _aclOnly?: boolean };
+    out.set(record.objectID, { rowId: row.object_id, record, mime: row.format, aclOnly: _aclOnly === true });
   }
   return out;
 }
@@ -72,12 +78,13 @@ export async function oweImport(
   owed: OwedImports,
   object: IndexedFileObject,
   mime: string,
+  aclOnly = false,
 ): Promise<void> {
   const known = owed.get(object.objectID);
   if (!known && owed.size >= MAX_IMPORTS_OWED) throw new Error(`import_owed_full: ${owed.size} records already wait`);
-  const item: OwedImport = { rowId: owedRowId(walkKey, object.objectID), record: { ...object, content: '' }, mime };
-  const recordJson = JSON.stringify(item.record);
-  if (known && known.mime === mime && JSON.stringify(known.record) === recordJson) return;
+  const item: OwedImport = { rowId: owedRowId(walkKey, object.objectID), record: { ...object, content: '' }, mime, aclOnly };
+  const recordJson = JSON.stringify({ ...item.record, ...(aclOnly ? { _aclOnly: true } : {}) });
+  if (known && known.mime === mime && known.aclOnly === aclOnly && JSON.stringify(known.record) === JSON.stringify(item.record)) return;
   await store.upsertPendingExtraction({ objectId: item.rowId, jobToken: importOwedToken(walkKey), recordJson, format: mime });
   owed.set(object.objectID, item);
 }
@@ -91,7 +98,7 @@ export async function syncOwedPrincipals(
 ): Promise<void> {
   for (const p of patches) {
     const item = owed.get(p.objectID);
-    if (item) await oweImport(store, walkKey, owed, { ...item.record, acl_principals: p.acl_principals }, item.mime);
+    if (item) await oweImport(store, walkKey, owed, { ...item.record, acl_principals: p.acl_principals }, item.mime, item.aclOnly);
   }
 }
 
@@ -101,6 +108,19 @@ export async function forgetOwedImports(store: FileIndexingStore, owed: OwedImpo
   if (gone.length === 0) return;
   await store.deletePendingExtractions(gone.map((id) => owed.get(id)!.rowId));
   for (const id of gone) owed.delete(id);
+}
+
+/** Write the permissions alone. False when the index failed on it again. */
+async function updatePrincipals(store: FileIndexingStore, env: FileIndexingEnv, object: IndexedFileObject): Promise<boolean> {
+  const patches = [{ objectID: object.objectID, acl_principals: object.acl_principals }];
+  try {
+    await partialUpdateData(env as Parameters<typeof partialUpdateData>[0], patches, { withAcl: true });
+  } catch (err) {
+    if (isServerFailure(err)) return false;
+    throw err;
+  }
+  await syncPendingRecordPrincipals(store, patches);
+  return true;
 }
 
 /**
@@ -116,31 +136,30 @@ export async function importOwed<TEntry, TEnv extends FileIndexingEnv>(
   label: string,
 ): Promise<number> {
   const startedAt = ctx.now();
-  const removeRow = async (id: string): Promise<void> => {
-    await ctx.env.SPRIGR?.data?.delete?.([id], { withAcl: true });
-  };
   let tried = 0;
   for (const [id, item] of [...owed].slice(0, OWED_IMPORTS_PER_PASS)) {
     if (budgetBelow(MIN_SPLIT_MS, ctx.deadline, ctx.now) || ctx.now() - startedAt >= OWED_IMPORT_BUDGET_MS) break;
     tried++;
-    let landed = false;
     try {
       const current = await currentRecord(adapter, ctx, item);
-      if (current) {
+      // With no record now, a permission-only row is the walk's to remove.
+      const settled = item.aclOnly && (!current || (await updatePrincipals(store, ctx.env, current.object)));
+      if (settled) {
+        // Nothing more to write.
+      } else if (current) {
         await importFileObjects(ctx.env, [current.object], { label });
-        landed = true;
         if (contentKindFor(adapter, ctx, current.object, current.mime)) {
           const fill = await recordContentFills(store, ctx, [current], { label });
           if (fill.error) throw new Error(`its text could not be queued: ${fill.error}`);
         }
       } else if (adapter.objectIdsActorScoped) {
-        // An install-wide row may be another actor's; the reconcile owns it.
-        await removeRow(id);
+        // Its file is gone, or nobody may see it. An install-wide row may be
+        // another actor's; the reconcile owns it.
+        await ctx.env.SPRIGR?.data?.delete?.([id], { withAcl: true });
       }
       await forgetOwedImports(store, owed, [id]);
     } catch (err) {
       console.warn(`${label} owed import of ${id} failed, it stays owed: ${err instanceof Error ? err.message : String(err)}`);
-      if (!landed) await removeRow(id).catch(() => {});
       await store.bumpPendingExtraction(item.rowId).catch(() => {});
     }
   }

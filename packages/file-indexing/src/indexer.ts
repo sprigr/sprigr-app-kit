@@ -52,7 +52,7 @@ import {
   storeSupportsPurgeQueue,
 } from './purge-pending';
 import { EMIT_BUDGET_MS, budgetBelow, deadlinePassed, remainingBudgetMs } from './tick-budget';
-import { writePastFailures } from './write-past-failures';
+import { isServerFailure, writePastFailures, type WritePastFailuresResult } from './write-past-failures';
 import type {
   ChangePage,
   ExtraScopesResult,
@@ -177,8 +177,8 @@ export interface FileIndexingOutcome {
    *  (describeContentPending) instead of a bare "ok" while it is above 0. */
   contentPending?: number;
   /** 0.2.13: records of this scope set aside because the index keeps failing
-   *  on them. They are out of the index until a later pass imports them.
-   *  Absent when there are none. */
+   *  on them. The index keeps the version it had, if any, until a later pass
+   *  writes them. Absent when there are none. */
   importOwed?: number;
   error?: string;
 }
@@ -633,16 +633,18 @@ async function indexScope<TEntry, TEnv extends FileIndexingEnv>(
         const latest = [...new Map(objects.map((o) => [o.objectID, o])).values()];
         const byId = new Map(latest.map((o) => [o.objectID, o]));
         const alreadyOwed = new Set(owed.keys());
+        let landed = false;
         for (let i = 0; i < latest.length; i += MAX_OBJECTS_PER_IMPORT) {
-          const r = await writePastFailures(latest.slice(i, i + MAX_OBJECTS_PER_IMPORT), {
+          const r: WritePastFailuresResult = await writePastFailures(latest.slice(i, i + MAX_OBJECTS_PER_IMPORT), {
             write: async (batch) => ({ updated: await importFileObjects(env, batch, { label }), skippedMissing: 0 }),
             owed: alreadyOwed,
             owe: (id) => oweImport(store, walkKey, owed, byId.get(id)!, mimeByObjectId.get(id) ?? ''),
-            remove: async (id) => void (await env.SPRIGR!.data!.delete!([id], { withAcl: true })),
+            landed,
             remainingMs: () => remainingBudgetMs(deadline, now),
             label,
           });
           indexed += r.updated;
+          landed = r.landed;
         }
       } else {
         indexed = await importFileObjects(env, objects, { label });
@@ -1484,6 +1486,8 @@ export const ACL_REFRESH_INTERVAL_MS = 24 * 60 * 60 * 1000;
 export const ACL_REFRESH_MAX_PAGES_PER_TICK = 4;
 /** Start a re-stamp page only with at least this much of the tick left. */
 export const ACL_REFRESH_PAGE_HEADROOM_MS = 10_000;
+/** Files tried to see whether any update lands. */
+const ACL_PROBE_FILES = 3;
 
 export interface AclRefreshOutcome {
   pages: number;
@@ -1494,6 +1498,9 @@ export interface AclRefreshOutcome {
   /** Items left as stamped: permissions unreadable, or no valid principal. */
   skipped: number;
   completed: boolean;
+  /** 0.2.13: files whose update keeps failing, set aside and tried again by
+   *  later indexing passes. Absent when none. */
+  owed?: number;
   busy?: boolean;
   error?: string;
 }
@@ -1528,6 +1535,10 @@ const defaultRestamp: RestampFn = async (env, patches) => {
  * `withAcl`: rows that exist get the new list, nothing is created, and the
  * extracted content is left alone (a whole-row re-import would wipe it).
  * Fail closed: an item whose permissions cannot be read keeps its stamp.
+ *
+ * A file whose update keeps failing with a 5xx is set aside and the pass goes
+ * on (write-past-failures.ts), once an update of another file has landed. It
+ * keeps its stamp until a later indexing pass updates it.
  *
  * Returns null when the adapter or store does not support it, or the pass is
  * not due. Never throws for a provider or write failure: the outcome carries
@@ -1590,8 +1601,51 @@ async function runAclRefresh<TEntry, TEnv extends FileIndexingEnv>(
   let reset = false;
   const out: AclRefreshOutcome = { pages: 0, restamped: 0, missing: 0, skipped: 0, completed: false };
   const owner = ownerPrincipalOf(adapter, ctx);
-  let owed: OwedImports | undefined;
+  const mayOwe = canOweImports(store, ctx);
+  let owed: OwedImports = new Map();
+  let landed = false;
+
+  type Stamp = { objectID: string; acl_principals: string[]; entry: TEntry };
+  const stampsOf = async (entries: TEntry[]): Promise<Stamp[]> => {
+    if (entries.length === 0) return [];
+    const resolved = await adapter.resolvePrincipals(entries, ctx);
+    const stamps: Stamp[] = [];
+    for (const entry of entries) {
+      const id = adapter.objectIdOf(entry, ctx);
+      const r = resolved.get(id);
+      if (r === undefined || r === 'unresolved' || r === 'denied') continue;
+      const principals = owner && !r.includes(owner) ? [...r, owner] : r;
+      if (stampedPrincipalsValid(principals)) stamps.push({ objectID: id, acl_principals: principals, entry });
+    }
+    return stamps;
+  };
+  const patchOf = (s: Stamp) => ({ objectID: s.objectID, acl_principals: s.acl_principals });
+  // A waiting extraction or content fill imports its stored record whole:
+  // give it the principals just written, or its text would land under the
+  // old ones (0.1.2). An owed record too.
+  const syncWaiting = async (patches: Array<{ objectID: string; acl_principals: string[] }>): Promise<void> => {
+    await syncPendingRecordPrincipals(store, patches);
+    await syncOwedPrincipals(store, ctx.walkKey, owed, patches);
+  };
+  /** Whether an update of a file from the top of the listing lands: the
+   *  evidence a page needs when all it holds is failing files. */
+  const probe = async (failing: ReadonlySet<string>): Promise<boolean> => {
+    const top = await adapter.aclRefreshPage!(null, ctx);
+    const others = (top.entries ?? []).filter((e) => !failing.has(adapter.objectIdOf(e, ctx)));
+    for (const s of await stampsOf(others.slice(0, ACL_PROBE_FILES))) {
+      try {
+        const written = await restamp(env, [patchOf(s)]);
+        await syncWaiting([patchOf(s)]);
+        if (written.skippedMissing === 0) return true;
+      } catch (err) {
+        if (!isServerFailure(err)) throw err;
+      }
+    }
+    return false;
+  };
+
   try {
+    if (mayOwe) owed = await loadOwedImports(store, ctx.walkKey);
     for (let p = 0; p < (opts.maxPages ?? ACL_REFRESH_MAX_PAGES_PER_TICK); p++) {
       if (opts.deadline && opts.deadline.at - now() <= headroom) break;
       const page = await adapter.aclRefreshPage!(link, ctx);
@@ -1603,36 +1657,40 @@ async function runAclRefresh<TEntry, TEnv extends FileIndexingEnv>(
         break;
       }
       out.pages++;
-      if (page.entries.length > 0) {
-        const resolved = await adapter.resolvePrincipals(page.entries, ctx);
-        const patches: Array<{ objectID: string; acl_principals: string[] }> = [];
-        for (const entry of page.entries) {
-          const id = adapter.objectIdOf(entry, ctx);
-          const r = resolved.get(id);
-          if (r === undefined || r === 'unresolved' || r === 'denied') {
-            out.skipped++;
-            continue;
-          }
-          const principals = owner && !r.includes(owner) ? [...r, owner] : r;
-          if (!stampedPrincipalsValid(principals)) {
-            out.skipped++;
-            continue;
-          }
-          patches.push({ objectID: id, acl_principals: principals });
-        }
-        for (let i = 0; i < patches.length; i += MAX_OBJECTS_PER_IMPORT) {
-          const chunk = patches.slice(i, i + MAX_OBJECTS_PER_IMPORT);
-          const written = await restamp(env, chunk);
+      const stamps = await stampsOf(page.entries);
+      out.skipped += page.entries.length - stamps.length;
+      const from = link;
+      for (let i = 0; i < stamps.length; i += MAX_OBJECTS_PER_IMPORT) {
+        const chunk = stamps.slice(i, i + MAX_OBJECTS_PER_IMPORT);
+        const patches = chunk.map(patchOf);
+        // A failure stops the pass here, so this page is re-stamped (and
+        // re-synced) next time.
+        if (mayOwe) {
+          const byId = new Map(chunk.map((s) => [s.objectID, s]));
+          const written: WritePastFailuresResult = await writePastFailures(patches, {
+            write: (batch) => restamp(env, batch),
+            owed: new Set([...owed].filter(([, item]) => item.aclOnly).map(([id]) => id)),
+            owe: async (id) => {
+              if (owed.has(id)) return;
+              const s = byId.get(id)!;
+              const object = adapter.toObject(s.entry, s.acl_principals, ctx);
+              const mime = adapter.mimeTypeOf ? adapter.mimeTypeOf(s.entry) : String(object.mimeType ?? '');
+              await oweImport(store, ctx.walkKey, owed, object, mime, true);
+            },
+            landed,
+            ...(from !== null ? { probe: () => probe(new Set(byId.keys())) } : {}),
+            remainingMs: () => remainingBudgetMs(opts.deadline, now),
+            label,
+          });
           out.restamped += written.updated;
           out.missing += written.skippedMissing;
-          // A waiting extraction or content fill imports its stored record
-          // whole: give it the principals just written, or its text would
-          // land under the old ones (0.1.2). A failure stops the pass here,
-          // so this page is re-stamped (and re-synced) next time.
-          await syncPendingRecordPrincipals(store, chunk);
-          owed ??= await loadOwedImports(store, ctx.walkKey);
-          await syncOwedPrincipals(store, ctx.walkKey, owed, chunk);
+          landed = written.landed;
+        } else {
+          const written = await restamp(env, patches);
+          out.restamped += written.updated;
+          out.missing += written.skippedMissing;
         }
+        await syncWaiting(patches);
       }
       if (!page.hasMore || !page.cursor) {
         link = null;
@@ -1645,6 +1703,7 @@ async function runAclRefresh<TEntry, TEnv extends FileIndexingEnv>(
   } catch (err) {
     if (!isDeadlineError(adapter, err)) out.error = errMsg(err);
   }
+  if (owed.size > 0) out.owed = owed.size;
   if (link !== startLink || out.completed || reset) {
     try {
       await store.setAclRefresh(scope, link, completedAt);

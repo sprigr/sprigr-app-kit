@@ -532,6 +532,7 @@ export async function drainContentFills<TEntry>(
           return { updated, skippedMissing: 0 };
         },
         owed: new Set(),
+        landed: out.filled > 0,
         owe: async (id, error) => void failing.set(id, error),
         remainingMs: () => remainingBudgetMs(opts.deadline, now),
         label,
@@ -543,14 +544,10 @@ export async function drainContentFills<TEntry>(
       if (landed.length > 0) await store.deletePendingExtractions(landed);
       out.filled += landed.length;
       settled = landed.length;
-      if (out.filled > 0) {
-        for (const { row } of chunk) {
-          if (!failing.has(row.object_id)) continue;
-          await retry(row, `the index write failed: ${failing.get(row.object_id)}`);
-          settled++;
-        }
-      } else if (failing.size > 0) {
-        failure ??= new Error([...failing.values()][0]);
+      for (const { row } of chunk) {
+        if (!failing.has(row.object_id)) continue;
+        await retry(row, `the index write failed: ${failing.get(row.object_id)}`);
+        settled++;
       }
     } catch (err) {
       failure ??= err;

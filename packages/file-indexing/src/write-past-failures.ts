@@ -1,11 +1,10 @@
 /**
  * One batch of index writes, carried past a record the index keeps refusing.
  *
- * A batch answered with a 5xx is split in ten until the failing record stands
- * alone. That record is recorded as owed, then taken out of the index until
- * its owed write lands, and the rest of the batch goes on. When nothing lands
- * and the removal fails too, the index is down: the error is thrown and the
- * caller holds.
+ * A batch answered with a 5xx is split in ten until the failing records stand
+ * alone. They are recorded as owed, only once another write has landed: until
+ * then nothing says the failure is theirs and not the index's, so the error is
+ * thrown and the caller holds. No row is ever taken out of the index here.
  */
 
 export interface WritePastFailuresDeps<T extends { objectID: string }> {
@@ -14,11 +13,20 @@ export interface WritePastFailuresDeps<T extends { objectID: string }> {
   owed: ReadonlySet<string>;
   /** Record one record as owed. Must throw when it could not. */
   owe(objectID: string, error: string): Promise<void>;
-  /** Take one row out of the index. Without it the row stays, and the caller
-   *  tells an index that is down from the counts (nothing written). */
-  remove?(objectID: string): Promise<void>;
+  /** A write to the same index already landed in this run. */
+  landed?: boolean;
+  /** Asked once, when only failing records are left and nothing has landed:
+   *  write a record known to be good and say whether it landed. */
+  probe?(): Promise<boolean>;
   remainingMs(): number;
   label: string;
+}
+
+export interface WritePastFailuresResult {
+  updated: number;
+  skippedMissing: number;
+  /** A write landed, in this call or before it: pass it to the next one. */
+  landed: boolean;
 }
 
 /** Records one batch may set aside; past that the failure is not one record's. */
@@ -40,49 +48,54 @@ export function isServerFailure(err: unknown): boolean {
 export async function writePastFailures<T extends { objectID: string }>(
   records: T[],
   deps: WritePastFailuresDeps<T>,
-): Promise<{ updated: number; skippedMissing: number }> {
-  const out = { updated: 0, skippedMissing: 0 };
-  let landed = false;
-  let setAside = 0;
-
-  const send = async (batch: T[]): Promise<void> => {
-    let failure: unknown;
-    try {
-      const r = await deps.write(batch);
-      out.updated += r.updated;
-      out.skippedMissing += r.skippedMissing;
-      landed = true;
-      return;
-    } catch (err) {
-      if (!isServerFailure(err)) throw err;
-      failure = err;
-    }
-    if (batch.length > 1) {
-      if (deps.remainingMs() < MIN_SPLIT_MS) throw failure;
-      const size = Math.ceil(batch.length / SPLIT_INTO);
-      for (let i = 0; i < batch.length; i += size) await send(batch.slice(i, i + size));
-      return;
-    }
-    if (setAside >= MAX_SET_ASIDE_PER_BATCH) throw failure;
-    setAside++;
-    const id = batch[0]!.objectID;
-    await deps.owe(id, messageOf(failure));
-    let removed = false;
-    if (deps.remove) {
-      try {
-        await deps.remove(id);
-        removed = true;
-      } catch (err) {
-        if (!landed) throw failure;
-        console.warn(`${deps.label} ${id} could not be taken out of the index either: ${messageOf(err)}`);
-      }
-    }
-    console.warn(
-      `${deps.label} continues past ${id}: its write keeps failing (${messageOf(failure)}); ${removed ? 'out of the index and ' : ''}tried again later`,
-    );
-  };
+): Promise<WritePastFailuresResult> {
+  const out = { updated: 0, skippedMissing: 0, landed: deps.landed === true };
+  const failing: Array<{ id: string; error: unknown }> = [];
+  /** Why the caller must hold, whatever landed. */
+  let hold: { error: unknown } | undefined;
 
   const due = records.filter((p) => !deps.owed.has(p.objectID));
-  if (due.length > 0) await send(due);
+  let level: T[][] = due.length > 0 ? [due] : [];
+  while (level.length > 0 && !hold) {
+    const next: T[][] = [];
+    let first: unknown;
+    for (const batch of level) {
+      if (first !== undefined && deps.remainingMs() < MIN_SPLIT_MS) {
+        hold = { error: first };
+        break;
+      }
+      try {
+        const r = await deps.write(batch);
+        out.updated += r.updated;
+        out.skippedMissing += r.skippedMissing;
+        if (r.skippedMissing < batch.length) out.landed = true;
+      } catch (err) {
+        if (!isServerFailure(err)) throw err;
+        first ??= err;
+        if (batch.length === 1) {
+          failing.push({ id: batch[0]!.objectID, error: err });
+          continue;
+        }
+        const size = Math.ceil(batch.length / SPLIT_INTO);
+        for (let i = 0; i < batch.length; i += size) next.push(batch.slice(i, i + size));
+      }
+    }
+    // Ten parts and not one landed: splitting on would only load the index.
+    const noneLanded = level.length > 1 && !out.landed;
+    if (next.length > 0 && (noneLanded || deps.remainingMs() < MIN_SPLIT_MS)) hold ??= { error: first };
+    level = next;
+  }
+
+  if (failing.length > 0 && !out.landed) {
+    const askProbe = !hold && failing.length <= MAX_SET_ASIDE_PER_BATCH && deps.probe !== undefined;
+    if (!askProbe || !(await deps.probe!())) throw failing[0]!.error;
+    out.landed = true;
+  }
+  for (const { id, error } of failing.slice(0, MAX_SET_ASIDE_PER_BATCH)) {
+    await deps.owe(id, messageOf(error));
+    console.warn(`${deps.label} continues past ${id}: its write keeps failing (${messageOf(error)}); it is tried again later`);
+  }
+  if (hold) throw hold.error;
+  if (failing.length > MAX_SET_ASIDE_PER_BATCH) throw failing[MAX_SET_ASIDE_PER_BATCH]!.error;
   return out;
 }
