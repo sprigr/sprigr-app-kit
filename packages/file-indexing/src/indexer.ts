@@ -32,6 +32,17 @@ import { stampedPrincipalsValid } from './doc-acl';
 import { ownerPrincipalOf, stampEntries } from './stamp';
 import { emitFileEvents, fileEventNames, type FileEvent } from './events';
 import { importFileObjects, MAX_OBJECTS_PER_IMPORT } from './import';
+import {
+  canOweImports,
+  countWaiting,
+  forgetOwedImports,
+  importOwed,
+  importOwedToken,
+  loadOwedImports,
+  oweImport,
+  syncOwedPrincipals,
+  type OwedImports,
+} from './import-owed';
 import { forgetPendingExtractions, refreshPendingExtractions, syncPendingRecordPrincipals } from './pending';
 import {
   MAX_PURGES_PER_DRAIN,
@@ -41,6 +52,7 @@ import {
   storeSupportsPurgeQueue,
 } from './purge-pending';
 import { EMIT_BUDGET_MS, budgetBelow, deadlinePassed, remainingBudgetMs } from './tick-budget';
+import { writePastFailures } from './write-past-failures';
 import type {
   ChangePage,
   ExtraScopesResult,
@@ -164,6 +176,10 @@ export interface FileIndexingOutcome {
    *  text, after this pass. Absent when the store cannot count them. Show it
    *  (describeContentPending) instead of a bare "ok" while it is above 0. */
   contentPending?: number;
+  /** 0.2.13: records of this scope set aside because the index keeps failing
+   *  on them. They are out of the index until a later pass imports them.
+   *  Absent when there are none. */
+  importOwed?: number;
   error?: string;
 }
 
@@ -349,6 +365,31 @@ async function indexScope<TEntry, TEnv extends FileIndexingEnv>(
     await store.setFullWalkActive(scope, true);
   }
 
+  // ── owed imports first, so a pass that fails later still tries them ──
+  const mayOwe = canOweImports(store, ctx);
+  let owed: OwedImports = new Map();
+  let fillsWaiting: number | undefined;
+  if (mayOwe) {
+    try {
+      const waiting = await countWaiting(store, walkKey);
+      fillsWaiting = waiting.fills;
+      if (waiting.owed > 0) {
+        owed = await loadOwedImports(store, walkKey);
+        // A re-import may queue a content fill: count again.
+        if ((await importOwed(adapter, store, ctx, owed, label)) > 0) fillsWaiting = undefined;
+      }
+    } catch (err) {
+      const detail = `import_owed_read_failed: ${errMsg(err)}`;
+      await store.recordError(scope, detail);
+      return { ...emptyOutcome(), error: detail };
+    }
+  }
+  // After a failed import, half of what is left is kept for splitting the
+  // batch: a walk that spends its whole deadline would never get to it.
+  const importFailedLast = mayOwe && row.last_status === 'error' && row.last_error?.startsWith('import_failed') === true;
+  const startBy: Deadline | undefined =
+    deadline && importFailedLast ? { at: deadline.at - Math.max(0, Math.floor((deadline.at - now()) / 2)) } : deadline;
+
   const maxPages = budget.maxPages ?? MAX_WALK_PAGES;
   const maxHold = budget.maxUnresolvedHoldMs ?? MAX_UNRESOLVED_HOLD_MS;
   const heldSince = row.unresolved_held_since ?? null;
@@ -376,7 +417,7 @@ async function indexScope<TEntry, TEnv extends FileIndexingEnv>(
     }
     let listedThisTick = 0;
     for (let p = 0; p < maxPages; p++) {
-      if (deadlinePassed(deadline, now)) {
+      if (deadlinePassed(startBy, now)) {
         cut = true;
         break;
       }
@@ -478,7 +519,7 @@ async function indexScope<TEntry, TEnv extends FileIndexingEnv>(
   // A backlog keeps its share of the pass (sprigr-apps#2725): the walk stops
   // STARTING fetches early, and what it leaves joins the queue the drain
   // works on concurrently.
-  const walkFills = await walkContentDeadline(store, ctx, deadline, budget, now, label);
+  const walkFills = await walkContentDeadline(store, ctx, startBy, budget, now, label, fillsWaiting);
   const enrichDeadline = walkFills.deadline;
   const enriched = await enrichObjectsWithContent(adapter, store, ctx, objects, {
     mimeByObjectId,
@@ -506,7 +547,7 @@ async function indexScope<TEntry, TEnv extends FileIndexingEnv>(
     if (plan) {
       const result: ExtraScopesResult = { walked: [], deferredFrom: null, deferred: 0, errors: [] };
       for (const [i, sc] of plan.scopes.entries()) {
-        if (deadlinePassed(deadline, now)) {
+        if (deadlinePassed(startBy, now)) {
           result.deferred = plan.scopes.length - i;
           result.deferredFrom = sc.id;
           break;
@@ -561,6 +602,7 @@ async function indexScope<TEntry, TEnv extends FileIndexingEnv>(
     extraScopesWalked,
     ...(extraScopesDeferred > 0 ? { extraScopesDeferred } : {}),
     ...(Object.keys(extra).length > 0 ? { extra } : {}),
+    ...(owed.size > 0 ? { importOwed: owed.size } : {}),
   });
 
   // ── a content gap nothing would come back for keeps the cursor (sprigr-apps#2702) ──
@@ -576,13 +618,35 @@ async function indexScope<TEntry, TEnv extends FileIndexingEnv>(
     try {
       // The drain must attach its text to THIS metadata (sprigr-apps#2291).
       await refreshPendingExtractions(store, objects);
+      // An owed record is imported from its own row: give it this version.
+      for (const o of objects) {
+        if (owed.has(o.objectID)) await oweImport(store, walkKey, owed, o, mimeByObjectId.get(o.objectID) ?? '');
+      }
     } catch (err) {
       const detail = `pending_extraction_refresh_failed: ${errMsg(err)}`;
       await store.recordError(scope, detail);
       return { ...base(), error: detail };
     }
     try {
-      indexed = await importFileObjects(env, objects, { label });
+      if (mayOwe) {
+        // Later occurrences win: an owed record must be the newest version.
+        const latest = [...new Map(objects.map((o) => [o.objectID, o])).values()];
+        const byId = new Map(latest.map((o) => [o.objectID, o]));
+        const alreadyOwed = new Set(owed.keys());
+        for (let i = 0; i < latest.length; i += MAX_OBJECTS_PER_IMPORT) {
+          const r = await writePastFailures(latest.slice(i, i + MAX_OBJECTS_PER_IMPORT), {
+            write: async (batch) => ({ updated: await importFileObjects(env, batch, { label }), skippedMissing: 0 }),
+            owed: alreadyOwed,
+            owe: (id) => oweImport(store, walkKey, owed, byId.get(id)!, mimeByObjectId.get(id) ?? ''),
+            remove: async (id) => void (await env.SPRIGR!.data!.delete!([id], { withAcl: true })),
+            remainingMs: () => remainingBudgetMs(deadline, now),
+            label,
+          });
+          indexed += r.updated;
+        }
+      } else {
+        indexed = await importFileObjects(env, objects, { label });
+      }
     } catch (err) {
       const detail = `import_failed: ${errMsg(err)}`;
       await store.recordError(scope, detail);
@@ -611,6 +675,7 @@ async function indexScope<TEntry, TEnv extends FileIndexingEnv>(
         await data.delete(ids.slice(i, i + MAX_OBJECTS_PER_IMPORT), { withAcl: true });
       }
       await forgetPendingExtractions(store, ids);
+      await forgetOwedImports(store, owed, ids);
     } catch (err) {
       const detail = `delete_failed: ${errMsg(err)}`;
       await store.recordError(scope, detail);
@@ -638,7 +703,7 @@ async function indexScope<TEntry, TEnv extends FileIndexingEnv>(
         // not enough to wipe an account on an empty seen set: the reconcile
         // also needs a second such walk, each confirmed by the adapter's
         // confirmEmpty when it has one.
-        const rec = await reconcileWalkDetailed(adapter, store, ctx, { completedWalk: nextCursor !== null });
+        const rec = await reconcileWalkDetailed(adapter, store, ctx, { completedWalk: nextCursor !== null, owed });
         reconciled = rec.removed;
         emptyWalkFollowUp = rec.followUpWalk;
       } catch (err) {
@@ -805,14 +870,17 @@ async function walkContentDeadline(
   budget: IndexActorFilesBudget,
   now: () => number,
   label: string,
+  /** The count, when the pass already read it. */
+  known?: number,
 ): Promise<{ deadline: Deadline | undefined; waiting?: number }> {
   const sliceMs = budget.contentFillBudgetMs ?? CONTENT_FILL_BUDGET_MS;
-  if (!deadline || sliceMs <= 0 || !ctx.walkKey || !store.countPendingContentFills) return { deadline };
+  const seen = known === undefined ? {} : { waiting: known };
+  if (!deadline || sliceMs <= 0 || !ctx.walkKey || !store.countPendingContentFills) return { deadline, ...seen };
   const left = deadline.at - now();
-  if (left <= 0) return { deadline };
+  if (left <= 0) return { deadline, ...seen };
   let waiting: number;
   try {
-    waiting = await store.countPendingContentFills(contentFillToken(ctx.walkKey));
+    waiting = known ?? (await store.countPendingContentFills(contentFillToken(ctx.walkKey)));
   } catch (err) {
     console.warn(`${label} content-fill count failed for ${ctx.walkKey}; the walk keeps the whole deadline:`, errMsg(err));
     return { deadline };
@@ -981,10 +1049,18 @@ async function reconcileWalkDetailed<TEntry, TEnv extends FileIndexingEnv>(
   adapter: FileSourceAdapter<TEntry, TEnv>,
   store: FileIndexingStore,
   ctx: FileIndexingContext<TEnv>,
-  opts: { completedWalk?: boolean },
+  opts: { completedWalk?: boolean; owed?: OwedImports },
 ): Promise<ReconcileResult> {
   const label = adapter.logLabel ?? DEFAULT_LABEL;
   const data = ctx.env.SPRIGR?.data;
+  const owed: OwedImports = opts.owed ?? new Map();
+  /** Owed records are this scope's own, so what the walk did not see is gone. */
+  const forgetOwed = (under: string[], seen: ReadonlySet<string>) =>
+    forgetOwedImports(
+      store,
+      owed,
+      [...owed.keys()].filter((id) => !seen.has(id) && under.some((p) => id.startsWith(p))),
+    );
   let removed = 0;
   let followUpWalk = false;
   if (data?.listIds && data.delete) {
@@ -994,6 +1070,7 @@ async function reconcileWalkDetailed<TEntry, TEnv extends FileIndexingEnv>(
     let prefixes: string[] = [];
     if (!emptyWalk || opts.completedWalk === true) {
       prefixes = adapter.reconcilePrefixes ? adapter.reconcilePrefixes(seen, ctx) : [adapter.objectIdPrefix(ctx)];
+      if (!emptyWalk) await forgetOwed(prefixes, seenSet);
       if (!adapter.objectIdsActorScoped && prefixes.length > 0) {
         const others = await store.countOtherActors(ctx.scope);
         if (others > 0) {
@@ -1009,6 +1086,7 @@ async function reconcileWalkDetailed<TEntry, TEnv extends FileIndexingEnv>(
         const out = await purgeConfirmedEmptyWalk(adapter, store, ctx, data, prefixes, label);
         removed += out.removed;
         followUpWalk = out.followUpWalk;
+        if (out.settled) await forgetOwed(prefixes, seenSet);
       }
     } else {
       // A walk that saw entries ends any run of empty walks.
@@ -1054,7 +1132,7 @@ async function purgeConfirmedEmptyWalk<TEntry, TEnv extends FileIndexingEnv>(
   data: FileIndexingDataApi,
   prefixes: string[],
   label: string,
-): Promise<ReconcileResult> {
+): Promise<ReconcileResult & { settled?: boolean }> {
   const markerKey = emptyWalkMarkerKey(ctx.walkKey);
   const listings: Array<{ prefix: string; ids: string[]; truncated: boolean }> = [];
   for (const prefix of prefixes) {
@@ -1068,7 +1146,7 @@ async function purgeConfirmedEmptyWalk<TEntry, TEnv extends FileIndexingEnv>(
   if (listings.every((l) => l.ids.length === 0 && !l.truncated)) {
     // Nothing indexed under the prefixes: nothing to protect or delete.
     await store.clearWalkSeen(markerKey);
-    return { removed: 0, followUpWalk: false };
+    return { removed: 0, followUpWalk: false, settled: true };
   }
   const held = listings.reduce((n, l) => n + l.ids.length, 0);
   // Without the hook the two consecutive completed walks are the whole proof
@@ -1116,7 +1194,7 @@ async function purgeConfirmedEmptyWalk<TEntry, TEnv extends FileIndexingEnv>(
     return { removed, followUpWalk: true };
   }
   await store.clearWalkSeen(markerKey);
-  return { removed, followUpWalk: false };
+  return { removed, followUpWalk: false, settled: true };
 }
 
 /** Rows in the ACL index under `prefix`, read from the index itself (the
@@ -1316,6 +1394,7 @@ export async function purgeActor<TEntry, TEnv extends FileIndexingEnv>(
   if (ctx.walkKey && store.deletePendingContentFills) {
     try {
       await store.deletePendingContentFills(contentFillToken(ctx.walkKey));
+      await store.deletePendingContentFills(importOwedToken(ctx.walkKey));
     } catch (err) {
       result.errors.push(`content_fills: ${errMsg(err)}`);
     }
@@ -1511,6 +1590,7 @@ async function runAclRefresh<TEntry, TEnv extends FileIndexingEnv>(
   let reset = false;
   const out: AclRefreshOutcome = { pages: 0, restamped: 0, missing: 0, skipped: 0, completed: false };
   const owner = ownerPrincipalOf(adapter, ctx);
+  let owed: OwedImports | undefined;
   try {
     for (let p = 0; p < (opts.maxPages ?? ACL_REFRESH_MAX_PAGES_PER_TICK); p++) {
       if (opts.deadline && opts.deadline.at - now() <= headroom) break;
@@ -1550,6 +1630,8 @@ async function runAclRefresh<TEntry, TEnv extends FileIndexingEnv>(
           // land under the old ones (0.1.2). A failure stops the pass here,
           // so this page is re-stamped (and re-synced) next time.
           await syncPendingRecordPrincipals(store, chunk);
+          owed ??= await loadOwedImports(store, ctx.walkKey);
+          await syncOwedPrincipals(store, ctx.walkKey, owed, chunk);
         }
       }
       if (!page.hasMore || !page.cursor) {

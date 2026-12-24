@@ -79,6 +79,10 @@ export type { ContentFillOptions, ContentFillOutcome } from './content-fill';
 
 export { MAX_OBJECTS_PER_IMPORT, importFileObjects, partitionValidObjects } from './import';
 
+export { MAX_SET_ASIDE_PER_BATCH, MIN_SPLIT_MS, isServerFailure, writePastFailures } from './write-past-failures';
+export type { WritePastFailuresDeps } from './write-past-failures';
+export { MAX_IMPORTS_OWED, OWED_IMPORTS_PER_PASS, OWED_IMPORT_BUDGET_MS } from './import-owed';
+
 export { emitFileEvents, fileEventNames } from './events';
 export type { FileEvent, EmitOutcome } from './events';
 
