@@ -11,22 +11,17 @@ import { clock, rig, seedFiles, type Rig } from './helpers/setup';
 type Data = NonNullable<NonNullable<FileIndexingEnv['SPRIGR']>['data']>;
 
 /** Records the index refuses with a 5xx, as the bridge words it. */
-function refuse(r: Rig, opts: { status?: number; failDelete?: boolean } = {}) {
+function refuse(r: Rig, opts: { status?: number } = {}) {
   const bad = new Set<string>();
   const batches: number[] = [];
   const data = r.fp.env.SPRIGR!.data as Data;
   const realImport = data.import.bind(data);
-  const realDelete = data.delete!.bind(data);
   data.import = async (objects, o) => {
     batches.push(objects.length);
     if (objects.some((x) => bad.has(x.objectID.split(':').pop()!))) {
       throw new Error(`env.SPRIGR.data.import failed: ${opts.status ?? 503} upstream`);
     }
     return realImport(objects, o);
-  };
-  data.delete = async (ids, o) => {
-    if (opts.failDelete) throw new Error('env.SPRIGR.data.delete failed: 502 upstream');
-    return realDelete(ids, o);
   };
   return { bad, batches };
 }
@@ -70,7 +65,7 @@ describe('indexing continues past a failing batch', () => {
     expect(row).toMatchObject({ name: 'file 7.txt', content: 'body 7' });
   });
 
-  it('takes the old row out until the new one lands, however many passes it takes', async () => {
+  it('keeps the old row until the new one lands, however many passes it takes', async () => {
     const r = await rig('delta');
     seedFiles(r.src, 2);
     await run(r);
@@ -79,8 +74,9 @@ describe('indexing continues past a failing batch', () => {
     r.src.touch('f01', { name: 'renamed.txt' });
     r.src.touch('f02', { name: 'other.txt' });
     await run(r);
-    expect(ids(r)).toEqual(['f02']);
     for (let i = 0; i < 8; i++) expect((await run(r)).importOwed).toBe(1);
+    expect([...r.fp.acl.values()].map((o) => o.name).sort()).toEqual(['file 1.txt', 'other.txt']);
+    expect(r.fp.deletes).toEqual([]);
     bad.clear();
     await run(r);
     expect([...r.fp.acl.values()].map((o) => o.name).sort()).toEqual(['other.txt', 'renamed.txt']);
@@ -142,13 +138,25 @@ describe('indexing continues past a failing batch', () => {
     expect(ids(r)).toEqual(['f02']);
   });
 
-  it('holds the cursor when the index is down', async () => {
+  it.each([3, 40])('holds, owes nothing and removes nothing while every write fails and deletes work (%i files)', async (n) => {
     const r = await rig('delta');
-    seedFiles(r.src, 2);
-    const { bad } = refuse(r, { failDelete: true });
-    bad.add('f01').add('f02');
-    expect((await run(r)).error).toMatch(/^import_failed: .*503/);
-    expect(await cursor(r)).toBeNull();
+    r.src.pageSize = 50;
+    seedFiles(r.src, n);
+    await run(r);
+    const before = await cursor(r);
+    const { bad } = refuse(r);
+    for (const id of ids(r)) {
+      bad.add(id!);
+      r.src.touch(id!, { name: `${id} v2.txt` });
+    }
+    for (let i = 0; i < 4; i++) {
+      const out = await run(r);
+      expect(out.error).toMatch(/^import_failed: .*503/);
+      expect(out.importOwed).toBeUndefined();
+    }
+    expect(await cursor(r)).toBe(before);
+    expect(r.fp.deletes).toEqual([]);
+    expect(ids(r)).toHaveLength(n);
   });
 
   it('does not split a refused batch (4xx)', async () => {
