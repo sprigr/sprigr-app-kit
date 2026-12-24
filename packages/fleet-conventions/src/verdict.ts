@@ -213,6 +213,16 @@ const REVIEWER_ANCHOR_RE = /^(?:<!--\s*verdict\s+sha=[^>]*-->\s*\n?)?\s*(?:#{1,6
  *  ruling attempt rather than a quotation buried in prose. */
 const VERDICT_STATEMENT_WINDOW = 800;
 
+/** A `VERDICT:` that opens a line, after optional quote, heading, emphasis,
+ *  list dash or the reviewer's tag. Prose like "Not a verdict:" is not one (#402). */
+const VERDICT_LINE_RE = /(?:^|\n)[ \t>#*_-]*(?:\[tech-lead-reviewer(?:-[a-z0-9]+)*\][ \t*_]*)?VERDICT:/i;
+
+/** A ruling attempt: any case at a line start, or upper case anywhere. A
+ *  mid-line `VERDICT:` no reader parses must still be refused. */
+function statesVerdict(text: string): boolean {
+  return VERDICT_LINE_RE.test(text) || text.includes('VERDICT:');
+}
+
 /**
  * POST-TIME ONLY: this body is trying to be a verdict and is malformed.
  *
@@ -235,7 +245,7 @@ const VERDICT_STATEMENT_WINDOW = 800;
  */
 export function isMalformedVerdictPost(body: string): boolean {
   if (!REVIEWER_ANCHOR_RE.test(body)) return false;
-  if (!/VERDICT:/i.test(body.slice(0, VERDICT_STATEMENT_WINDOW))) return false;
+  if (!statesVerdict(body.slice(0, VERDICT_STATEMENT_WINDOW))) return false;
   return !TECH_LEAD_VERDICT_FORM_RE.test(body);
 }
 
