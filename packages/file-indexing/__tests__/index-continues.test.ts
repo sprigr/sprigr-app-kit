@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { indexActorFiles, purgeActor, refreshAclPrincipals } from '../src/indexer';
 import { drainPendingExtractions } from '../src/pending';
 import type { FileIndexingEnv } from '../src/types';
-import { clock, rig, seedFiles, type Rig } from './helpers/setup';
+import { BOB, clock, rig, seedFiles, type Rig } from './helpers/setup';
 
 type Data = NonNullable<NonNullable<FileIndexingEnv['SPRIGR']>['data']>;
 
@@ -123,6 +123,30 @@ describe('indexing continues past a failing batch', () => {
     bad.clear();
     expect((await run(r)).importOwed).toBeUndefined();
     expect(ids(r)).toEqual(['f02']);
+  });
+
+  it.each([
+    ['the re-read fails', async () => { throw new Error('403 no access'); }, 1],
+    ['the re-read finds nothing', async () => null, undefined],
+  ] as const)('two people share one row: %s, and the row stays', async (_, refetchEntry, importOwed) => {
+    const r = await rig('drive');
+    const bob = { actor: BOB };
+    await r.store.enable(bob, { connectedEmail: 'bob@corp.com' });
+    seedFiles(r.src, 2);
+    await run(r);
+    await indexActorFiles(r.adapter, r.store, r.fp.env, bob);
+    const before = r.fp.acl.get('gw:file:f01');
+    const { bad } = refuse(r);
+    bad.add('f01');
+    r.src.touch('f01', { name: 'v2.txt' });
+    r.src.touch('f02', { name: 'other.txt' });
+    expect((await run(r)).importOwed).toBe(1);
+
+    r.adapter.refetchEntry = refetchEntry;
+    bad.clear();
+    expect((await run(r)).importOwed).toBe(importOwed);
+    expect(r.fp.acl.get('gw:file:f01')).toEqual(before);
+    expect(r.fp.deletes).toEqual([]);
   });
 
   it('a deletion settles an owed record', async () => {

@@ -103,6 +103,52 @@ describe('the permission refresh continues past a failing batch', () => {
     expect(await link(r)).toBe(at);
   });
 
+  /** Indexing passes until every one of `ids` is owed by indexing. */
+  async function owedByIndexing(r: Rig, ids: string[]) {
+    const data = r.fp.env.SPRIGR!.data as Data;
+    const real = data.import.bind(data);
+    data.import = async (objects, o) => {
+      if (objects.some((x) => ids.includes(x.objectID.split(':').pop()!))) throw new Error('env.SPRIGR.data.import failed: 502 x');
+      return real(objects, o);
+    };
+    for (const id of [...ids, 'f20']) r.src.touch(id, { name: `${id} v2.txt` });
+    for (let i = 0; i < 4; i++) await run(r);
+    expect((await run(r)).importOwed).toBe(ids.length);
+    return () => void (data.import = real);
+  }
+  const f = (n: number) => `f${String(n).padStart(2, '0')}`;
+
+  it.each([
+    ['six', [1, 2, 3, 4, 5, 6]],
+    ['seven', [1, 2, 3, 4, 5, 6, 7]],
+    ['one in every part of the split', [1, 3, 5, 7, 9, 11, 13, 15, 17, 19]],
+  ])('completes when records owed by indexing fail their update too (%s)', async (_, nums) => {
+    const { r, bad } = await shared(20);
+    const ids = nums.map(f);
+    const heal = await owedByIndexing(r, ids);
+    for (const id of ids) bad.add(id);
+    for (let i = 0; i < 3; i++) {
+      const out = await refresh(r, { intervalMs: 0 });
+      expect(out!.error).toBeUndefined();
+      expect(out).toMatchObject({ completed: true, owed: ids.length });
+      await run(r);
+    }
+    expect(row(r, 'f18')!.acl_principals).toEqual(CAROL);
+    expect(row(r, 'f01')).toMatchObject({ acl_principals: BOB, name: 'file 1.txt' });
+
+    heal();
+    bad.clear();
+    for (let i = 0; i < 3; i++) await run(r);
+    for (const id of ids) expect(row(r, id)).toMatchObject({ acl_principals: CAROL, name: `${id} v2.txt` });
+  });
+
+  it('still updates the permissions of a file whose import keeps failing', async () => {
+    const { r } = await shared(20);
+    await owedByIndexing(r, ['f01', 'f02']);
+    expect(await refresh(r)).toMatchObject({ completed: true, restamped: 19, owed: 2 });
+    expect(row(r, 'f01')).toMatchObject({ acl_principals: CAROL, name: 'file 1.txt' });
+  });
+
   it('does not split a refused batch (4xx)', async () => {
     const { r, bad, updates } = await shared(3, { status: 400 });
     bad.add('f01');
