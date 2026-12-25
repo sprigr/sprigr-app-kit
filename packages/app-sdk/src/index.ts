@@ -10,7 +10,7 @@ export type { OAuthState, EncodeStateWithinEnvelopeOptions, EncodedStateWithinEn
 export { fetchWithRetry, FetchDeadlineError, isFetchDeadlineError } from './fetch';
 export type { FetchWithRetryOptions } from './fetch';
 export { invokeWithBusyRetry, isPlatformBusyError, PLATFORM_D1_EXPORT_BUSY_CODE } from './invoke-retry';
-export type { InvokeWithBusyRetryOptions, SprigrInvokeEnv } from './invoke-retry';
+export type { InvokeWithBusyRetryOptions, SprigrInvokeEnv, SprigrInvokeOptions } from './invoke-retry';
 export {
   bytesToBase64,
   base64ToBytes,

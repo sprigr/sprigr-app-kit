@@ -14,11 +14,20 @@
 
 export const PLATFORM_D1_EXPORT_BUSY_CODE = 'platform_d1_export_busy';
 
-export interface SprigrInvokeEnv {
-  SPRIGR: { invoke(toolName: string, args?: unknown): Promise<unknown> };
+export interface SprigrInvokeOptions {
+  /**
+   * The provider install the call is for: `install_id` from
+   * `env.SPRIGR.grants.providers`. The call goes there or is refused. Pass it
+   * whenever two connected installs may offer the same tool.
+   */
+  provider_install_id?: string;
 }
 
-export interface InvokeWithBusyRetryOptions {
+export interface SprigrInvokeEnv {
+  SPRIGR: { invoke(toolName: string, args?: unknown, opts?: SprigrInvokeOptions): Promise<unknown> };
+}
+
+export interface InvokeWithBusyRetryOptions extends SprigrInvokeOptions {
   /** Total attempts, first call included. Default 4, enough to span a 200 s export. */
   maxAttempts?: number;
   /** Epoch ms the caller must finish by. No retry starts whose wait would cross it. */
@@ -56,7 +65,9 @@ export async function invokeWithBusyRetry<T = unknown>(
 
   for (let attempt = 1; ; attempt++) {
     try {
-      return (await env.SPRIGR.invoke(toolName, args)) as T;
+      return (await (opts.provider_install_id === undefined
+        ? env.SPRIGR.invoke(toolName, args)
+        : env.SPRIGR.invoke(toolName, args, { provider_install_id: opts.provider_install_id }))) as T;
     } catch (err) {
       if (!isPlatformBusyError(err) || attempt >= maxAttempts) throw err;
       const waitMs = retryAfterMs(err, defaultSec);
