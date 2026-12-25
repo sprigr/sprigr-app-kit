@@ -1197,6 +1197,17 @@ function aggregateOf(measure: ModelBaseMeasure, countAll: string): string {
       : `${measure.agg.toUpperCase()}(${column})`;
 }
 
+/** Decimals a figure is ordered to: finer than any format shows, coarser than the noise a sum of doubles gathers. */
+const SORT_DECIMALS = 6;
+
+/**
+ * How rows are ordered by one result column. A figure that is blank ranks as zero, as Phocas ranks it, and two
+ * figures equal but for the noise of their sums rank as equal, so the code orders them. A label sorts blanks last.
+ */
+function orderBy(name: string, dir: 'ASC' | 'DESC'): string {
+  return name === 'code' || name.startsWith('prop__') ? `${q(name)} ${dir} NULLS LAST` : `round(COALESCE(${q(name)}, 0), ${SORT_DECIMALS}) ${dir}`;
+}
+
 /** The result column a grouped view's sort key names, or '' when it names none. */
 function sortNameOf(by: unknown): string {
   const parts = String(by).split('.');
@@ -1242,11 +1253,11 @@ function rankAndPage(
   const keyed = levels.length > 0 && extra.nest?.byMeasure === true;
   const order = [
     ...levels.flatMap((n) => [
-      ...(keyed ? [`${q(`__k${n}`)} ${dir} NULLS LAST`] : []),
+      ...(keyed ? [orderBy(`__k${n}`, dir)] : []),
       `${q(`lv${n}`)} ${!keyed && sortName === 'code' ? dir : 'ASC'} NULLS LAST`,
       `("__level" > ${n}) ASC`,
     ]),
-    `${q(sortName)} ${dir} NULLS LAST`,
+    orderBy(sortName, dir),
     '"code" ASC',
   ].join(', ');
   // The subtotal of the level a row sits under, read from that level's own row.
@@ -2539,7 +2550,7 @@ function compileMatrix(model: ReportingModel, view: ViewState, ctx: CompileConte
     if (acrossDim.table && acrossDim.name) {
       acrossName = { name: 'across__name', kind: 'across', label: propertyLabel(acrossDim, 'name'), dimension: acrossDim.key, property: 'name' };
     }
-    colNumber = `row_number() OVER (ORDER BY ${order === 'value' ? `${q(`m__${first.key}`)} DESC NULLS LAST, ` : ''}"across" ASC)`;
+    colNumber = `row_number() OVER (ORDER BY ${order === 'value' ? `${orderBy(`m__${first.key}`, 'DESC')}, ` : ''}"across" ASC)`;
     colCount = 'CAST((SELECT count(*) FROM cl) AS INTEGER)';
   }
 
@@ -2669,7 +2680,7 @@ function compileMatrix(model: ReportingModel, view: ViewState, ctx: CompileConte
     ]),
     // Rows are ranked, and filtered on a measure, by their totals across every column.
     '), rw AS (',
-    `SELECT "code", row_number() OVER (ORDER BY ${q(sortName)} ${sort.dir === 'asc' ? 'ASC' : 'DESC'} NULLS LAST, "code" ASC) AS "__row"`,
+    `SELECT "code", row_number() OVER (ORDER BY ${orderBy(sortName, sort.dir === 'asc' ? 'ASC' : 'DESC')}, "code" ASC) AS "__row"`,
     'FROM g',
     `WHERE "__total" = 0 AND "__across_total" = 1${kept !== null ? ` AND ${kept}` : ''}`,
     '), cl AS (',
