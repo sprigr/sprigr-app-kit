@@ -47,7 +47,7 @@ describe('sprigr-apps#2521: no per-run event cap', () => {
     const r = await rig('drive');
     const events = Array.from({ length: 5 }, (_, i) => ({ name: i === 1 ? 'bad' : 'ok', payload: { i }, page: i < 3 ? 0 : 1 }));
     r.fp.emitFailFor.add('bad');
-    const outcome = await emitFileEvents(r.fp.env, events, { sleep: async () => {} });
+    const outcome = await emitFileEvents(r.fp.env, events);
     expect(outcome).toEqual({ emitted: 4, failed: 1, suppressed: 0, firstUnattemptedPage: null });
     const cut = await emitFileEvents(r.fp.env, events, { deadline: { at: 0 }, now: () => 1 });
     expect(cut.firstUnattemptedPage).toBe(0);
@@ -128,6 +128,8 @@ describe('#467: an event the platform did not queue is not counted as sent', () 
     expect(p.calls).toHaveLength(2);
     expect(p.calls[0]!.dedupId).toMatch(/.{16,}/);
     expect(p.calls[1]!.dedupId).toBe(p.calls[0]!.dedupId);
+    // The platform's dedup can miss a copy sent within about a second.
+    expect(p.waits[0]).toBeGreaterThan(1_000);
     expect(release).not.toHaveBeenCalled();
   });
 

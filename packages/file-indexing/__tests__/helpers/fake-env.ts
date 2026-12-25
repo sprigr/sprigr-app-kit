@@ -102,7 +102,7 @@ export function makeFakePlatform(opts: { withListIds?: boolean; withDelete?: boo
       data,
       async emit(name: string, payload: unknown) {
         if (fp.emitDelayMs) await new Promise((r) => setTimeout(r, fp.emitDelayMs));
-        if (fp.emitFailFor.has(name)) throw new Error('emit refused');
+        if (fp.emitFailFor.has(name)) throw new Error('env.SPRIGR.emit failed: 400 event_not_declared');
         fp.emitted.push({ name, payload: payload as Record<string, unknown> });
         return { ok: true };
       },

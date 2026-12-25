@@ -24,8 +24,8 @@
  * queue write with HTTP 200 and `queued: false`. That, a 5xx, a 408, a 429, a
  * timeout and a network error may pass, so the event is tried again up to
  * twice, inside the slice. Any other 4xx is a refusal and is not repeated.
- * All tries of one event carry one dedupId, so a try that did get through is
- * not delivered twice. An event that still fails is not sent later: the cursor
+ * All tries of one event carry one dedupId, so the platform drops a repeat of
+ * a try that did get through. An event that still fails is not sent later: the cursor
  * moves on, because holding it on an event that always fails would stop
  * indexing for good.
  */
@@ -60,8 +60,10 @@ export function fileEventNames(prefix: string): { created: string; updated: stri
   };
 }
 
-/** The wait before each repeat of a failed emit, so also how many there are. */
-const REPEAT_WAITS_MS = [250, 1_000];
+/** The wait before each repeat of a failed emit, so also how many there are.
+ *  Over a second each: the platform can miss a repeated dedupId sooner than
+ *  that, and a try that ended in a 5xx or a timeout may have been queued. */
+const REPEAT_WAITS_MS = [1_500, 1_500];
 /** No repeat starts later than this after an event's first try, so one slow
  *  event cannot use up the slice (EMIT_BUDGET_MS). */
 const REPEAT_WINDOW_MS = 10_000;
