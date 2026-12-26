@@ -181,6 +181,27 @@ describe('what is remembered', () => {
     expect(await rows()).toEqual([]);
   });
 
+  it('goes with the queue when indexing is switched on again, so waiting files are queued anew', async () => {
+    const lib = await library(Array.from({ length: 6 }, (_, i) => pdf(`p${i}`)));
+    for (let i = 0; i < 6; i++) lib.src.binary.set(`p${i}`, new TextEncoder().encode('t'));
+    await lib.pass();
+    expect(await lib.queued()).toHaveLength(1);
+    await lib.store.enable(lib.scope, { connectedEmail: 'alice@corp.com', extra: { tenant_id: 'tenant-1' } });
+    await lib.store.recordSuccess(lib.scope, 'delta:0', 0, 0); // the drive itself has nothing new
+    expect(await lib.queued()).toHaveLength(0);
+    await lib.pass();
+    await lib.pass();
+    expect([0, 1, 2, 3, 4, 5].map((i) => lib.row(`p${i}`).content)).toEqual(Array(6).fill('t'));
+  });
+
+  it('a refused permission patch is reported, and nothing is imported without its text', async () => {
+    const lib = await library([text('a')]);
+    await lib.pass();
+    lib.fp.partialUpdateIndex = 'the-wrong-index';
+    expect((await lib.pass()).error).toContain('extra_scope_failed');
+    expect(lib.row('a').content).toBe('body a');
+  });
+
   it('without data.partialUpdate every file is imported whole, as before', async () => {
     const lib = await library([text('a')]);
     delete lib.fp.env.SPRIGR!.data!.partialUpdate;

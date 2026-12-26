@@ -77,6 +77,8 @@ export {
 } from './content-fill';
 export type { ContentFillOptions, ContentFillOutcome } from './content-fill';
 
+export { MAX_KNOWN_FILES_PER_SCOPE, textKnownToken } from './text-known';
+
 export { MAX_OBJECTS_PER_IMPORT, importFileObjects, partitionValidObjects } from './import';
 
 export { emitFileEvents, fileEventNames } from './events';

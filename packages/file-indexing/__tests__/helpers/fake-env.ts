@@ -86,6 +86,9 @@ export function makeFakePlatform(opts: { withListIds?: boolean; withDelete?: boo
       let updated = 0;
       let skippedMissing = 0;
       for (const p of objects) {
+        // The platform refuses any other field in a permissions patch.
+        const others = Object.keys(p).filter((k) => k !== 'objectID' && k !== 'acl_principals');
+        if (o?.withAcl && others.length > 0) throw new Error(`400 acl_partial_update_fields: ${others.join(', ')}`);
         const row = (o?.withAcl ? fp.acl : fp.plain).get(p.objectID);
         if (!row) {
           skippedMissing++;

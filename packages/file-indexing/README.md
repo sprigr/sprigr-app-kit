@@ -24,6 +24,7 @@ The package owns everything that must behave the same for every provider:
 | Unreadable permissions | A transient permission failure holds the cursor at that page so the file is retried (sprigr-apps#2419), bounded by `MAX_UNRESOLVED_HOLD_MS` |
 | Content | Text-like files up to 256 KB, native exports, and PDF/OOXML through the platform extract bridge (5 per pass, staged under random single-use keys); pptx drains as a durable job. Binaries of 16 MiB or more stay metadata-only. Text is capped at 32000 chars, and a cut is logged and marked |
 | Content backlog | A file the pass could not fetch text for (the deadline passed, the 5-binary cap was spent, its drive answered 429, or the fetch threw) is queued for a content fill and filled by later passes of the same scope, 4 rows at a time (sprigr-apps#2725); `outcome.contentPending` counts what still waits (sprigr-apps#2702) |
+| Extra scopes | A file listed again unchanged keeps the text the index holds: only its permissions are written, and it is not queued again. With files waiting for text, listing stops early so every pass can fill some (0.2.15) |
 | Reconcile | A completed full walk deletes index rows the walk did not see (diff of `data.listIds`, never on uncertainty). A completed walk that saw NOTHING (the user emptied the drive) deletes rows only on the second consecutive such walk, each also confirmed by the adapter's `confirmEmpty` when it has one; see "Empty walks" below (sprigr-apps#2690). An errored, cut or held walk, or one that established no cursor, deletes nothing |
 | Events | `<prefix>.file.created/updated/deleted` on incremental passes, with no per-run cap (sprigr-apps#2521). Pages are emitted in order, but the events WITHIN a page go out with bounded concurrency (`DEFAULT_FETCH_CONCURRENCY`, 6), so their order is not guaranteed; a subscriber that cares orders by `modifiedAt` |
 | Disconnect | `purgeActor` switches indexing off, unlinks the owner identity and deletes the scope's rows (sprigr-apps#2355) |
@@ -223,6 +224,8 @@ async runExclusive(scope, walkKey, fn, { env, deadline }) {
 
 Team folders (Dropbox Business) slot in as `extraScopes`: one `ExtraScope` per team folder, each re-listed whole per pass, the same way microsoft-365 walks SharePoint libraries.
 
+The pass remembers the version of each file it imported from an extra scope (0.2.15), so listing one again does not wipe its text. The version is everything `toObject` returns except `acl_principals` and `content`: **a field that differs on every listing, such as a signed URL, makes the file count as changed on every pass**, so leave such fields out. `list` gets a `ctx.deadline` that can be earlier than the pass's own; stop paging at it and carry on from there next time.
+
 ## Content fills: the backlog a pass leaves
 
 A pass fetches text one file at a time and stops STARTING fetches at its deadline, after `MAX_EXTRACTIONS_PER_RUN` binaries, and for a drive that answered 429. The rows are still imported and the cursor still moves (the cursor discipline above is unchanged); each file left without the text it could have had is recorded in the store's pending-extraction table under the token `content-fill:<walkKey>`, so no migration is needed. A fetch that throws is recorded too. 0.1.1 imported those files metadata-only and forgot them, so a 300-file burst into Dropbox left 215 files searchable by name only, with the status still `ok` (sprigr-apps#2702).
@@ -356,6 +359,16 @@ It purges nothing, and says why in `purgeSkipped`, when the rows cannot be told 
 ## Upgrading to 0.2.6
 
 0.2.6 (sprigr-team#13096) needs no code change. Bump the pin. A streamed staging put that hits a transient R2 fault now re-downloads the file once and retries (one extra provider download, only on that fault, skipped past the tick deadline), and the extract logs name the stage, branch, attempt and retry outcome (see "Failure modes").
+
+## Upgrading to 0.2.15
+
+0.2.15 needs no migration and no code change, and only affects an adapter with `extraScopes`. Before it, every pass imported each listed file again without its text and queued it again, so a large library never kept its text.
+
+1. **The first pass after the upgrade still treats every file as changed once.** After that, only new and changed files are read.
+2. **Every stored field counts**, so a rename or a move reads the file again. A permission change does not.
+3. **A file whose text came back empty, or whose fill was dropped after `MAX_CONTENT_FILL_ATTEMPTS`, is tried again only when it changes**, the same as on the main walk. Before, the next listing tried it again.
+4. **It needs `env.SPRIGR.data.partialUpdate`** and a store with the content-fill methods (`createD1FileIndexingStore` has them). Without them, extra scopes behave as in 0.2.12.
+5. **What it stores:** one row per scope in the pending-extraction table, about 12 bytes per file for up to `MAX_KNOWN_FILES_PER_SCOPE` (100,000) files, rewritten only when a file changed. Its token starts with `content-fill:`, so an app that leaves content fills out of its own listing leaves this out too. `purgeActor` and `store.enable` drop it.
 
 ## API
 
