@@ -146,7 +146,7 @@ function timedMethods<T extends object>(target: T, prefix: string, timing: CallT
 interface TimedSprigr {
   files?: object;
   data?: object;
-  emit?: (event: string, payload: unknown) => Promise<unknown>;
+  emit?: (...args: unknown[]) => Promise<unknown>;
 }
 
 /** `env` with its platform files, data, acl and emit calls timed. `acl` is
@@ -162,7 +162,7 @@ export function withCallTiming<E extends object>(env: E, timing: CallTiming): E 
     ...(sprigr.files ? { files: timedMethods(sprigr.files, 'files', timing) } : {}),
     ...(sprigr.data ? { data: timedMethods(sprigr.data, 'data', timing) } : {}),
     ...(acl ? { acl: timedMethods(acl, 'acl', timing) } : {}),
-    ...(emit ? { emit: (event: string, payload: unknown) => timing.time('emit', () => emit.call(sprigr, event, payload)) } : {}),
+    ...(emit ? { emit: (...args: unknown[]) => timing.time('emit', () => emit.apply(sprigr, args)) } : {}),
   }) as E;
 }
 

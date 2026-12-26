@@ -40,7 +40,9 @@ import {
 } from './content';
 import { importFileObjects, partitionValidObjects } from './import';
 import { stampEntries } from './stamp';
+import { KnownFiles } from './text-known';
 import { MIN_ITEM_BUDGET_MS, remainingBudgetMs } from './tick-budget';
+import { writePastFailures } from './write-past-failures';
 import type {
   FileIndexingContext,
   FileIndexingScope,
@@ -113,6 +115,33 @@ export function isContentFillToken(token: unknown): boolean {
   return typeof token === 'string' && token.startsWith(CONTENT_FILL_TOKEN_PREFIX);
 }
 
+/**
+ * What a waiting row (a fill or a job) of an extra scope's file carries in
+ * `format` (0.2.15). Nothing lists such a file as new again, so a row that
+ * ends without its text must be retried or the file's version forgotten. The
+ * walk's refresh of a row leaves `format` alone.
+ */
+export interface RelistedRow {
+  walkKey: string;
+  scopeId: string;
+  mime: string;
+  /** Extraction jobs of this version that ended without text. */
+  jobFailures: number;
+}
+
+const RELISTED_FORMAT_PREFIX = 'relisted:';
+
+export function relistedFormat(r: RelistedRow): string {
+  return RELISTED_FORMAT_PREFIX + JSON.stringify([r.walkKey, r.scopeId, r.mime, r.jobFailures]);
+}
+
+/** Null for every other row's `format`. */
+export function parseRelistedFormat(format: string): RelistedRow | null {
+  if (!format.startsWith(RELISTED_FORMAT_PREFIX)) return null;
+  const [walkKey, scopeId, mime, jobFailures] = JSON.parse(format.slice(RELISTED_FORMAT_PREFIX.length)) as [string, string, string, number];
+  return { walkKey, scopeId, mime, jobFailures };
+}
+
 /** Whether a store can hold and drain content fills. */
 export function storeSupportsContentFills(store: FileIndexingStore): boolean {
   return typeof store.listPendingContentFills === 'function';
@@ -122,15 +151,20 @@ export function storeSupportsContentFills(store: FileIndexingStore): boolean {
  * Record files for a later content fill. A file that already has a pending
  * row that is NOT a content fill (a platform extraction job, an app's own
  * queue such as Dropbox's Riviera rows) is left alone: that job is already
- * getting its text, and overwriting the token would lose it. Never throws: a
- * write failure comes back in `error`.
+ * getting its text, and overwriting the token would lose it. Those files come
+ * back in `left`: the job may be for an older version. Never throws: a write
+ * failure comes back in `error`.
  */
 export async function recordContentFills(
   store: FileIndexingStore,
   ctx: Pick<FileIndexingContext, 'walkKey'>,
   items: Array<{ object: IndexedFileObject; mime: string }>,
-  opts: { label?: string } = {},
-): Promise<{ recorded: number; error?: string }> {
+  opts: {
+    label?: string;
+    /** The extra scope that lists these files (0.2.15), see RelistedRow. */
+    relistedScope?: string;
+  } = {},
+): Promise<{ recorded: number; left?: string[]; error?: string }> {
   const label = opts.label ?? '[file-indexing]';
   if (items.length === 0) return { recorded: 0 };
   if (!storeSupportsContentFills(store)) {
@@ -140,34 +174,43 @@ export async function recordContentFills(
     return { recorded: 0 };
   }
   if (!ctx.walkKey) return { recorded: 0, error: 'no walk key for this scope' };
-  const token = contentFillToken(ctx.walkKey);
+  const walkKey = ctx.walkKey;
+  const token = contentFillToken(walkKey);
+  const scopeId = opts.relistedScope;
   try {
     // Later occurrences win, as they do in the import.
     const latest = new Map<string, { object: IndexedFileObject; mime: string }>();
     for (const it of items) latest.set(it.object.objectID, it);
     const existing = await store.listPendingExtractionsFor([...latest.keys()]);
     let unchanged = 0;
-    const known = new Map<string, string>();
+    const known = new Map<string, (typeof existing)[number]>();
+    const left: string[] = [];
     for (const row of existing) {
-      if (!isContentFillToken(row.job_token)) latest.delete(row.object_id);
-      else if (row.job_token === token) known.set(row.object_id, row.record_json);
+      if (!isContentFillToken(row.job_token)) {
+        latest.delete(row.object_id);
+        left.push(row.object_id);
+      } else if (row.job_token === token) known.set(row.object_id, row);
     }
     const rows: Array<{ objectId: string; jobToken: string; recordJson: string; format: string }> = [];
     for (const { object, mime } of latest.values()) {
       const recordJson = JSON.stringify(object);
       // Already queued with this very record (a re-listed scope defers the
       // same tail every pass): no write, D1 bills every row written.
-      if (known.get(object.objectID) === recordJson) {
+      const queued = known.get(object.objectID);
+      // An extra scope's row queued before 0.2.15 is written once more, to say so.
+      const marked = scopeId === undefined || queued?.format === undefined || parseRelistedFormat(queued.format) !== null;
+      if (queued?.record_json === recordJson && marked) {
         unchanged++;
         continue;
       }
-      rows.push({ objectId: object.objectID, jobToken: token, recordJson, format: mime });
+      const format = scopeId === undefined ? mime : relistedFormat({ walkKey, scopeId, mime, jobFailures: 0 });
+      rows.push({ objectId: object.objectID, jobToken: token, recordJson, format });
     }
     if (rows.length > 0) {
       if (store.upsertPendingContentFills) await store.upsertPendingContentFills(rows);
       else for (const row of rows) await store.upsertPendingExtraction(row);
     }
-    return { recorded: rows.length + unchanged };
+    return { recorded: rows.length + unchanged, ...(left.length > 0 ? { left } : {}) };
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     console.warn(`${label} recording ${items.length} content fill(s) failed: ${detail}`);
@@ -263,7 +306,7 @@ const emptyFillOutcome = (): ContentFillOutcome => ({
 });
 
 /** Whether an error a source call threw is the source rate-limiting us. */
-function isThrottleError(adapter: FileSourceAdapter<any, any>, err: unknown): boolean {
+export function isThrottleError(adapter: FileSourceAdapter<any, any>, err: unknown): boolean {
   if (adapter.isThrottleError) return adapter.isThrottleError(err);
   return typeof err === 'object' && err !== null && (err as { status?: unknown }).status === 429;
 }
@@ -320,6 +363,15 @@ export async function drainContentFills<TEntry>(
     await store.deletePendingExtraction(row.object_id);
     out.dropped++;
   };
+  /** Rows of extra scopes to drop once their files' versions are forgotten,
+   *  so the next listing that shows the file reads it again. */
+  const toForget = new Map<string, string[]>();
+  const dropAndForget = async (row: PendingExtractionRow, why: string): Promise<void> => {
+    const relisted = parseRelistedFormat(row.format);
+    if (!relisted) return drop(row, why);
+    console.warn(`${label} content fill dropped for ${row.object_id}: ${why}`);
+    toForget.set(relisted.scopeId, [...(toForget.get(relisted.scopeId) ?? []), row.object_id]);
+  };
   const retry = async (row: PendingExtractionRow, why: string): Promise<void> => {
     if (row.attempts + 1 >= MAX_CONTENT_FILL_ATTEMPTS) {
       await drop(row, `${why}; gave up after ${row.attempts + 1} attempts, the file stays searchable by name only until it changes`);
@@ -328,6 +380,10 @@ export async function drainContentFills<TEntry>(
     await store.bumpPendingExtraction(row.object_id);
     out.waiting++;
   };
+  /** The source says the file is gone. An extra scope still lists it, or its
+   *  row would have gone with it, so that answer may pass. */
+  const gone = (row: PendingExtractionRow, why: string): Promise<void> =>
+    parseRelistedFormat(row.format) ? retry(row, why) : drop(row, why);
   const keyOf = (object: IndexedFileObject): string =>
     adapter.throttleKeyOf ? adapter.throttleKeyOf(object) : String(object.driveId ?? '');
   const markThrottled = (key: string): void => {
@@ -343,7 +399,7 @@ export async function drainContentFills<TEntry>(
     try {
       object = JSON.parse(row.record_json) as IndexedFileObject;
     } catch {
-      await drop(row, 'unparseable stored record');
+      await dropAndForget(row, 'unparseable stored record');
       return null;
     }
     // A key that answered 429 this pass (the walk, or a row in flight) is
@@ -352,7 +408,8 @@ export async function drainContentFills<TEntry>(
       out.waiting++;
       return null;
     }
-    let mime = row.format;
+    const relisted = parseRelistedFormat(row.format);
+    let mime = relisted?.mime ?? row.format;
     // sprigr-team#13478: a binary the cap cannot take waits before its
     // re-read and permission read, not after; it spends no attempt.
     if (budget.extracted >= maxBinaries && contentKindFor(adapter, ctx, object, mime)?.kind === 'binary') {
@@ -375,7 +432,7 @@ export async function drainContentFills<TEntry>(
         return null;
       }
       if (entry === null) {
-        await drop(row, 'the file no longer exists');
+        await gone(row, 'the file no longer exists');
         return null;
       }
       const stamped = await stampEntries(adapter, ctx, [entry]);
@@ -386,18 +443,18 @@ export async function drainContentFills<TEntry>(
       }
       const fresh = stamped.objects[0];
       if (!fresh || fresh.objectID !== row.object_id) {
-        await drop(row, fresh ? `the file now maps to ${fresh.objectID}` : 'no principal may see it now');
+        await dropAndForget(row, fresh ? `the file now maps to ${fresh.objectID}` : 'no principal may see it now');
         return null;
       }
       object = fresh;
       mime = stamped.mimes[0]?.[1] ?? mime;
     } else if (partitionValidObjects([object]).valid.length === 0) {
-      await drop(row, 'the stored record fails principal validation');
+      await dropAndForget(row, 'the stored record fails principal validation');
       return null;
     }
     const kind = contentKindFor(adapter, ctx, object, mime);
     if (!kind) {
-      await drop(row, 'the file no longer qualifies for text (type, size or route)');
+      await dropAndForget(row, 'the file no longer qualifies for text (type, size or route)');
       return null;
     }
     const throttleKey = keyOf(object);
@@ -449,7 +506,7 @@ export async function drainContentFills<TEntry>(
         objectId: row.object_id,
         jobToken: got.jobToken,
         recordJson: JSON.stringify(object),
-        format: kind.kind === 'binary' ? kind.format : mime,
+        format: relisted ? relistedFormat({ ...relisted, mime }) : kind.kind === 'binary' ? kind.format : mime,
       });
       out.converted++;
       return null;
@@ -460,7 +517,7 @@ export async function drainContentFills<TEntry>(
       return null;
     }
     if (got.status === 'missing') {
-      await drop(row, 'the source says the file no longer exists');
+      await gone(row, 'the source says the file no longer exists');
       return null;
     }
     await retry(row, 'the content fetch failed');
@@ -500,6 +557,18 @@ export async function drainContentFills<TEntry>(
   await Promise.all(Array.from({ length: Math.min(concurrency, rows.length) }, () => worker()));
   out.deferred = rows.length - next;
 
+  for (const [scopeId, ids] of toForget) {
+    try {
+      await KnownFiles.forget(store, ctx.walkKey, scopeId, ids, label);
+      await store.deletePendingExtractions(ids);
+      out.dropped += ids.length;
+    } catch (err) {
+      // Dropped but still remembered would lose the text: keep both.
+      console.warn(`${label} content-fill drain: ${ids.length} row(s) stay queued:`, err instanceof Error ? err.message : String(err));
+      out.waiting += ids.length;
+    }
+  }
+
   // Queue order, so a re-run imports the same rows the same way.
   const ready: Array<{ row: PendingExtractionRow; object: IndexedFileObject }> = [];
   for (const [i, row] of rows.entries()) {
@@ -517,20 +586,45 @@ export async function drainContentFills<TEntry>(
       break;
     }
     const chunk = ready.slice(i, i + CONTENT_FILL_IMPORT_CHUNK);
+    // The chunk continues past a row the index keeps failing on. That row
+    // spends an attempt, unless nothing landed at all (the index is down).
+    const landed: string[] = [];
+    const failing = new Map<string, string>();
+    let settled = 0;
+    let failure: unknown;
     try {
-      await importFileObjects(
-        ctx.env,
-        chunk.map((r) => r.object),
-        { label },
-      );
-      await store.deletePendingExtractions(chunk.map((r) => r.row.object_id));
-      out.filled += chunk.length;
+      await writePastFailures(chunk.map((r) => r.object), {
+        write: async (batch) => {
+          const updated = await importFileObjects(ctx.env, batch, { label });
+          landed.push(...batch.map((o) => o.objectID));
+          return { updated, skippedMissing: 0 };
+        },
+        owed: new Set(),
+        landed: out.filled > 0,
+        owe: async (id, error) => void failing.set(id, error),
+        remainingMs: () => remainingBudgetMs(opts.deadline, now),
+        label,
+      });
     } catch (err) {
-      // The import (or the cleanup after it) failed: this chunk and the ones
-      // after it stay queued and are fetched again next pass. Not counted
-      // against their attempts.
-      const rest = ready.length - i;
-      out.error = `content_fill_import_failed: ${err instanceof Error ? err.message : String(err)}`;
+      failure = err;
+    }
+    try {
+      if (landed.length > 0) await store.deletePendingExtractions(landed);
+      out.filled += landed.length;
+      settled = landed.length;
+      for (const { row } of chunk) {
+        if (!failing.has(row.object_id)) continue;
+        await retry(row, `the index write failed: ${failing.get(row.object_id)}`);
+        settled++;
+      }
+    } catch (err) {
+      failure ??= err;
+    }
+    if (failure !== undefined) {
+      // What did not land stays queued, with the chunks after it, and is
+      // fetched again next pass.
+      const rest = ready.length - i - settled;
+      out.error = `content_fill_import_failed: ${failure instanceof Error ? failure.message : String(failure)}`;
       console.warn(`${label} ${out.error}; ${rest} row(s) stay queued`);
       out.waiting += rest;
       break;

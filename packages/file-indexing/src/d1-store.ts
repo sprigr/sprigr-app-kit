@@ -32,7 +32,9 @@
  */
 
 import { actorKey, type D1Like } from '@sprigr/apps-app-sdk';
-import { CONTENT_FILL_TOKEN_PREFIX, contentFillToken } from './content-fill';
+import { CONTENT_FILL_TOKEN_PREFIX } from './content-fill';
+import { importOwedToken } from './import-owed';
+import { forgetContentState } from './text-known';
 import { PURGE_PENDING_TOKEN } from './purge-pending';
 import { actorOfFileRow, emptyWalkMarkerKey } from './indexer';
 import type { FileIndexingRow, FileIndexingScope, FileIndexingStore, PendingExtractionRow } from './types';
@@ -221,7 +223,8 @@ export function createD1FileIndexingStore(
       // A fresh row starts a full walk that records its own content fills; a
       // previous enablement's queue would only double-count (sprigr-apps#2702).
       const key = store.walkKey(scope);
-      if (key) await store.deletePendingContentFills!(contentFillToken(key));
+      if (key) await forgetContentState(store, key);
+      if (key) await store.deletePendingContentFills!(importOwedToken(key));
       // ...and a previous enablement's empty-walk run (sprigr-apps#2690).
       if (key) await store.clearWalkSeen(emptyWalkMarkerKey(key));
       const now = clock();
@@ -398,13 +401,13 @@ export function createD1FileIndexingStore(
     },
 
     async listPendingExtractionsFor(objectIds) {
-      const out: Array<Pick<PendingExtractionRow, 'object_id' | 'record_json' | 'job_token'>> = [];
+      const out: Array<Pick<PendingExtractionRow, 'object_id' | 'record_json' | 'job_token' | 'format'>> = [];
       for (let i = 0; i < objectIds.length; i += PENDING_LOOKUP_CHUNK) {
         const chunk = objectIds.slice(i, i + PENDING_LOOKUP_CHUNK);
         const res = await db
-          .prepare(`SELECT object_id, job_token, record_json FROM ${PENDING} WHERE object_id IN (${chunk.map(() => '?').join(', ')})`)
+          .prepare(`SELECT object_id, job_token, record_json, format FROM ${PENDING} WHERE object_id IN (${chunk.map(() => '?').join(', ')})`)
           .bind(...chunk)
-          .all<Pick<PendingExtractionRow, 'object_id' | 'record_json' | 'job_token'>>();
+          .all<Pick<PendingExtractionRow, 'object_id' | 'record_json' | 'job_token' | 'format'>>();
         out.push(...res.results);
       }
       return out;
@@ -474,6 +477,15 @@ export function createD1FileIndexingStore(
         .bind(jobToken)
         .first<{ n: number }>();
       return Number(row?.n ?? 0);
+    },
+
+    async countPendingByToken(jobTokens) {
+      if (jobTokens.length === 0) return new Map();
+      const res = await db
+        .prepare(`SELECT job_token, COUNT(*) AS n FROM ${PENDING} WHERE job_token IN (${jobTokens.map(() => '?').join(', ')}) GROUP BY job_token`)
+        .bind(...jobTokens)
+        .all<{ job_token: string; n: number }>();
+      return new Map(res.results.map((r) => [r.job_token, Number(r.n)]));
     },
 
     async deletePendingContentFills(jobToken) {
