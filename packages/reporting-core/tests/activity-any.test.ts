@@ -70,13 +70,19 @@ describe('compileView, members with rows on any stream', () => {
     expect(refusal({ group_by: 'customer' })).toBe('dimension_not_on_stream');
   });
 
-  it('is answered from rollups only when they reach every stream the rows would', () => {
-    const roll = (change: Record<string, unknown>) => compileRollupView(fixtureModel(), { ...base, ...change } as ViewState, { today: TODAY });
-    const out = roll({});
-    expect(out.ok && out.rollups?.map((r) => r.stream)).toEqual(['sales', 'orders']);
+  it('is never answered from a rollup, as a month can net to zero where its rows do not', () => {
+    const out = compileRollupView(fixtureModel(), base, { today: TODAY });
+    expect(out.ok ? 'answered' : out.reason).toBe('no_rollup');
+  });
+
+  it('counts a row only when one of its stream\'s summed columns is not zero, or any row where it has none', () => {
+    expect(compiled().sql).toContain('WHERE (f."amount" <> 0)\nGROUP BY GROUPING SETS ((f."product_code"), ())\n), g AS (');
+    // The view's own stream lists every member with a row, as before.
+    expect(compiled().sql.split('<> 0')).toHaveLength(2);
     const model = fixtureModel();
-    const bare = { ...model, streams: model.streams.map((s) => (s.key === 'orders' ? { ...s, rollups: (s.rollups ?? []).map((r) => ({ ...r, dimension_keys: {} })) } : s)) };
-    const without = compileRollupView(bare, base, { today: TODAY });
-    expect(without.ok ? 'answered' : without.reason).toBe('no_rollup');
+    const counted = { ...model, measures: model.measures.filter((m) => m.key !== 'ordered' && m.key !== 'fill') };
+    const out = compileView(counted, base, { today: TODAY });
+    expect(out.ok && out.streams).toEqual(['sales', 'orders']);
+    expect(out.ok && out.sql).not.toContain('<> 0');
   });
 });

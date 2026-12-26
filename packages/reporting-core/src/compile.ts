@@ -145,8 +145,8 @@ export interface ViewCustomColumn {
 }
 export interface ViewOptions {
   /**
-   * Which members to list. `with`, the default: those with rows on the view's streams. `any`: also those with rows
-   * on any other stream in the same dates, such as a product with stock that sold nothing. `all`: also every other
+   * Which members to list. `with`, the default: those with rows on the view's streams. `any`: also those with a row
+   * on any other stream in the same dates whose figures are not all zero, such as a product with stock that sold nothing. `all`: also every other
    * member of the dimension's own table. `without`: only the members with no rows on the view's stream.
    */
   activity?: 'with' | 'any' | 'without' | 'all';
@@ -468,6 +468,8 @@ export function compileRollupView(model: ReportingModel, view: ViewState, ctx: C
   if (!plain.ok) return plain;
   const none = (detail: string): Refusal => ({ ok: false, reason: 'no_rollup', detail });
   if (view.mode === 'transaction') return none('a transaction list reads the rows themselves');
+  // A month can net to zero where its rows do not, so a rollup cannot say which members were active.
+  if (view.options?.activity === 'any') return none('the activity option "any" reads the rows themselves');
   const windows: PeriodWindow[] = [plain.window, ...(plain.comparison ? [plain.comparison] : []), ...plain.buckets, ...(plain.windows ?? []), ...(plain.ruleWindows ?? [])];
   if (!windows.every((w) => w.from.endsWith('-01') && w.to.endsWith('-01'))) {
     return none('a rollup holds whole months, and this period does not start and end on the first of a month');
@@ -485,9 +487,7 @@ export function compileRollupView(model: ReportingModel, view: ViewState, ctx: C
     // A dimension only the rollup lacks would read as blank where the rows hold it, so such a rollup is passed over.
     const pick = smallestFirst.find((rollup) => {
       const tried = compileView(onRollup(model, key, rollup), view, ctx);
-      // A stream read only to list its members is passed over when it lacks a dimension, so a rollup must not cause that.
-      return tried.ok && (tried.missing_dimensions?.length ?? 0) === (plain.missing_dimensions?.length ?? 0)
-        && (tried.streams?.length ?? 0) === (plain.streams?.length ?? 0);
+      return tried.ok && (tried.missing_dimensions?.length ?? 0) === (plain.missing_dimensions?.length ?? 0);
     });
     if (!pick) return none(`no rollup of "${key}" holds every dimension and measure this view reads`);
     rolled = onRollup(rolled, key, pick);
@@ -2218,6 +2218,17 @@ function placedOnly(groupBy: string, scope: Scope, by: string[]): string {
 }
 
 /**
+ * The condition that a fact row holds a figure: one of the columns its stream's sums read is not zero. A stream
+ * can hold rows of nothing but zeros, such as a month-end stock line for a product long gone, and those list no one.
+ * A stream with no sums has only its rows to go by, so each of them counts.
+ */
+function activeRow(model: ReportingModel, streamKey: string): string[] {
+  const summed = model.measures.flatMap((m) => (!isFormulaMeasure(m) && m.stream === streamKey && m.agg === 'sum' && m.column !== undefined ? [m.column] : []));
+  const tests = [...new Set(summed)].map((column) => `${FACT}.${q(column)} <> 0`);
+  return tests.length === 0 ? [] : [`(${tests.join(' OR ')})`];
+}
+
+/**
  * Stages s1, s2, ... each grouping one stream, then stage g, which stacks them by column name and folds them
  * to one row per member (and one total row). A member one stream lacks gets blanks in that stream's columns.
  * `keys`: the columns a folded row is one of, such as the code and the total flag.
@@ -2463,7 +2474,7 @@ function compileStreams(model: ReportingModel, view: ViewState, ctx: CompileCont
       // A snapshot measure reads its own stream's latest day in each set of dates.
       from: factAcross(stream, range, buckets, two ? two.comparison : null, mine.some(({ measure }) => measure.snapshot), earlierBuckets),
       joins: [...scope.joins.values()],
-      where: scope.where,
+      where: listed.has(key) ? [...scope.where, ...activeRow(model, key)] : scope.where,
       groupBy: placedOnly(
         levels ? levels.groupBy(totalRow) : totalRow ? `GROUP BY GROUPING SETS ((${codeExpr}), ())` : `GROUP BY ${codeExpr}`,
         scope, [...(view.levels ?? []), groupDim.key],
