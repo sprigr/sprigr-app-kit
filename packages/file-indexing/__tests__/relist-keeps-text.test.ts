@@ -5,8 +5,15 @@
  * time to fill text.
  */
 import { describe, expect, it, vi } from 'vitest';
-import { MAX_CONTENT_FILL_ATTEMPTS, contentFillToken, indexActorFiles, purgeActor } from '../src/index';
-import type { FileIndexingContext, FileSourceAdapter } from '../src/index';
+import {
+  MAX_CONTENT_FILL_ATTEMPTS,
+  MAX_EXTRACTION_ATTEMPTS,
+  contentFillToken,
+  drainPendingExtractions,
+  indexActorFiles,
+  purgeActor,
+} from '../src/index';
+import type { FileIndexingContext, FileSourceAdapter, FilesJobResult } from '../src/index';
 import type { FakeFile } from './helpers/fake-source';
 import { clock, rig, type Rig } from './helpers/setup';
 
@@ -245,6 +252,174 @@ describe('a file whose text could not be extracted', () => {
     lib.store.upsertPendingExtraction = upsert;
     await lib.pass();
     expect((await lib.store.listPendingExtractions(5)).map((r) => r.object_id)).toEqual([oid('s1')]);
+  });
+});
+
+describe('a file whose extraction job failed', () => {
+  const PPTX = 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
+  const slides = (id: string): FakeFile => ({ id, name: `${id}.pptx`, mime: PPTX, size: 1000 });
+  const DONE: FilesJobResult = { status: 'done', result: { ok: true, text: 'slide text' } };
+
+  /** One deck in a library. Like the platform, extract serves a failed job's
+   *  error once under the same token before it starts the job again. */
+  async function oneDeck() {
+    const lib = await library([slides('s1')]);
+    lib.src.binary.set('s1', new TextEncoder().encode('slides'));
+    lib.adapter.extractJobToken = async (o) => `job:${o.objectID}:${o.modifiedAt}`;
+    const files = lib.fp.env.SPRIGR!.files!;
+    const extract = files.extract!.bind(files);
+    let started = 0;
+    files.extract = async (input) => {
+      const job = lib.fp.jobs.get(input.job_token!);
+      if (job?.status === 'error') {
+        lib.fp.jobs.delete(input.job_token!);
+        throw new Error('env.SPRIGR.files.extract failed: 422 job failed (callRef 0a1b2c)');
+      }
+      if (!job) {
+        started++;
+        lib.fp.jobs.set(input.job_token!, { status: 'running' });
+      }
+      return extract(input);
+    };
+    const jobRow = async () => (await lib.store.listPendingExtractions(5))[0];
+    /** The jobs end this way, and the app polls them. */
+    const settle = async (result: FilesJobResult | null) => {
+      const row = await jobRow();
+      if (row && result) lib.fp.jobs.set(row.job_token, result);
+      else if (row) lib.fp.jobs.delete(row.job_token);
+      await drainPendingExtractions(lib.store, lib.fp.env);
+    };
+    return { lib, jobRow, settle, started: () => started };
+  }
+
+  it.each<[string, FilesJobResult | null]>([
+    ['with an error', { status: 'error' }],
+    ['and the platform forgot it', null],
+  ])('once, %s: the unchanged file gets its text later', async (_how, result) => {
+    const { lib, settle } = await oneDeck();
+    await lib.pass();
+    await settle(result);
+    await lib.pass();
+    await lib.pass();
+    await settle(DONE);
+    expect(lib.row('s1').content).toBe('slide text');
+    expect(await lib.queued()).toEqual([]);
+  });
+
+  it('by never ending: it is started again', async () => {
+    const { lib, jobRow, settle } = await oneDeck();
+    await lib.pass();
+    for (let i = 0; i < MAX_EXTRACTION_ATTEMPTS; i++) await settle({ status: 'running' });
+    expect(await jobRow()).toBeUndefined();
+    await lib.pass();
+    await settle(DONE);
+    expect(lib.row('s1').content).toBe('slide text');
+  });
+
+  it('every time: it is given up on, until the file changes', async () => {
+    const { lib, settle, started } = await oneDeck();
+    for (let i = 0; i < 30; i++) {
+      await lib.pass();
+      await settle({ status: 'error' });
+    }
+    expect(started()).toBe(MAX_CONTENT_FILL_ATTEMPTS);
+    expect(await lib.queued()).toEqual([]);
+    lib.src.files.set('s1', { ...lib.src.files.get('s1')!, modifiedAt: '2026-10-05T00:00:00Z' });
+    await lib.pass();
+    await settle(DONE);
+    expect(lib.row('s1').content).toBe('slide text');
+  });
+
+  it('and was removed while the job was polled: it does not come back', async () => {
+    const { lib, jobRow } = await oneDeck();
+    await lib.pass();
+    const id = (await jobRow())!.object_id;
+    lib.fp.env.SPRIGR!.files!.job = async () => {
+      await lib.store.deletePendingExtraction(id);
+      return { status: 'error' };
+    };
+    await drainPendingExtractions(lib.store, lib.fp.env);
+    expect(await lib.store.listPendingExtractionsFor([id])).toEqual([]);
+  });
+
+  it('on the main walk: the row is dropped, as before', async () => {
+    const r = await rig('delta');
+    r.src.put({ ...slides('m1'), perms: [] });
+    r.src.binary.set('m1', new TextEncoder().encode('slides'));
+    await indexActorFiles(r.adapter, r.store, r.fp.env, r.scope);
+    const [row] = await r.store.listPendingExtractions(5);
+    expect(row).toBeDefined();
+    r.fp.jobs.set(row!.job_token, { status: 'error' });
+    await drainPendingExtractions(r.store, r.fp.env);
+    expect(await r.store.listPendingExtractionsFor([row!.object_id])).toEqual([]);
+  });
+
+  it('for an older version while the new one waited its turn: the new text still lands', async () => {
+    const { lib, settle } = await oneDeck();
+    await lib.pass();
+    lib.src.files.set('s1', { ...lib.src.files.get('s1')!, modifiedAt: '2026-10-05T00:00:00Z' });
+    // No time for text in this pass, so the changed file cannot be read.
+    await lib.pass({ contentFillBudgetMs: 0, binaryStartReserveMs: 1_000_000, deadline: { at: Date.now() + 60_000 } });
+    await settle({ status: 'done', result: { ok: true, text: 'old slides' } });
+    await lib.pass();
+    await settle(DONE);
+    expect(lib.row('s1').content).toBe('slide text');
+  });
+});
+
+describe('a file still listed that the source would not give up once', () => {
+  it.each([404, 410])('its download answered %i: it is tried again', async (status) => {
+    const lib = await library([pdf('p1')]);
+    lib.src.binary.set('p1', new TextEncoder().encode('pdf text'));
+    const download = lib.adapter.downloadBinary!;
+    lib.adapter.downloadBinary = async () => new Response('no', { status });
+    await lib.pass(); // the listing and the fill both get that answer
+    lib.adapter.downloadBinary = download;
+    await lib.pass();
+    expect(lib.row('p1').content).toBe('pdf text');
+  });
+
+  it('its re-read said it was gone: it is tried again, and not for ever', async () => {
+    const lib = await library([text('a')]);
+    let reads = 0;
+    let gone = true;
+    lib.adapter.refetchEntry = async (o) => {
+      reads++;
+      return gone ? null : lib.src.files.get(String(o.itemId))!;
+    };
+    const download = lib.adapter.downloadText!;
+    lib.adapter.downloadText = async () => {
+      throw new Error('fetch failed');
+    };
+    await lib.pass();
+    lib.adapter.downloadText = download;
+    gone = false;
+    await lib.pass();
+    expect(lib.row('a').content).toBe('body a');
+
+    gone = true;
+    reads = 0;
+    lib.adapter.downloadText = async () => {
+      throw new Error('fetch failed');
+    };
+    lib.src.files.set('a', { ...lib.src.files.get('a')!, modifiedAt: '2026-10-05T00:00:00Z' });
+    for (let i = 0; i < 12; i++) await lib.pass();
+    expect(reads).toBe(MAX_CONTENT_FILL_ATTEMPTS);
+    expect(await lib.queued()).toEqual([]);
+  });
+
+  it('nobody could see it when its text was fetched: it is read once they can', async () => {
+    const lib = await library([text('a')]);
+    lib.adapter.refetchEntry = async (o) => ({ ...lib.src.files.get(String(o.itemId))!, perms: undefined });
+    const download = lib.adapter.downloadText!;
+    lib.adapter.downloadText = async () => {
+      throw new Error('fetch failed');
+    };
+    await lib.pass(); // queued, then the fill finds no principal and drops it
+    expect(await lib.queued()).toEqual([]);
+    lib.adapter.downloadText = download;
+    await lib.pass();
+    expect(lib.row('a').content).toBe('body a');
   });
 });
 
