@@ -549,7 +549,7 @@ async function indexScope<TEntry, TEnv extends FileIndexingEnv>(
             mimeByObjectId,
             budget: extractBudget,
             throttled,
-            retryUnreadable: true,
+            relistedScope: sc.id,
             ...(scopeEnrichDeadline ? { deadline: scopeEnrichDeadline } : {}),
             ...(budget.binaryStartReserveMs !== undefined ? { binaryStartReserveMs: budget.binaryStartReserveMs } : {}),
           });
@@ -558,7 +558,10 @@ async function indexScope<TEntry, TEnv extends FileIndexingEnv>(
           fillRecordFailed ??= scopeEnriched.recordFailed;
           objects.push(...toImport);
           if (files) {
-            for (const o of toImport) files.set(o, kindOf(o));
+            // One left to a job that may be reading an older version is not
+            // remembered: the next listing asks for its text again.
+            const left = new Set(scopeEnriched.leftToJob);
+            for (const o of toImport) if (!left.has(o.objectID)) files.set(o, kindOf(o));
             knownFiles.push(files);
           }
           result.walked.push(sc.id);

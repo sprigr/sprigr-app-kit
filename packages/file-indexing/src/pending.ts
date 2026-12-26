@@ -7,11 +7,11 @@
 
 import type { Deadline } from '@sprigr/apps-fetch-budget';
 import { capText } from './content';
-import { isContentFillToken } from './content-fill';
+import { MAX_CONTENT_FILL_ATTEMPTS, contentFillToken, isContentFillToken, parseRelistedFormat, relistedFormat } from './content-fill';
 import { isPurgePendingToken } from './purge-pending';
 import { importFileObjects, partitionValidObjects } from './import';
 import { EXTRACTION_DRAIN_BUDGET_MS, MIN_ITEM_BUDGET_MS, remainingBudgetMs } from './tick-budget';
-import type { FileIndexingEnv, FileIndexingStore, IndexedFileObject } from './types';
+import type { FileIndexingEnv, FileIndexingStore, IndexedFileObject, PendingExtractionRow } from './types';
 
 /** Pending rows polled per drain (one files.job read each, plus a re-import on success). */
 export const MAX_EXTRACTION_POLLS_PER_RUN = 5;
@@ -78,10 +78,44 @@ export interface DrainOptions {
 }
 
 /**
+ * End a job that gave no text. An extra scope's file goes back to the
+ * content-fill queue of its scope, up to MAX_CONTENT_FILL_ATTEMPTS jobs per
+ * version, because no later listing asks for it (0.2.15); any other row goes.
+ */
+async function endFailedJob(store: FileIndexingStore, row: PendingExtractionRow, label: string): Promise<void> {
+  const relisted = parseRelistedFormat(row.format);
+  const jobFailures = (relisted?.jobFailures ?? 0) + 1;
+  if (!relisted || jobFailures >= MAX_CONTENT_FILL_ATTEMPTS) {
+    await store.deletePendingExtraction(row.object_id);
+    return;
+  }
+  await store.upsertPendingExtraction({
+    objectId: row.object_id,
+    jobToken: contentFillToken(relisted.walkKey),
+    recordJson: row.record_json,
+    format: relistedFormat({ ...relisted, jobFailures }),
+  });
+  console.warn(`${label} pending-extraction drain: ${row.object_id} is queued to be extracted again (${jobFailures} failed job(s))`);
+}
+
+/**
+ * An extra scope's row as it is after the poll, or null when a pass deleted it
+ * or took up a newer version meanwhile (this drain runs outside the pass's
+ * lease). Ending the old job then would lose the newer version's text.
+ */
+async function afterPoll(store: FileIndexingStore, row: PendingExtractionRow): Promise<PendingExtractionRow | null> {
+  if (!parseRelistedFormat(row.format)) return row;
+  const [current] = await store.listPendingExtractionsFor([row.object_id]);
+  if (!current || (current.job_token ?? row.job_token) !== row.job_token) return null;
+  return { ...row, record_json: current.record_json };
+}
+
+/**
  * Poll a bounded batch of deferred jobs and backfill their text. Per row:
  *   - done with text: set content (capped), re-import through the same
  *     validated withAcl path, delete the row;
- *   - error / not_found / too many attempts: delete the row (metadata-only);
+ *   - error / not_found / too many attempts: delete the row (metadata-only),
+ *     or queue an extra scope's file again (endFailedJob);
  *   - still running: bump attempts and leave it.
  * A row whose stored record would fail principal validation can never be
  * imported, so it is dropped rather than polled forever. Never throws; returns
@@ -115,7 +149,8 @@ export async function drainPendingExtractions(
   pending = pending.filter((row) => !isContentFillToken(row.job_token) && !isPurgePendingToken(row.job_token));
   let backfilled = 0;
   let deferred = 0;
-  for (const [i, row] of pending.entries()) {
+  for (const [i, listed] of pending.entries()) {
+    let row = listed;
     // `<= 0` as well as the floor: with minItemMs 0, budgetBelow alone
     // (`remaining < 0`) would start a row at exactly the deadline.
     const left = remainingBudgetMs(deadline, now);
@@ -130,6 +165,9 @@ export async function drainPendingExtractions(
       if (pollMs >= SLOW_EXTRACTION_POLL_MS) {
         console.warn(`${label} pending-extraction drain: slow poll ${pollMs}ms for ${row.object_id}`);
       }
+      const current = await afterPoll(store, row);
+      if (!current) continue;
+      row = current;
       const result = job.status === 'done' ? (job.result as { ok?: boolean; text?: unknown; truncated?: unknown } | undefined) : undefined;
       const text = result && result.ok === true && typeof result.text === 'string' ? result.text : null;
       if (job.status === 'done' && text !== null) {
@@ -141,12 +179,12 @@ export async function drainPendingExtractions(
             `${label} pending-extraction drain: unparseable record_json for ${row.object_id}; dropping:`,
             err instanceof Error ? err.message : String(err),
           );
-          await store.deletePendingExtraction(row.object_id);
+          await endFailedJob(store, row, label);
           continue;
         }
         if (partitionValidObjects([record]).valid.length === 0) {
           console.warn(`${label} pending-extraction drain: stored record for ${row.object_id} fails principal validation; dropping`);
-          await store.deletePendingExtraction(row.object_id);
+          await endFailedJob(store, row, label);
           continue;
         }
         // A slow poll can end past the deadline: leave the row queued rather
@@ -165,7 +203,7 @@ export async function drainPendingExtractions(
         console.warn(
           `${label} pending-extraction drain: dropping ${row.object_id} (status=${job.status}, attempts=${row.attempts}); file stays metadata-only`,
         );
-        await store.deletePendingExtraction(row.object_id);
+        await endFailedJob(store, row, label);
         continue;
       }
       await store.bumpPendingExtraction(row.object_id);

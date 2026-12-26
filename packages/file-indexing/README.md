@@ -252,7 +252,16 @@ Per row the drain:
 
 A row is dropped (and logged) when the file vanished (`refetchEntry` returned null, or `downloadText` returned `{ missing: true }`), no longer qualifies for text, lost every principal, or its fetch failed `MAX_CONTENT_FILL_ATTEMPTS` (5) times. A walk that imports the file WITH its text drops the row; a deleted file, the reconcile and `purgeActor` drop it as well. A file that already has a platform extraction job or an app's own queue row is never overwritten by a fill.
 
-A binary follows the same rules since 0.2.15. A network error, a 5xx, a storage fault or a failed download is queued and spends an attempt, a 429 waits without spending one, and a 404 or 410 means the file is gone. Before, each of these stored empty text and was not tried again. A document the platform refuses (its 422) is retried too, except on the main walk, where it stays without text so an app can try its own reader (Dropbox's OCR). An app with its own reader should know that a binary queued for a passing failure has a fill row, so it is not offered to that reader on that pass, and a fill that finds no text imports nothing. A document that was read and holds no text, such as a scan, is not retried.
+Binaries (0.2.15): **the main walk does not queue a binary it could not read**, whatever the reason. The file is imported without text and without a row, so an app can try its own reader at once (Dropbox's OCR). A binary that was queued because the pass ran out of time or extractions is retried by the drain like any other file.
+
+An extra scope's files are not read again until they change, so nothing else would come back for them:
+
+- a binary that gave no text is queued whatever the reason: a network error, a 5xx, a storage fault, a failed download, a document the platform refused. Each try spends an attempt. A 429 from the source waits without spending one; a 429 from the platform's extract call spends one;
+- "the file is gone" (a 404, a 410, or `null` from `refetchEntry`) is retried too, because the scope still lists the file;
+- an extraction job that ends without text (`error`, `not_found`, or too many polls) puts the file back in the queue, up to `MAX_CONTENT_FILL_ATTEMPTS` jobs per version;
+- a row dropped because no principal may see the file, or because it no longer qualifies, also forgets the file's version, so the next listing that shows it reads it again.
+
+A document that was read and holds no text, such as a scan, is not retried.
 
 Show the backlog. `outcome.contentPending` (and `countPendingContentFills(store, scope)` for a status tool) is the number of files of that scope still searchable by name only; `describeContentPending(n)` gives the sentence for the agent reading the status ("12 files are searchable by name only until their text is processed; a search by what a file says can miss it until then, so read the file itself before saying its text does not exist."). An app that reports "ok" while this is above zero tells agents the text does not exist.
 
@@ -364,14 +373,15 @@ It purges nothing, and says why in `purgeSkipped`, when the rows cannot be told 
 
 ## Upgrading to 0.2.15
 
-0.2.15 needs no migration and no code change. Points 1 to 5 only affect an adapter with `extraScopes`; point 6 affects every app. Before it, every pass imported each listed file again without its text and queued it again, so a large library never kept its text.
+0.2.15 needs no migration and no code change. Points 1 to 6 only affect an adapter with `extraScopes`; point 7 affects every app. Before it, every pass imported each listed file again without its text and queued it again, so a large library never kept its text.
 
 1. **The first pass after the upgrade still treats every file as changed once.** After that, only new and changed files are read.
 2. **Every stored field counts**, so a rename or a move reads the file again. A permission change does not.
 3. **A file whose text came back empty, or whose fill was dropped after `MAX_CONTENT_FILL_ATTEMPTS`, is tried again only when it changes**, the same as on the main walk. Before, the next listing tried it again.
 4. **It needs `env.SPRIGR.data.partialUpdate`** and a store with the content-fill methods (`createD1FileIndexingStore` has them). Without them, extra scopes behave as in 0.2.12.
 5. **What it stores:** one row per scope in the pending-extraction table, about 12 bytes per file for up to `MAX_KNOWN_FILES_PER_SCOPE` (100,000) files, rewritten only when a file changed. Its token starts with `content-fill:`, so an app that leaves content fills out of its own listing leaves this out too. `purgeActor` and `store.enable` drop it.
-6. **A binary whose extraction failed is queued and retried** up to `MAX_CONTENT_FILL_ATTEMPTS` times instead of being stored without text (see "Content fills"). `extractBinaryFileContent` says why in `failure`, and `fetchObjectContent` can answer `unreadable`.
+6. **A binary whose extraction failed, or whose extraction job did, is queued and retried** up to `MAX_CONTENT_FILL_ATTEMPTS` times (see "Content fills"). The `format` of these files' pending rows starts with `relisted:`; a custom store must keep it as written.
+7. **A binary the content-fill drain fails to read is retried** instead of being dropped as empty. On the main walk itself nothing changes. `extractBinaryFileContent` says why in `failure`, and `fetchObjectContent` can answer `unreadable`.
 
 ## API
 

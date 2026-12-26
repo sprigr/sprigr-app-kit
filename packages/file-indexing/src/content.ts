@@ -23,7 +23,7 @@
 import { deleteAppFile, hmacSha256Hex, randomHex, resolveInstallBridge } from '@sprigr/apps-app-sdk';
 import type { ExtractFormat, FileIndexingContext, FileSourceAdapter, FileIndexingStore, IndexedFileObject } from './types';
 import { deadlinePassed, remainingBudgetMs, type Deadline } from './tick-budget';
-import { isThrottleError, recordContentFills } from './content-fill';
+import { isThrottleError, recordContentFills, relistedFormat, storeSupportsContentFills } from './content-fill';
 
 /** Only TEXT-LIKE files at or under this many bytes are downloaded. */
 export const MAX_CONTENT_BYTES = 256 * 1024;
@@ -372,12 +372,15 @@ export interface EnrichSummary {
   deferredDeadline: number;
   /** Eligible files not asked because their throttle key answered 429. */
   skippedThrottled: number;
-  /** Fetches that failed for a reason that may pass (0.1.2; binaries too
+  /** Fetches that failed and are queued (0.1.2; an extra scope's binaries too
    *  since 0.2.15). */
   failed: number;
   /** Files recorded for a later content fill (0.1.2, sprigr-apps#2702): the
    *  deadline, budget and throttle deferrals above plus the failed fetches. */
   recorded: number;
+  /** Files not recorded because an extraction job already waits for them
+   *  (0.2.15). It may be reading an older version. */
+  leftToJob?: string[];
   /** Set when the content-fill rows could not be written. The rows it names
    *  would import with no text and nothing would come back for them, so the
    *  indexing pass treats it as a failure and keeps its cursor. */
@@ -502,10 +505,11 @@ export async function enrichObjectsWithContent<TEntry>(
     /** 0.1.4 (sprigr-team#10300): do not START a binary extraction with less
      *  than this left before `deadline`; record it for a content fill. */
     binaryStartReserveMs?: number;
-    /** 0.2.15: also queue a document the platform refused. The extra scopes
-     *  do, because nothing else tries their files again. The main walk does
-     *  not: Dropbox sends a PDF refused there to its own OCR. */
-    retryUnreadable?: boolean;
+    /** 0.2.15: the extra scope that lists these files. Its files are not read
+     *  again until they change, so every binary that gave no text is queued,
+     *  whatever the reason. The main walk leaves such a binary without text and
+     *  without a row: Dropbox sends a PDF in that state to its own OCR. */
+    relistedScope?: string;
   } = {},
 ): Promise<EnrichSummary> {
   const label = adapter.logLabel ?? '[file-indexing]';
@@ -568,13 +572,16 @@ export async function enrichObjectsWithContent<TEntry>(
       continue;
     }
     obj.content = '';
+    const scopeId = opts.relistedScope;
+    if (kind.kind === 'binary' && scopeId === undefined && got.status !== 'job') continue;
     if (got.status === 'throttled') {
       throttled.add(throttleKey);
       console.warn(`${label} ${throttleKey} is rate-limited (429); skipping content fetches for its remaining items this run`);
       waiting.push({ object: obj, mime });
       continue;
     }
-    if (got.status === 'failed' || (got.status === 'unreadable' && opts.retryUnreadable)) {
+    // 'missing' on the main walk: the walk's own deletion handles it.
+    if (got.status === 'failed' || got.status === 'unreadable' || (got.status === 'missing' && scopeId !== undefined)) {
       failed++;
       waiting.push({ object: obj, mime });
       continue;
@@ -585,7 +592,12 @@ export async function enrichObjectsWithContent<TEntry>(
           objectId: obj.objectID,
           jobToken: got.jobToken,
           recordJson: JSON.stringify(obj),
-          format: kind.kind === 'binary' ? kind.format : mime,
+          format:
+            scopeId !== undefined && ctx.walkKey && storeSupportsContentFills(store)
+              ? relistedFormat({ walkKey: ctx.walkKey, scopeId, mime, jobFailures: 0 })
+              : kind.kind === 'binary'
+                ? kind.format
+                : mime,
         });
       } catch (err) {
         console.warn(
@@ -596,8 +608,6 @@ export async function enrichObjectsWithContent<TEntry>(
         waiting.push({ object: obj, mime });
       }
     }
-    // 'missing': the source says the file is gone; the walk's deletion handles it.
-    // 'unreadable' without retryUnreadable: the row stays without text.
   }
   if (deferredDeadline > 0) {
     console.warn(
@@ -614,9 +624,14 @@ export async function enrichObjectsWithContent<TEntry>(
   }
   let recorded = 0;
   let recordFailed: string | undefined;
+  let leftToJob: string[] = [];
   if (waiting.length > 0 && opts.recordDeferred !== false) {
-    const r = await recordContentFills(store, ctx, waiting, { label });
+    const r = await recordContentFills(store, ctx, waiting, {
+      label,
+      ...(opts.relistedScope !== undefined ? { relistedScope: opts.relistedScope } : {}),
+    });
     recorded = r.recorded;
+    leftToJob = r.left ?? [];
     recordFailed = r.error;
   }
   return {
@@ -627,6 +642,7 @@ export async function enrichObjectsWithContent<TEntry>(
     skippedThrottled,
     failed,
     recorded,
+    ...(leftToJob.length > 0 ? { leftToJob } : {}),
     ...(recordFailed !== undefined ? { recordFailed } : {}),
   };
 }

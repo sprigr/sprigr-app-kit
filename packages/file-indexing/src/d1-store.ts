@@ -399,13 +399,13 @@ export function createD1FileIndexingStore(
     },
 
     async listPendingExtractionsFor(objectIds) {
-      const out: Array<Pick<PendingExtractionRow, 'object_id' | 'record_json' | 'job_token'>> = [];
+      const out: Array<Pick<PendingExtractionRow, 'object_id' | 'record_json' | 'job_token' | 'format'>> = [];
       for (let i = 0; i < objectIds.length; i += PENDING_LOOKUP_CHUNK) {
         const chunk = objectIds.slice(i, i + PENDING_LOOKUP_CHUNK);
         const res = await db
-          .prepare(`SELECT object_id, job_token, record_json FROM ${PENDING} WHERE object_id IN (${chunk.map(() => '?').join(', ')})`)
+          .prepare(`SELECT object_id, job_token, record_json, format FROM ${PENDING} WHERE object_id IN (${chunk.map(() => '?').join(', ')})`)
           .bind(...chunk)
-          .all<Pick<PendingExtractionRow, 'object_id' | 'record_json' | 'job_token'>>();
+          .all<Pick<PendingExtractionRow, 'object_id' | 'record_json' | 'job_token' | 'format'>>();
         out.push(...res.results);
       }
       return out;

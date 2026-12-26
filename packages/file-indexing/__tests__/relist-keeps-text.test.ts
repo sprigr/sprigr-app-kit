@@ -12,6 +12,7 @@ import {
   drainPendingExtractions,
   indexActorFiles,
   purgeActor,
+  textKnownToken,
 } from '../src/index';
 import type { FileIndexingContext, FileSourceAdapter, FilesJobResult } from '../src/index';
 import type { FakeFile } from './helpers/fake-source';
@@ -342,6 +343,27 @@ describe('a file whose extraction job failed', () => {
     expect(await lib.store.listPendingExtractionsFor([id])).toEqual([]);
   });
 
+  it.each<[string, FilesJobResult]>([
+    ['ended well', { status: 'done', result: { ok: true, text: 'old slides' } }],
+    ['failed', { status: 'error' }],
+  ])('or %s after a pass took up a newer version: the newer job stays', async (_how, result) => {
+    const { lib, jobRow, settle } = await oneDeck();
+    await lib.pass();
+    const old = (await jobRow())!.job_token;
+    const files = lib.fp.env.SPRIGR!.files!;
+    const poll = files.job!;
+    files.job = async () => {
+      lib.src.files.set('s1', { ...lib.src.files.get('s1')!, modifiedAt: '2026-10-05T00:00:00Z' });
+      await lib.pass();
+      return result;
+    };
+    await drainPendingExtractions(lib.store, lib.fp.env);
+    files.job = poll;
+    expect((await jobRow())?.job_token).not.toBe(old);
+    await settle(DONE);
+    expect(lib.row('s1').content).toBe('slide text');
+  });
+
   it('on the main walk: the row is dropped, as before', async () => {
     const r = await rig('delta');
     r.src.put({ ...slides('m1'), perms: [] });
@@ -406,6 +428,23 @@ describe('a file still listed that the source would not give up once', () => {
     for (let i = 0; i < 12; i++) await lib.pass();
     expect(reads).toBe(MAX_CONTENT_FILL_ATTEMPTS);
     expect(await lib.queued()).toEqual([]);
+  });
+
+  it('it was queued by an older version of the package: the same rules hold', async () => {
+    const lib = await library([pdf('p1')]);
+    lib.src.binary.set('p1', new TextEncoder().encode('pdf text'));
+    const noTime = () => ({ contentFillBudgetMs: 0, binaryStartReserveMs: 1_000_000, deadline: { at: Date.now() + 60_000 } });
+    await lib.pass(noTime());
+    // As 0.2.12 left it: a row that does not say a scope lists it, no versions.
+    await lib.db.prepare('UPDATE ms_pending_extractions SET format = ? WHERE object_id = ?').bind(PDF, oid('p1')).run();
+    await lib.store.deletePendingContentFills!(textKnownToken(lib.store.walkKey(lib.scope)));
+    await lib.pass(noTime());
+    const download = lib.adapter.downloadBinary!;
+    lib.adapter.downloadBinary = async () => new Response('no', { status: 404 });
+    await lib.pass();
+    lib.adapter.downloadBinary = download;
+    await lib.pass();
+    expect(lib.row('p1').content).toBe('pdf text');
   });
 
   it('nobody could see it when its text was fetched: it is read once they can', async () => {
