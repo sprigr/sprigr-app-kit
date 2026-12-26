@@ -152,7 +152,25 @@ export const MAX_GROUP_LENGTH = 80;
 export type ModelProblemReason = (typeof MODEL_PROBLEMS)[number];
 
 export interface ModelProblem { reason: ModelProblemReason; path: string; detail: string }
-export type ModelValidation = { ok: true; model: ReportingModel } | { ok: false; problems: ModelProblem[] };
+export const MODEL_NOTICES = ['unknown_field', 'missing_label'] as const;
+/** Something in an accepted model that the returned one does not hold as sent: a field left out, or a label its key stands in for (#340). */
+export interface ModelNotice { reason: (typeof MODEL_NOTICES)[number]; path: string }
+export type ModelValidation = { ok: true; model: ReportingModel; notices: ModelNotice[] } | { ok: false; problems: ModelProblem[] };
+
+/** The fields each kind of entry can have. One that another entry of its kind takes is not unknown. */
+const FIELDS = {
+  model: ['model_version', 'streams', 'dimensions', 'measures', 'periods'],
+  stream: ['key', 'label', 'table', 'date', 'dimension_keys', 'columns', 'rollups', 'where', 'history'],
+  column: ['key', 'label', 'column'],
+  rollup: ['key', 'table', 'date', 'dimension_keys', 'measure_columns'],
+  filter: ['op', 'rules', 'dimension', 'property', 'cmp', 'values'],
+  history: ['table', 'date', 'dimension_keys', 'columns'],
+  dimension: ['key', 'label', 'table', 'code', 'name', 'properties', 'via', 'group'],
+  via: ['dimension', 'column'],
+  measure: ['key', 'label', 'agg', 'column', 'times', 'dimension', 'stream', 'format', 'snapshot', 'formula'],
+  periods: ['fiscal_year_start_month', 'week_start', 'custom'],
+  period: ['key', 'label', 'from', 'to'],
+} as const;
 
 const KEY_RX = /^[a-z][a-z0-9_]{0,62}$/;
 
@@ -180,6 +198,14 @@ export function validateModel(input: unknown): ModelValidation {
   if (input.model_version !== MODEL_VERSION) {
     return { ok: false, problems: [{ reason: 'unsupported_model_version', path: 'model_version', detail: `this package reads model_version ${MODEL_VERSION}` }] };
   }
+
+  const notices: ModelNotice[] = [];
+  /** Lists the fields of `raw` that its kind of entry does not have. `prefix` is its path and a dot, or empty for the model. */
+  const fields = (raw: Rec, prefix: string, kind: keyof typeof FIELDS): void => {
+    const known: readonly string[] = FIELDS[kind];
+    Object.keys(raw).forEach((name) => { if (raw[name] !== undefined && !known.includes(name)) notices.push({ reason: 'unknown_field', path: `${prefix}${name}` }); });
+  };
+  fields(input, '', 'model');
 
   // A field left out or null is empty. One of another type is a problem, or the save would drop what was sent (#340).
   const listAt = (v: unknown, path: string): unknown[] => {
@@ -213,7 +239,7 @@ export function validateModel(input: unknown): ModelValidation {
     return null;
   };
   const label = (v: unknown, fallback: string, path: string): string => {
-    if (typeof v !== 'string' || v.trim() === '') return fallback;
+    if (typeof v !== 'string' || v.trim() === '') { notices.push({ reason: 'missing_label', path: `${path}.label` }); return fallback; }
     const text = v.trim();
     if (text.length > MAX_LABEL_LENGTH) bad('label_too_long', `${path}.label`, `a label is at most ${MAX_LABEL_LENGTH} characters and this one is ${text.length}`);
     return text;
@@ -230,6 +256,7 @@ export function validateModel(input: unknown): ModelValidation {
   listAt(input.dimensions, 'dimensions').forEach((raw, i) => {
     const path = `dimensions[${i}]`;
     if (!isRec(raw)) { bad('missing_field', path, 'a dimension must be an object'); return; }
+    fields(raw, `${path}.`, 'dimension');
     const k = key(raw.key, `${path}.key`);
     if (k === null || !unique(dimKeys, k, `${path}.key`)) return;
     const dim: ModelDimension = { key: k, label: label(raw.label, k, path), properties: [] };
@@ -245,6 +272,7 @@ export function validateModel(input: unknown): ModelValidation {
     listAt(raw.properties, `${path}.properties`).forEach((rawProp, j) => {
       const propPath = `${path}.properties[${j}]`;
       if (!isRec(rawProp)) { bad('missing_field', propPath, 'a property must be an object'); return; }
+      fields(rawProp, `${propPath}.`, 'column');
       const pk = key(rawProp.key, `${propPath}.key`);
       const column = ident(rawProp.column, `${propPath}.column`);
       if (pk === null || column === null || !unique(propKeys, pk, `${propPath}.key`)) return;
@@ -252,6 +280,7 @@ export function validateModel(input: unknown): ModelValidation {
     });
     if (raw.via !== undefined && raw.via !== null) {
       if (!isRec(raw.via)) { bad('missing_field', `${path}.via`, 'via must be an object'); } else {
+        fields(raw.via, `${path}.via.`, 'via');
         const parent = key(raw.via.dimension, `${path}.via.dimension`);
         const column = ident(raw.via.column, `${path}.via.column`);
         if (parent !== null && column !== null) dim.via = { dimension: parent, column };
@@ -291,6 +320,7 @@ export function validateModel(input: unknown): ModelValidation {
   const streamFilter = (raw: unknown, path: string, depth: number, keys: Record<string, string>): StreamFilter | null => {
     const invalid = (detail: string): null => { bad('stream_filter_invalid', path, detail); return null; };
     if (!isRec(raw)) return invalid('a stream filter is a rule or a group of rules');
+    fields(raw, `${path}.`, 'filter');
     if (raw.rules !== undefined || raw.op !== undefined) {
       if (depth > MAX_STREAM_FILTER_DEPTH) return invalid(`groups nest deeper than ${MAX_STREAM_FILTER_DEPTH} levels`);
       const op = raw.op;
@@ -324,6 +354,7 @@ export function validateModel(input: unknown): ModelValidation {
 
   const streamHistory = (raw: unknown, path: string, keys: Record<string, string>): StreamHistory | null => {
     if (!isRec(raw)) { bad('history_invalid', path, 'a history must be an object'); return null; }
+    fields(raw, `${path}.`, 'history');
     const table = tableName(raw.table, `${path}.table`);
     const date = ident(raw.date, `${path}.date`);
     let ok = table !== null && date !== null;
@@ -352,6 +383,7 @@ export function validateModel(input: unknown): ModelValidation {
   listAt(input.streams, 'streams').forEach((raw, i) => {
     const path = `streams[${i}]`;
     if (!isRec(raw)) { bad('missing_field', path, 'a stream must be an object'); return; }
+    fields(raw, `${path}.`, 'stream');
     const k = key(raw.key, `${path}.key`);
     const table = tableName(raw.table, `${path}.table`);
     const date = ident(raw.date, `${path}.date`);
@@ -368,6 +400,7 @@ export function validateModel(input: unknown): ModelValidation {
     listAt(raw.columns, `${path}.columns`).forEach((rawCol, j) => {
       const colPath = `${path}.columns[${j}]`;
       if (!isRec(rawCol)) { bad('missing_field', colPath, 'a stream column must be an object'); return; }
+      fields(rawCol, `${colPath}.`, 'column');
       const ck = key(rawCol.key, `${colPath}.key`);
       const col = ident(rawCol.column, `${colPath}.column`);
       if (ck === null || col === null || !unique(columnKeys, ck, `${colPath}.key`)) return;
@@ -378,6 +411,7 @@ export function validateModel(input: unknown): ModelValidation {
     listAt(raw.rollups, `${path}.rollups`).forEach((rawRollup, j) => {
       const rollupPath = `${path}.rollups[${j}]`;
       if (!isRec(rawRollup)) { bad('missing_field', rollupPath, 'a rollup must be an object'); return; }
+      fields(rawRollup, `${rollupPath}.`, 'rollup');
       const rk = key(rawRollup.key, `${rollupPath}.key`);
       const rollupTable = tableName(rawRollup.table, `${rollupPath}.table`);
       const rollupDate = ident(rawRollup.date, `${rollupPath}.date`);
@@ -416,6 +450,7 @@ export function validateModel(input: unknown): ModelValidation {
   listAt(input.measures, 'measures').forEach((raw, i) => {
     const path = `measures[${i}]`;
     if (!isRec(raw)) { bad('missing_field', path, 'a measure must be an object'); return; }
+    fields(raw, `${path}.`, 'measure');
     if (raw.snapshot !== undefined && raw.snapshot !== null && typeof raw.snapshot !== 'boolean') bad('wrong_type', `${path}.snapshot`, 'this must be true or false');
     const k = key(raw.key, `${path}.key`);
     if (k === null || !unique(measureKeys, k, `${path}.key`)) return;
@@ -509,6 +544,7 @@ export function validateModel(input: unknown): ModelValidation {
   });
 
   const rawPeriods = recAt(input.periods, 'periods');
+  fields(rawPeriods, 'periods.', 'periods');
   const fiscal = rawPeriods.fiscal_year_start_month === undefined ? 1 : rawPeriods.fiscal_year_start_month;
   if (typeof fiscal !== 'number' || !Number.isInteger(fiscal) || fiscal < 1 || fiscal > 12) bad('bad_fiscal_month', 'periods.fiscal_year_start_month', 'must be a whole number from 1 to 12');
   const weekStart = rawPeriods.week_start === undefined ? 'monday' : rawPeriods.week_start;
@@ -518,6 +554,7 @@ export function validateModel(input: unknown): ModelValidation {
   listAt(rawPeriods.custom, 'periods.custom').forEach((raw, i) => {
     const path = `periods.custom[${i}]`;
     if (!isRec(raw)) { bad('missing_field', path, 'a named period must be an object'); return; }
+    fields(raw, `${path}.`, 'period');
     const k = key(raw.key, `${path}.key`);
     if (k === null || !unique(periodKeys, k, `${path}.key`)) return;
     const { from, to } = raw;
@@ -536,6 +573,7 @@ export function validateModel(input: unknown): ModelValidation {
       measures,
       periods: { fiscal_year_start_month: fiscal as number, week_start: weekStart as 'monday' | 'sunday', custom },
     },
+    notices,
   };
 }
 
