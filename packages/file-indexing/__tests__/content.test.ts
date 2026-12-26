@@ -191,7 +191,7 @@ describe('staging put retry on a transient R2 fault (sprigr-team#13096)', () => 
     const big = new Uint8Array(5 * 1024 * 1024).fill(65);
     const t = await setup({ payload: big, failures: [R2_10001, R2_10001] });
     const got = await t.run();
-    expect(got).toEqual({ text: '' });
+    expect(got).toEqual({ text: '', failure: 'failed' });
     expect(t.downloads()).toBe(2);
     expect(t.puts).toEqual([
       { key: t.puts[0]!.key, stream: true, length: big.byteLength },
@@ -207,7 +207,7 @@ describe('staging put retry on a transient R2 fault (sprigr-team#13096)', () => 
 
   it('does not re-download on a non-transient put error', async () => {
     const t = await setup({ failures: ['put: payload_too_large (413)'] });
-    expect(await t.run()).toEqual({ text: '' });
+    expect(await t.run()).toEqual({ text: '', failure: 'failed' });
     expect(t.downloads()).toBe(1);
     expect(t.puts).toHaveLength(1);
     expect(warned(t.warn)).toContain('[stage=put branch=stream attempt=1 redownload=not-run]; leaving content empty');
@@ -216,7 +216,7 @@ describe('staging put retry on a transient R2 fault (sprigr-team#13096)', () => 
 
   it('leaves a buffered put to the bridge retry: no re-download', async () => {
     const t = await setup({ declareLength: false, failures: [R2_10001] });
-    expect(await t.run()).toEqual({ text: '' });
+    expect(await t.run()).toEqual({ text: '', failure: 'failed' });
     expect(t.downloads()).toBe(1);
     expect(t.puts.map((p) => p.stream)).toEqual([false]);
     expect(warned(t.warn)).toContain('[stage=put branch=buffered attempt=1 redownload=not-run]');
@@ -224,14 +224,14 @@ describe('staging put retry on a transient R2 fault (sprigr-team#13096)', () => 
 
   it('does not re-download past the tick deadline', async () => {
     const t = await setup({ failures: [R2_10001], deadlinePassed: true });
-    expect(await t.run()).toEqual({ text: '' });
+    expect(await t.run()).toEqual({ text: '', failure: 'failed' });
     expect(t.downloads()).toBe(1);
     expect(warned(t.warn)).toContain('[stage=put branch=stream attempt=1 redownload=skipped-deadline]');
   });
 
   it('names a failed re-download and its status', async () => {
     const t = await setup({ failures: [R2_10001], redownloadStatus: 404 });
-    expect(await t.run()).toEqual({ text: '' });
+    expect(await t.run()).toEqual({ text: '', failure: 'failed' });
     expect(t.downloads()).toBe(2);
     expect(t.puts).toHaveLength(1);
     expect(warned(t.warn)).toContain('[stage=download branch=stream attempt=1 redownload=download-failed redownload_status=404]');

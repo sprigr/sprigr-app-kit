@@ -614,6 +614,14 @@
       ],
       "required": false,
       "reason": "Optional smoke-test ping to the hello-marketplace fixture, demonstrating an app-to-app dependency grant."
+    },
+    {
+      "app": "shopify",
+      "tools": [
+        "shopify_list_orders"
+      ],
+      "required": false,
+      "reason": "Lets the showcase app read recent Shopify orders to match them to an Acme deal. Optional: skipped when Shopify is not installed."
     }
   ],
   "integration_dependencies": [

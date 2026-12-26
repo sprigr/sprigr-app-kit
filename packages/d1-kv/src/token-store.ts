@@ -38,7 +38,7 @@
  *
  * Migration, and why nothing existing breaks:
  *
- *   - Encrypted values carry a `sprigr.enc.v1.` prefix. Anything
+ *   - Encrypted values carry a `sprigr.enc.v<n>.` prefix. Anything
  *     without it is a pre-existing cleartext row.
  *   - `get` decrypts a prefixed value and returns an unprefixed one
  *     unchanged, so every currently-connected install keeps working
@@ -54,7 +54,7 @@
  */
 
 import type { D1Like } from './types';
-import { ENVELOPE_PREFIX, decryptValue, encryptValue, isEncryptedValue } from './token-crypto';
+import { ANY_ENVELOPE_LIKE, decryptValue, encryptValue, isEncryptedValue } from './token-crypto';
 
 export interface TokenStore {
   get(key: string): Promise<string | null>;
@@ -85,8 +85,10 @@ export type TokenStoreEncryption =
    * re-seal a legacy row on read. The end state for every app.
    * `kek` is the install's key-encryption secret; an absent or empty
    * one throws on first use rather than degrading to cleartext.
+   * `secondaryKek` is a second key to read with while the install's key is
+   * being replaced; writes use `kek` alone.
    */
-  | { mode: 'encrypt'; kek: string | undefined }
+  | { mode: 'encrypt'; kek: string | undefined; secondaryKek?: string | undefined }
   /**
    * Read sealed rows, keep writing cleartext. The rollback-safe step
    * between "nothing understands the envelope" and `encrypt`: after
@@ -94,7 +96,7 @@ export type TokenStoreEncryption =
    * flipping to `encrypt` can no longer be rolled back into a reader
    * that would hand ciphertext to a provider.
    */
-  | { mode: 'decrypt-only'; kek: string | undefined }
+  | { mode: 'decrypt-only'; kek: string | undefined; secondaryKek?: string | undefined }
   /**
    * No crypto. Reserved for stores that hold no credential material.
    * `reason` is mandatory and exists to make this a decision somebody
@@ -116,6 +118,7 @@ export function makeD1TokenStore(opts: MakeD1TokenStoreOpts): D1TokenStore {
   assertEncryption(table, encryption);
 
   const kek = encryption.mode === 'cleartext' ? undefined : encryption.kek;
+  const secondaryKek = encryption.mode === 'cleartext' ? undefined : encryption.secondaryKek;
   const sealsWrites = encryption.mode === 'encrypt';
   const readsSealed = encryption.mode !== 'cleartext';
 
@@ -164,7 +167,7 @@ export function makeD1TokenStore(opts: MakeD1TokenStoreOpts): D1TokenStore {
         );
       }
 
-      return decryptValue(kek, stored, `${table}.${key}`);
+      return decryptValue(kek, stored, `${table}.${key}`, { secondaryKek });
     },
 
     async put(key, value) {
@@ -183,7 +186,7 @@ export function makeD1TokenStore(opts: MakeD1TokenStoreOpts): D1TokenStore {
       // One row past the limit tells the caller whether another call is needed.
       const { results } = await db
         .prepare(`SELECT key, value FROM ${table} WHERE value NOT LIKE ? LIMIT ?`)
-        .bind(`${ENVELOPE_PREFIX}%`, n + 1)
+        .bind(ANY_ENVELOPE_LIKE, n + 1)
         .all<{ key: string; value: string }>();
       let sealed = 0;
       for (const row of results.slice(0, n)) {

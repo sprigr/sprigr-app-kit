@@ -94,7 +94,7 @@ export interface FileIndexingEnv {
   SPRIGR?: {
     data?: FileIndexingDataApi;
     files?: FileIndexingFilesApi;
-    emit?(event: string, payload: unknown): Promise<unknown>;
+    emit?(event: string, payload: unknown, opts?: { dedupId?: string }): Promise<unknown>;
     acl?: AclIdentityBridge;
     /** `env.SPRIGR.log` (sprigr-team#7154): one Analytics Engine row per
      *  entry. The pass logs its content-fill outcome through it when present
@@ -489,10 +489,10 @@ export interface FileIndexingStore {
   listPendingExtractions(limit: number): Promise<PendingExtractionRow[]>;
   /** `job_token` is returned by createD1FileIndexingStore since 0.1.2; a store
    *  that leaves it out still works (an unknown token is treated as a job,
-   *  so a content fill never overwrites it). */
+   *  so a content fill never overwrites it). `format` likewise, since 0.2.15. */
   listPendingExtractionsFor(
     objectIds: string[],
-  ): Promise<Array<Pick<PendingExtractionRow, 'object_id' | 'record_json'> & { job_token?: string }>>;
+  ): Promise<Array<Pick<PendingExtractionRow, 'object_id' | 'record_json'> & { job_token?: string; format?: string }>>;
   refreshPendingExtractionRecord(objectId: string, recordJson: string): Promise<void>;
   bumpPendingExtraction(objectId: string): Promise<void>;
   deletePendingExtraction(objectId: string): Promise<void>;
@@ -512,6 +512,9 @@ export interface FileIndexingStore {
   /** Rows carrying exactly this token, least recently touched first. */
   listPendingContentFills?(jobToken: string, limit: number): Promise<PendingExtractionRow[]>;
   countPendingContentFills?(jobToken: string): Promise<number>;
+  /** 0.2.13: rows per token, in one read. Without it a pass lists its owed
+   *  imports instead of counting them. */
+  countPendingByToken?(jobTokens: string[]): Promise<Map<string, number>>;
   deletePendingContentFills?(jobToken: string): Promise<void>;
 }
 

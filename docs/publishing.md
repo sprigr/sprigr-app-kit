@@ -45,6 +45,8 @@ Each package builds with `pnpm build` (tsup: single-file ESM + `.d.ts`); `prepub
 
 Apps must pin **exact** versions (`"@sprigr/apps-oauth-utils": "0.1.0"`, no caret). The marketplace build-runner runs `npm install` per install build; a caret range would roll a new helper version into production installs with no app change, no version bump, and no review. Upgrading a helper is a deliberate app release: bump the pin, bump the app version, publish.
 
+To see what a move brings, run `pnpm changelog packages/<name> --since <your pin>` in a full clone of this repo. The same list, for every version, ships in the package as `dist/CHANGELOG.md`. It is read from the pull requests merged to `main`, so nobody writes it: give a pull request a title a consumer can judge an upgrade by.
+
 ## Relationship to vendoring
 
 npm is the mechanism; the `sprigrVendor` + `pnpm sync:vendor` source mirror is the fallback for a package that cannot be published. Nothing in `packages/` is in that position today, so a new app should reach for the npm dependency.

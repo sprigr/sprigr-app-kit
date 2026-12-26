@@ -12,10 +12,15 @@
  * for an `auto_generate` secret) or a passphrase; both collapse to the
  * same shape after SHA-256.
  *
- * Envelope: `sprigr.enc.v1.<base64 iv>.<base64 ciphertext+tag>`.
+ * Envelopes:
+ *   v1 (written): `sprigr.enc.v1.<base64 iv>.<base64 ciphertext+tag>`
+ *   v2 (read only for now): `sprigr.enc.v2.<key id>.<base64 iv>.<base64 ciphertext+tag>`
  * The prefix is what lets a reader tell an encrypted value from a
  * pre-existing cleartext one without a schema change or a backfill, which
- * is the whole migration story (see token-store.ts).
+ * is the whole migration story (see token-store.ts). v2 names the key it was
+ * sealed with (#283); its header is the AES-GCM additional data, so the id
+ * cannot be changed without failing the open. Nothing writes v2 until every
+ * reader understands it.
  *
  * WebCrypto only. This runs on Cloudflare Workers, so there is no
  * `node:crypto` available and none is imported.
@@ -28,12 +33,27 @@ const AES_KEY_BITS = 256;
 const IV_BYTES = 12;
 const KEK_MIN_BYTES = 16;
 
-/**
- * Envelope marker. Bumping the version means bumping this constant and
- * teaching `decryptValue` to dispatch on it; `isEncryptedValue` stays the
- * cheap "is this ours at all" test.
- */
+/** The envelope `encryptValue` writes. To test a stored value, use `isEncryptedValue`. */
 export const ENVELOPE_PREFIX = 'sprigr.enc.v1.';
+
+const V2_PREFIX = 'sprigr.enc.v2.';
+const V2_BODY_RX = /^([0-9a-f]{16})\.([^.]+)\.([^.]+)$/;
+
+/**
+ * SQL LIKE pattern for a value sealed in any version, so a sweep for
+ * cleartext rows cannot pick up a sealed one and seal it twice.
+ */
+export const ANY_ENVELOPE_LIKE = 'sprigr.enc.v%';
+const ANY_ENVELOPE_RX = /^sprigr\.enc\.v\d+\./;
+
+/** Hashed in front of the key for its id, so the id is never the AES key itself. */
+const KEY_ID_DOMAIN = 'sprigr.enc.key-id:';
+const KEY_ID_BYTES = 8;
+
+interface DerivedKey {
+  aes: CryptoKey;
+  id: string;
+}
 
 /**
  * Per-isolate derived-key cache, keyed by the raw KEK string.
@@ -42,21 +62,25 @@ export const ENVELOPE_PREFIX = 'sprigr.enc.v1.';
  * token read is pure overhead. The cache holds a non-extractable CryptoKey,
  * so the derived key cannot be read back out of it.
  */
-const derivedKeys = new Map<string, Promise<CryptoKey>>();
+const derivedKeys = new Map<string, Promise<DerivedKey>>();
 
-/** True when `value` carries our envelope and must be decrypted before use. */
+/**
+ * True when `value` carries our envelope, in any version, and must be
+ * decrypted before use. A version this package cannot read still answers
+ * true: `decryptValue` then throws, where false would pass it on as a token.
+ */
 export function isEncryptedValue(value: string): boolean {
-  return value.startsWith(ENVELOPE_PREFIX);
+  return ANY_ENVELOPE_RX.test(value);
 }
 
 /**
- * Derive the AES-GCM key for a KEK.
+ * Derive the AES-GCM key for a KEK, and the id that names it.
  *
  * Throws when the KEK is absent or too short. Callers surface that as a
  * startup-shaped failure: an install with no KEK must fail loudly rather
  * than quietly writing cleartext.
  */
-export async function deriveKey(kek: string | undefined | null): Promise<CryptoKey> {
+async function deriveKey(kek: string | undefined | null): Promise<DerivedKey> {
   if (typeof kek !== 'string' || kek.trim().length === 0) {
     throw new Error(
       'd1-kv: no key-encryption key was supplied for the token store. ' +
@@ -76,13 +100,14 @@ export async function deriveKey(kek: string | undefined | null): Promise<CryptoK
       );
     }
     const digest = await crypto.subtle.digest('SHA-256', material as unknown as BufferSource);
-    return crypto.subtle.importKey(
+    const aes = await crypto.subtle.importKey(
       'raw',
       digest,
       { name: 'AES-GCM', length: AES_KEY_BITS },
       /* extractable */ false,
       ['encrypt', 'decrypt'],
     );
+    return { aes, id: await keyIdOf(material) };
   })();
 
   // Cache the promise, not the resolved key, so concurrent reads share one
@@ -92,9 +117,18 @@ export async function deriveKey(kek: string | undefined | null): Promise<CryptoK
   return promise;
 }
 
-/** Encrypt `plaintext` into the versioned envelope. */
+async function keyIdOf(material: Uint8Array): Promise<string> {
+  const domain = new TextEncoder().encode(KEY_ID_DOMAIN);
+  const input = new Uint8Array(domain.byteLength + material.byteLength);
+  input.set(domain);
+  input.set(material, domain.byteLength);
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', input as unknown as BufferSource));
+  return Array.from(digest.subarray(0, KEY_ID_BYTES), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/** Encrypt `plaintext` into the v1 envelope. Takes one key: writes never use a second one. */
 export async function encryptValue(kek: string | undefined | null, plaintext: string): Promise<string> {
-  const key = await deriveKey(kek);
+  const { aes: key } = await deriveKey(kek);
   const iv = crypto.getRandomValues(new Uint8Array(IV_BYTES));
   const bytes = new TextEncoder().encode(plaintext);
   const sealed = await crypto.subtle.encrypt(
@@ -106,7 +140,10 @@ export async function encryptValue(kek: string | undefined | null, plaintext: st
 }
 
 /**
- * Decrypt a value carrying the envelope.
+ * Decrypt a value carrying the envelope, v1 or v2.
+ *
+ * A v2 value opens with the key it names. A v1 value names none, so it is
+ * tried with `kek` and then with `secondaryKek`.
  *
  * `label` is used only to make the error message locatable (table.key). It
  * must never be the value itself: a thrown message can end up in an audit
@@ -117,38 +154,88 @@ export async function decryptValue(
   kek: string | undefined | null,
   stored: string,
   label: string,
+  opts: DecryptOptions = {},
 ): Promise<string> {
   if (!isEncryptedValue(stored)) return stored;
-  const body = stored.slice(ENVELOPE_PREFIX.length);
-  const dot = body.indexOf('.');
-  if (dot <= 0 || dot === body.length - 1) {
-    throw new Error(`d1-kv: ${label} carries a malformed encryption envelope.`);
+  const { keyId, iv, ct, header } = parseEnvelope(stored, label);
+  let keys = [await deriveKey(kek)];
+  if (hasKey(opts.secondaryKek)) keys.push(await deriveKey(opts.secondaryKek));
+  if (keyId !== null) {
+    keys = keys.filter((k) => k.id === keyId);
+    if (keys.length === 0) {
+      throw new Error(
+        `d1-kv: ${label} is sealed with a key this install does not hold. ` +
+          'Reconnect the integration to mint fresh credentials.',
+      );
+    }
   }
-  const key = await deriveKey(kek);
-  let ivBytes: Uint8Array;
-  let ctBytes: Uint8Array;
-  try {
-    ivBytes = fromB64(body.slice(0, dot));
-    ctBytes = fromB64(body.slice(dot + 1));
-  } catch {
-    throw new Error(`d1-kv: ${label} carries a malformed encryption envelope.`);
+  const params = {
+    name: 'AES-GCM',
+    iv: iv as unknown as BufferSource,
+    ...(header === null ? {} : { additionalData: new TextEncoder().encode(header) as unknown as BufferSource }),
+  };
+  for (const key of keys) {
+    try {
+      const plain = await crypto.subtle.decrypt(params, key.aes, ct as unknown as BufferSource);
+      return new TextDecoder().decode(plain);
+    } catch {
+      // Wrong key or an altered value: try the next key, then throw below.
+    }
   }
-  try {
-    const plain = await crypto.subtle.decrypt(
-      { name: 'AES-GCM', iv: ivBytes as unknown as BufferSource },
-      key,
-      ctBytes as unknown as BufferSource,
-    );
-    return new TextDecoder().decode(plain);
-  } catch {
-    // AES-GCM authentication failed: wrong KEK, or the row was altered.
-    // Deliberately no ciphertext and no key material in the message.
-    throw new Error(
-      `d1-kv: could not decrypt ${label}. The value is AES-GCM sealed but the ` +
-        'install key does not match it, or the row was modified. ' +
-        'Reconnect the integration to mint fresh credentials.',
-    );
+  // Deliberately no ciphertext and no key material in the message.
+  throw new Error(
+    `d1-kv: could not decrypt ${label}. The value is AES-GCM sealed but the ` +
+      'install key does not match it, or the row was modified. ' +
+      'Reconnect the integration to mint fresh credentials.',
+  );
+}
+
+export interface DecryptOptions {
+  /**
+   * A second key to read with while the install's key is being replaced: the
+   * next key before the switch, the previous one after it. Never used to
+   * write. Absent or blank means there is none.
+   */
+  secondaryKek?: string | undefined | null;
+}
+
+function hasKey(kek: string | undefined | null): kek is string {
+  return typeof kek === 'string' && kek.trim().length > 0;
+}
+
+interface ParsedEnvelope {
+  /** Null for v1, which names no key and authenticates no header. */
+  keyId: string | null;
+  header: string | null;
+  iv: Uint8Array;
+  ct: Uint8Array;
+}
+
+function parseEnvelope(stored: string, label: string): ParsedEnvelope {
+  const malformed = () => new Error(`d1-kv: ${label} carries a malformed encryption envelope.`);
+  const decode = (iv: string, ct: string) => {
+    try {
+      return { iv: fromB64(iv), ct: fromB64(ct) };
+    } catch {
+      throw malformed();
+    }
+  };
+  if (stored.startsWith(ENVELOPE_PREFIX)) {
+    const body = stored.slice(ENVELOPE_PREFIX.length);
+    const dot = body.indexOf('.');
+    if (dot <= 0 || dot === body.length - 1) throw malformed();
+    return { keyId: null, header: null, ...decode(body.slice(0, dot), body.slice(dot + 1)) };
   }
+  if (stored.startsWith(V2_PREFIX)) {
+    const parts = V2_BODY_RX.exec(stored.slice(V2_PREFIX.length));
+    if (!parts) throw malformed();
+    const [, keyId, iv, ct] = parts as unknown as [string, string, string, string];
+    return { keyId, header: `${V2_PREFIX}${keyId}`, ...decode(iv, ct) };
+  }
+  throw new Error(
+    `d1-kv: ${label} is sealed in a newer format than this version of @sprigr/apps-d1-kv reads. ` +
+      'Update the package.',
+  );
 }
 
 /**

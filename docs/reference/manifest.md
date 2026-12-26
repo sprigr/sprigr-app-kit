@@ -382,6 +382,8 @@ Tools your app calls on another app installed in the same company.
 - `required`: boolean. A required dependency that is not installed blocks install.
 - `reason`: shown to the installer.
 
+Installing the app grants the tools it lists. When a new version adds a tool, companies that already have the app approve it first, on the page of the app that owns the tool; until then calls to it fail with `no_grant_for_tool`.
+
 ```json
 "app_dependencies": [{ "app": "acme-billing", "tools": ["acme_billing_get_invoice"], "required": false, "reason": "Shows invoice status on contacts." }]
 ```
@@ -390,7 +392,10 @@ Tools your app calls on another app installed in the same company.
 
 Tools your app calls on a built-in integration the company has connected. `integration_type` is one of `gmail`, `outlook_mail`, `outlook_calendar`, `google_calendar`, `simpro`, `gorgias`, `github`, `xero`, `archibus`, `gdrive`, `onedrive`, `shopify`. Other keys as in `app_dependencies`.
 
+Shopify is a marketplace app, so list the Shopify tools you call under `app_dependencies` with `"app": "shopify"`. That entry is what gives your install access to them, for both `env.SPRIGR.invoke` and `env.SPRIGR.integrations.invoke`. Keep the `integration_dependencies` entry only if you also want the store's integration id in your `on_install` handler.
+
 ```json
+"app_dependencies": [{ "app": "shopify", "tools": ["shopify_get_order"], "required": true }],
 "integration_dependencies": [{ "integration_type": "shopify", "tools": ["shopify_get_order"], "required": true }]
 ```
 

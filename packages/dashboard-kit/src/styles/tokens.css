@@ -1,9 +1,10 @@
 /*
  * @sprigr/apps-dashboard-kit — design tokens
  *
- * The warm-neutral + indigo Sprigr dashboard palette, typography, density,
- * radii, shadows, and motion, as CSS custom properties. Light is the default
- * (:root); dark is opt-in via the `.theme-dark` class on a root element.
+ * The Sprigr brand palette (sage accent on light surfaces, lime on dark),
+ * typography, density, radii, shadows, and motion, as CSS custom properties.
+ * Light is the default (:root); dark is opt-in via the `.theme-dark` class on
+ * a root element.
  *
  * Consumption (Tailwind v4 app):
  *   @import "tailwindcss";
@@ -16,33 +17,42 @@
  */
 
 :root {
-  /* Warm neutrals */
-  --bg: #f7f6f2;
+  /* Brand */
+  --brand-lime: #cde66b;
+  --brand-sage: #5a7a4a;
+  --brand-ink: #14231a;
+  --brand-cream: #f4f1ea;
+
+  /* Neutrals */
+  --bg: #f4f1ea;
   --surface: #ffffff;
   --surface-2: #fbfaf6;
-  --surface-inset: #f1efe8;
-  --border: rgba(17, 17, 17, 0.07);
-  --border-strong: rgba(17, 17, 17, 0.12);
-  --text: #171514;
-  --text-2: #3c3937;
-  --text-3: #817c76;
-  --text-4: #aea8a1;
+  --surface-inset: #ebe8df;
+  --border: rgba(20, 35, 26, 0.07);
+  --border-strong: rgba(20, 35, 26, 0.12);
+  --text: #14231a;
+  --text-2: #3c423b;
+  --text-3: #626b63;
+  --text-4: #6a6f66;
 
-  /* Accent — refined indigo (override these four + paired tokens to re-skin) */
-  --accent: #4f46e5;
-  --accent-2: #6366f1;
-  --accent-soft: #eef2ff;
-  --accent-ink: #312e81;
+  /* Accent: override these five to re-skin. --on-accent is a mark drawn on an
+     --accent fill (check mark, toggle knob). */
+  --accent: #5a7a4a;
+  --accent-2: #4a6a3c;
+  --accent-soft: #e8efd6;
+  --accent-ink: #14231a;
+  --on-accent: #ffffff;
 
-  /* Semantic */
-  --ok: #059669;
-  --ok-soft: rgba(5, 150, 105, 0.10);
-  --warn: #d97706;
-  --warn-soft: rgba(217, 119, 6, 0.10);
-  --err: #dc2626;
-  --err-soft: rgba(220, 38, 38, 0.10);
-  --info: #2563eb;
-  --info-soft: rgba(37, 99, 235, 0.10);
+  /* Semantic. --ok is a fill (dots, bars); text on --ok-soft is --ok-ink. */
+  --ok: #5a7a4a;
+  --ok-ink: #4a6a3c;
+  --ok-soft: #e8efd6;
+  --warn: #895f00;
+  --warn-soft: #f3efe6;
+  --err: #ac4738;
+  --err-soft: #f7edeb;
+  --info: var(--text-2);
+  --info-soft: var(--surface-inset);
 
   /* Motion */
   --ease: cubic-bezier(0.22, 1, 0.36, 1);
@@ -50,31 +60,40 @@
   --med: 240ms;
 
   /* Shadows */
-  --shadow-sm: 0 1px 0 rgba(17, 17, 17, 0.03), 0 1px 2px rgba(17, 17, 17, 0.04);
-  --shadow: 0 1px 0 rgba(17, 17, 17, 0.03), 0 2px 4px rgba(17, 17, 17, 0.04), 0 8px 24px rgba(17, 17, 17, 0.05);
-  --shadow-lg: 0 1px 0 rgba(17, 17, 17, 0.04), 0 4px 8px rgba(17, 17, 17, 0.05), 0 24px 48px rgba(17, 17, 17, 0.10);
+  --shadow-sm: 0 1px 0 rgba(20, 35, 26, 0.03), 0 1px 2px rgba(20, 35, 26, 0.04);
+  --shadow: 0 1px 0 rgba(20, 35, 26, 0.03), 0 2px 4px rgba(20, 35, 26, 0.04), 0 8px 24px rgba(20, 35, 26, 0.05);
+  --shadow-lg: 0 1px 0 rgba(20, 35, 26, 0.04), 0 4px 8px rgba(20, 35, 26, 0.05), 0 24px 48px rgba(20, 35, 26, 0.10);
 
   /* Drawer width (overridable per-app / per-user pref) */
   --drawer-w: 560px;
 }
 
 .theme-dark {
-  --bg: #0e0d0c;
-  --surface: #1a1917;
-  --surface-2: #161513;
-  --surface-inset: #242220;
-  --border: rgba(255, 255, 255, 0.06);
-  --border-strong: rgba(255, 255, 255, 0.12);
-  --text: #f4f1ec;
-  --text-2: #c9c4bc;
-  --text-3: #8a847a;
-  --text-4: #5a554e;
-  --accent-soft: rgba(99, 102, 241, 0.14);
-  --accent-ink: #c7d2fe;
-  --ok-soft: rgba(5, 150, 105, 0.16);
-  --warn-soft: rgba(217, 119, 6, 0.18);
-  --err-soft: rgba(220, 38, 38, 0.18);
-  --info-soft: rgba(37, 99, 235, 0.18);
+  --bg: #14231a;
+  --surface: #1c2c22;
+  --surface-2: #182519;
+  --surface-inset: #243829;
+  --border: rgba(244, 241, 234, 0.08);
+  --border-strong: rgba(244, 241, 234, 0.16);
+  --text: #f4f1ea;
+  --text-2: #cbd2c6;
+  --text-3: #979f96;
+  --text-4: #8c9289;
+  --accent: #cde66b;
+  --accent-2: #bdd95a;
+  --accent-soft: rgba(205, 230, 107, 0.14);
+  --accent-ink: #f4f1ea;
+  --on-accent: #14231a;
+  --ok: #cde66b;
+  --ok-ink: #cde66b;
+  --ok-soft: rgba(205, 230, 107, 0.14);
+  --warn: #c99d42;
+  --warn-soft: rgba(201, 157, 66, 0.14);
+  --err: #ef8471;
+  --err-soft: rgba(239, 132, 113, 0.14);
+  /* Repeated so they pick up this theme's values. */
+  --info: var(--text-2);
+  --info-soft: var(--surface-inset);
   --shadow-sm: 0 1px 0 rgba(0, 0, 0, 0.4);
   --shadow: 0 2px 4px rgba(0, 0, 0, 0.3), 0 12px 24px rgba(0, 0, 0, 0.35);
   --shadow-lg: 0 6px 12px rgba(0, 0, 0, 0.45), 0 24px 60px rgba(0, 0, 0, 0.55);

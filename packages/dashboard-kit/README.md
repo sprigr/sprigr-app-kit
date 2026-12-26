@@ -1,6 +1,6 @@
 # @sprigr/apps-dashboard-kit
 
-Design system for the admin dashboard a Sprigr marketplace app ships: one warm-neutral + indigo theme, light and dark, three density steps, and a React component kit (tables, badges, drawers, confirm dialogs, audit timelines, states, filters, toasts). Built so any app with an operator-facing screen gets a consistent look without re-deriving one.
+Design system for the admin dashboard a Sprigr marketplace app ships: the Sprigr brand palette (sage accent on light, lime on dark), three density steps, and a React component kit (tables, badges, drawers, confirm dialogs, audit timelines, states, filters, toasts). Built so any app with an operator-facing screen gets a consistent look without re-deriving one.
 
 ```bash
 npm install @sprigr/apps-dashboard-kit
@@ -90,7 +90,7 @@ Row colour is derived from the event name's final dotted segment, so a namespace
 
 ## Re-skinning
 
-Override `--accent`, `--accent-2`, `--accent-soft`, `--accent-ink` (or any other token) on a root element or in your app CSS. Everything downstream, including the Tailwind theme values, references the live custom properties, so a runtime override flows through the whole kit.
+Override `--accent`, `--accent-2`, `--accent-soft`, `--accent-ink` and `--on-accent` (or any other token) on a root element or in your app CSS, and again under `.theme-dark`, which sets its own. `--on-accent` is the check mark and toggle knob drawn on an accent fill, so keep it readable on `--accent`. `.btn-primary` does not follow the accent: it is ink on light surfaces and cream on dark ones. Everything downstream, including the Tailwind theme values, references the live custom properties, so a runtime override flows through the whole kit.
 
 ## Vendoring instead of installing
 

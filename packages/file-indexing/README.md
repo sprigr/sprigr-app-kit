@@ -20,12 +20,15 @@ The package owns everything that must behave the same for every provider:
 | Principal grammar | `user:` / `group:` / `org:` / `public`, byte-identical to the platform (`__tests__/doc-acl-platform-parity.test.ts`, a fixture generated from sprigr-team `packages/shared/src/utils/doc-acl.ts`). A principal may hold no whitespace, U+0085 included, which the engine trims and JS does not. `keepValidPrincipals(candidates, scope)` drops invalid ones and warns once without the values |
 | Fail closed | A file whose permissions cannot be read is skipped, never stamped `public`. A row whose principals do not validate is never sent, so one bad row cannot reject a whole batch |
 | Cursor discipline | The cursor moves only after its rows are imported, seen IDs recorded, deletions applied and events emitted. Any failure keeps the old cursor |
+| Failing batches | Indexing continues past a failing batch: an import the index answers with a 5xx is split until the failing record stands alone, that record is set aside and imported on a later pass, and the cursor moves on. See "Failing batches" below |
 | Caught-up passes | A pass that moved nothing (same cursor, nothing indexed or skipped, last status ok) writes no state row until `last_indexed_at` is older than `CURSOR_HEARTBEAT_MS` (30 min; `cursorHeartbeatMs` overrides it), so `listEnabled` keeps its order. It counts the content-fill queue once (sprigr-app-kit#292) |
 | Unreadable permissions | A transient permission failure holds the cursor at that page so the file is retried (sprigr-apps#2419), bounded by `MAX_UNRESOLVED_HOLD_MS` |
 | Content | Text-like files up to 256 KB, native exports, and PDF/OOXML through the platform extract bridge (5 per pass, staged under random single-use keys); pptx drains as a durable job. Binaries of 16 MiB or more stay metadata-only. Text is capped at 32000 chars, and a cut is logged and marked |
-| Content backlog | A file the pass could not fetch text for (the deadline passed, the 5-binary cap was spent, its drive answered 429, or the fetch threw) is queued for a content fill and filled by later passes of the same scope, 4 rows at a time (sprigr-apps#2725); `outcome.contentPending` counts what still waits (sprigr-apps#2702) |
+| Content backlog | A file the pass could not fetch text for (the deadline passed, the 5-binary cap was spent, its drive answered 429, the fetch threw, or a binary's extraction failed) is queued for a content fill and filled by later passes of the same scope, 4 rows at a time (sprigr-apps#2725); `outcome.contentPending` counts what still waits (sprigr-apps#2702) |
+| Extra scopes | A file listed again unchanged keeps the text the index holds: only its permissions are written, and it is not queued again. With files waiting for text, listing stops early so every pass can fill some (0.2.15) |
 | Reconcile | A completed full walk deletes index rows the walk did not see (diff of `data.listIds`, never on uncertainty). A completed walk that saw NOTHING (the user emptied the drive) deletes rows only on the second consecutive such walk, each also confirmed by the adapter's `confirmEmpty` when it has one; see "Empty walks" below (sprigr-apps#2690). An errored, cut or held walk, or one that established no cursor, deletes nothing |
 | Events | `<prefix>.file.created/updated/deleted` on incremental passes, with no per-run cap (sprigr-apps#2521). Pages are emitted in order, but the events WITHIN a page go out with bounded concurrency (`DEFAULT_FETCH_CONCURRENCY`, 6), so their order is not guaranteed; a subscriber that cares orders by `modifiedAt` |
+| An event that could not be sent | An answer of `queued: false`, a 5xx, a 408, a 429, a timeout or a network error is tried again, at most twice and only inside the emission slice, with the same `dedupId`. Any other 4xx is not repeated. After that the event is counted as `failed`, logged, and a deletion's claim is given back; the cursor does not wait for it. An app that wraps `SPRIGR.emit` must pass the third argument (`{ dedupId }`) on and return the platform's answer unchanged. The id is new for each event in each pass; an app that has an id of its own per change should put it in place of this one, on every try, so a page listed again after a cut pass is not announced twice |
 | Disconnect | `purgeActor` switches indexing off, unlinks the owner identity and deletes the scope's rows (sprigr-apps#2355) |
 | Sharing-only changes | Opt-in `refreshAclPrincipals` re-stamps `acl_principals` with `data.partialUpdate({ withAcl: true })`, leaving content alone (sprigr-apps#2211) |
 | Budgets | Every loop stops STARTING work at its deadline, so every cut lands on a resume point under the 110 s dispatch wall |
@@ -223,6 +226,8 @@ async runExclusive(scope, walkKey, fn, { env, deadline }) {
 
 Team folders (Dropbox Business) slot in as `extraScopes`: one `ExtraScope` per team folder, each re-listed whole per pass, the same way microsoft-365 walks SharePoint libraries.
 
+The pass remembers the version of each file it imported from an extra scope (0.2.15), so listing one again does not wipe its text. The version is everything `toObject` returns except `acl_principals` and `content`: **a field that differs on every listing, such as a signed URL, makes the file count as changed on every pass**, so leave such fields out. `list` and `resolvePrincipals` get a `ctx.deadline` that is earlier than the pass's own while files wait for text. **Stop at it in both**: page on from there next time, and leave out the entries whose permissions were not read. They are read when the scope is next listed; files the index does not hold are read first, the rest from a random start. An adapter that ignores the deadline can still leave text no time.
+
 ## Content fills: the backlog a pass leaves
 
 A pass fetches text one file at a time and stops STARTING fetches at its deadline, after `MAX_EXTRACTIONS_PER_RUN` binaries, and for a drive that answered 429. The rows are still imported and the cursor still moves (the cursor discipline above is unchanged); each file left without the text it could have had is recorded in the store's pending-extraction table under the token `content-fill:<walkKey>`, so no migration is needed. A fetch that throws is recorded too. 0.1.1 imported those files metadata-only and forgot them, so a 300-file burst into Dropbox left 215 files searchable by name only, with the status still `ok` (sprigr-apps#2702).
@@ -249,7 +254,38 @@ Per row the drain:
 
 A row is dropped (and logged) when the file vanished (`refetchEntry` returned null, or `downloadText` returned `{ missing: true }`), no longer qualifies for text, lost every principal, or its fetch failed `MAX_CONTENT_FILL_ATTEMPTS` (5) times. A walk that imports the file WITH its text drops the row; a deleted file, the reconcile and `purgeActor` drop it as well. A file that already has a platform extraction job or an app's own queue row is never overwritten by a fill.
 
+Binaries (0.2.15): **the main walk does not queue a binary it could not read**, whatever the reason. The file is imported without text and without a row, so an app can try its own reader at once (Dropbox's OCR). A binary that was queued because the pass ran out of time or extractions is retried by the drain like any other file.
+
+An extra scope's files are not read again until they change, so nothing else would come back for them:
+
+- a binary that gave no text is queued whatever the reason: a network error, a 5xx, a storage fault, a failed download, a document the platform refused. Each try spends an attempt. A 429 from the source waits without spending one; a 429 from the platform's extract call spends one;
+- "the file is gone" (a 404, a 410, or `null` from `refetchEntry`) is retried too, because the scope still lists the file;
+- an extraction job that ends without text (`error`, `not_found`, or too many polls) puts the file back in the queue, up to `MAX_CONTENT_FILL_ATTEMPTS` jobs per version;
+- a row dropped because no principal may see the file, or because it no longer qualifies, also forgets the file's version, so the next listing that shows it reads it again.
+
+A document that was read and holds no text, such as a scan, is not retried.
+
 Show the backlog. `outcome.contentPending` (and `countPendingContentFills(store, scope)` for a status tool) is the number of files of that scope still searchable by name only; `describeContentPending(n)` gives the sentence for the agent reading the status ("12 files are searchable by name only until their text is processed; a search by what a file says can miss it until then, so read the file itself before saying its text does not exist."). An app that reports "ok" while this is above zero tells agents the text does not exist.
+
+## Failing batches: indexing continues
+
+Since 0.2.13, an import batch the index answers with a 5xx is split in ten until the failing record stands alone. That record is stored as owed in the pending-extraction table (no migration), and the rest of the batch and the cursor go on. The scheduled re-stamp (`refreshAclPrincipals`) does the same with its updates.
+
+- **Nothing is owed until another write has landed.** While none has, the failure may be the index's, so the pass holds. A refresh page that holds only failing files first tries an update of up to 3 files from the top of the listing.
+- **A failed write never removes a row.** The index keeps the version it had until the owed write lands, as it did while the pass held. The other files are up to date.
+- Each later pass starts by trying up to `OWED_IMPORTS_PER_PASS` (10) owed records, starting none after `OWED_IMPORT_BUDGET_MS` (5 s). One that fails again stays owed, for as many passes as it takes. An import's text follows as a content fill. A record owed by a re-stamp is tried as an update first, which keeps the row's text, then as an import.
+- The owed record is kept current: a walk that sees the file again updates it, a deletion or a completed full walk that no longer sees the file drops it, and so do `purgeActor` and `enable`.
+- `outcome.importOwed` counts what is owed after the pass (`owed` on a refresh's outcome). It is not an error.
+- A record the search engine itself refuses is split out too: the platform reports that as a 502. Only a 4xx, the platform refusing the call, is not split.
+- The cursor still holds (`import_failed`) on a 4xx, when more than `MAX_SET_ASIDE_PER_BATCH` (5) records of one batch fail in a pass (splitting stops there; those five stay owed and are left out, so the next pass gets further), when `MAX_IMPORTS_OWED` (200) records already wait, when less than `MIN_SPLIT_MS` (5 s) is left, when nothing has landed, and when none of a batch's ten parts lands, whatever landed before it. The refresh holds its page in the same cases.
+- A record already owed never holds the refresh. One owed by indexing still gets its update tried, so a permission change can reach the row while the import fails; if that fails too, the owed record carries the new permissions.
+- After an `import_failed` pass with a deadline, the next pass starts no pages or text fetches in the second half of its time, so it can split the batch.
+- An extra scope works the same way (0.2.15): a file whose permissions keep failing to write is owed as an update, and the rest of the scope goes on. A file that is owed is not read for text until it lands. The first rule holds here too: when no unchanged file's permissions can be written (a scope with one known file, and that one fails), nothing has landed, so the whole scope waits, its new files included.
+- A store without the content-fill methods behaves as before: the cursor holds.
+
+A content-fill chunk is split the same way. A row that fails spends one of its `MAX_CONTENT_FILL_ATTEMPTS` and the others land. When no fill lands in the pass, for example because the failing row is the only one ready, no attempt is spent and it stays queued.
+
+An app with its own batched index write can use `writePastFailures(records, deps)` directly: pass `write`, the ids already `owed`, `owe` (store one, throw when it could not be stored) and `remainingMs`. Pass the returned `landed` to the next batch, and `probe` when a batch may hold only failing records.
 
 ## The store
 
@@ -298,7 +334,9 @@ It purges nothing, and says why in `purgeSkipped`, when the rows cannot be told 
 ## Failure modes
 
 - **`outcome.error = 'permissions_unresolved: ...'`, `held: true`**: some files' permissions could not be read; the cursor waits at that page and retries. After `MAX_UNRESOLVED_HOLD_MS` (6 h, needs `heldSinceColumn`) the pass skips them and reports `permissions_unresolved_released`.
-- **`import_failed` / `delete_failed` / `reconcile_failed` / `walk_seen_record_failed`**: the cursor did not move; the next pass re-walks.
+- **`import_failed` / `delete_failed` / `reconcile_failed` / `walk_seen_record_failed`**: the cursor did not move; the next pass re-walks. `import_failed` no longer means one bad record: see "Failing batches" above for when it still holds.
+- **`import_owed_read_failed: ...`**: the owed records could not be read, so the pass did nothing; the next one tries again.
+- **`outcome.importOwed > 0`**: records set aside because the index keeps failing on them; later passes write them, and the index keeps their old version meanwhile. Not an error.
 - **`<cursorResetDetail>`**: the provider rejected the cursor; it is reset and the next pass does a full walk.
 - **`busy: true`**: `adapter.runExclusive` found another invocation holding the scope; nothing ran.
 - **`purgeSkipped: 'shared_prefix'` / `'no_indexing_row'`**: see "Disconnect purge" above. Indexing is still switched off and the identity unlinked.
@@ -357,7 +395,30 @@ It purges nothing, and says why in `purgeSkipped`, when the rows cannot be told 
 
 0.2.6 (sprigr-team#13096) needs no code change. Bump the pin. A streamed staging put that hits a transient R2 fault now re-downloads the file once and retries (one extra provider download, only on that fault, skipped past the tick deadline), and the extract logs name the stage, branch, attempt and retry outcome (see "Failure modes").
 
+## Upgrading to 0.2.13
+
+0.2.13 needs no migration and no code change. Bump the pin. Indexing continues past a failing batch (see "Failing batches").
+
+1. **An app that queries the pending-extraction table itself** must leave out every token that starts with `CONTENT_FILL_TOKEN_PREFIX`, as `createD1FileIndexingStore` does: owed records carry `content-fill:owed#<walkKey>`.
+2. **Optional: show `outcome.importOwed`** next to `contentPending`.
+3. **An app with its own handling of a failing batch in its `restamp` hook** should drop it: the refresh does it. `restamp` is now called once per split batch, and `outcome.owed` counts the files set aside.
+4. **New store method, optional: `countPendingByToken`.** `createD1FileIndexingStore` has it. It replaces the content-fill count at the start of a pass, so a caught-up pass still makes one count.
+
+## Upgrading to 0.2.15
+
+0.2.15 needs no migration and no code change. Points 1 to 6 only affect an adapter with `extraScopes`; point 7 affects every app. Before it, every pass imported each listed file again without its text and queued it again, so a large library never kept its text.
+
+1. **The first pass after the upgrade still treats every file as changed once.** After that, only new and changed files are read.
+2. **Every stored field counts**, so a rename or a move reads the file again. A permission change does not.
+3. **A file whose text came back empty, or whose fill was dropped after `MAX_CONTENT_FILL_ATTEMPTS`, is tried again only when it changes**, the same as on the main walk. Before, the next listing tried it again.
+4. **It needs `env.SPRIGR.data.partialUpdate`** and a store with the content-fill methods (`createD1FileIndexingStore` has them). Without them, extra scopes behave as in 0.2.12.
+5. **What it stores:** one row per scope in the pending-extraction table, about 12 bytes per file for up to `MAX_KNOWN_FILES_PER_SCOPE` (100,000) files, rewritten only when a file changed. Its token starts with `content-fill:`, so an app that leaves content fills out of its own listing leaves this out too. `purgeActor` and `store.enable` drop it.
+6. **A binary whose extraction failed, or whose extraction job did, is queued and retried** up to `MAX_CONTENT_FILL_ATTEMPTS` times (see "Content fills"). The `format` of these files' pending rows starts with `relisted:`; a custom store must keep it as written.
+7. **A binary the content-fill drain fails to read is retried** instead of being dropped as empty. On the main walk itself nothing changes. `extractBinaryFileContent` says why in `failure`, and `fetchObjectContent` can answer `unreadable`.
+
 ## API
+
+Failing batches: `writePastFailures`, `WritePastFailuresDeps`, `WritePastFailuresResult`, `isServerFailure`, `MAX_SET_ASIDE_PER_BATCH`, `MIN_SPLIT_MS`, `MAX_IMPORTS_OWED`, `OWED_IMPORTS_PER_PASS`, `OWED_IMPORT_BUDGET_MS`.
 
 Grammar: `PUBLIC_PRINCIPAL`, `ACL_PRINCIPALS_ATTR`, `userPrincipal`, `groupPrincipal`, `orgPrincipal`, `isValidPrincipal`, `normalizePrincipal`, `stampedPrincipalsValid`.
 

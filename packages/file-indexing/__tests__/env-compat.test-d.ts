@@ -21,6 +21,7 @@ import type {
 } from '@sprigr/apps-app-sdk';
 import type {
   D1Like as LatestD1Like,
+  MarketplaceEventEmitOpts as LatestMarketplaceEventEmitOpts,
   SprigrDataApi as LatestSprigrDataApi,
   SprigrFilesApiWithEdit as LatestSprigrFilesApiWithEdit,
 } from '@sprigr/apps-app-sdk-latest';
@@ -129,6 +130,19 @@ describe('FileIndexingEnv accepts real app envs with no cast', () => {
     void asBase;
     const adapter = {} as FileSourceAdapter<unknown, LatestSdkOnlyEnv>;
     void (() => indexActorFiles(adapter, {} as FileIndexingStore, env, { actor: { platformUserId: 'u' } }));
+  });
+});
+
+describe('SPRIGR.emit with the dedupId argument (#467)', () => {
+  type Reply = Promise<{ ok: boolean; eventId?: string }>;
+  it('an emit that takes only the event and the payload still fits', () => {
+    void acceptsEnv({} as { SPRIGR?: { emit?(event: string, payload: unknown): Reply } });
+  });
+  it("an emit that takes the SDK's options fits", () => {
+    void acceptsEnv({} as { SPRIGR?: { emit?(event: string, payload: unknown, opts?: LatestMarketplaceEventEmitOpts): Reply } });
+  });
+  it('an emit typed to return unknown fits (dropbox)', () => {
+    void acceptsEnv({} as { SPRIGR?: { emit?(event: string, payload: unknown): Promise<unknown> } });
   });
 });
 

@@ -12,7 +12,7 @@ type Tone = { bg: string; fg: string; dot?: string; label: string };
 export const ROUTING_TONES: Record<string, Tone> = {
   pending: { bg: 'var(--surface-inset)', fg: 'var(--text-2)', dot: 'var(--text-3)', label: 'Pending' },
   accepted: { bg: 'var(--info-soft)', fg: 'var(--info)', dot: 'var(--info)', label: 'Accepted' },
-  fulfilled: { bg: 'var(--ok-soft)', fg: 'var(--ok)', dot: 'var(--ok)', label: 'Fulfilled' },
+  fulfilled: { bg: 'var(--ok-soft)', fg: 'var(--ok-ink)', dot: 'var(--ok)', label: 'Fulfilled' },
   failed: { bg: 'var(--err-soft)', fg: 'var(--err)', dot: 'var(--err)', label: 'Failed' },
   cancelled: { bg: 'var(--surface-inset)', fg: 'var(--text-3)', dot: 'var(--text-4)', label: 'Cancelled' },
 };
@@ -44,7 +44,7 @@ export function SeverityBadge({ severity }: { severity: string }) {
 export const EXC_STATUS: Record<string, Tone> = {
   open: { bg: 'var(--err-soft)', fg: 'var(--err)', label: 'Open' },
   escalated: { bg: 'var(--warn-soft)', fg: 'var(--warn)', label: 'Escalated' },
-  resolved: { bg: 'var(--ok-soft)', fg: 'var(--ok)', label: 'Resolved' },
+  resolved: { bg: 'var(--ok-soft)', fg: 'var(--ok-ink)', label: 'Resolved' },
 };
 
 export function ExcStatusBadge({ status }: { status: string }) {
@@ -53,9 +53,9 @@ export function ExcStatusBadge({ status }: { status: string }) {
 }
 
 export const FRESH: Record<string, { c: string; label: string }> = {
-  active: { c: '#10b981', label: 'Active ≤1h' },
-  recent: { c: '#f59e0b', label: 'Recent ≤24h' },
-  stale: { c: '#ef4444', label: 'Stale >24h' },
+  active: { c: 'var(--ok)', label: 'Active ≤1h' },
+  recent: { c: 'var(--warn)', label: 'Recent ≤24h' },
+  stale: { c: 'var(--err)', label: 'Stale >24h' },
   never: { c: 'var(--text-4)', label: 'Never' },
 };
 

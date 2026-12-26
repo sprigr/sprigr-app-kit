@@ -53,7 +53,7 @@ export {
   contentKindFor,
   fetchObjectContent,
 } from './content';
-export type { BinaryExtractResult, ExtractionBudget, EnrichSummary, ContentKind, ContentFetch } from './content';
+export type { BinaryExtractResult, ExtractFailure, ExtractionBudget, EnrichSummary, ContentKind, ContentFetch } from './content';
 
 export {
   CONTENT_FILL_TOKEN_PREFIX,
@@ -77,7 +77,13 @@ export {
 } from './content-fill';
 export type { ContentFillOptions, ContentFillOutcome } from './content-fill';
 
+export { MAX_KNOWN_FILES_PER_SCOPE, textKnownToken } from './text-known';
+
 export { MAX_OBJECTS_PER_IMPORT, importFileObjects, partitionValidObjects } from './import';
+
+export { MAX_SET_ASIDE_PER_BATCH, MIN_SPLIT_MS, isServerFailure, writePastFailures } from './write-past-failures';
+export type { WritePastFailuresDeps, WritePastFailuresResult } from './write-past-failures';
+export { MAX_IMPORTS_OWED, OWED_IMPORTS_PER_PASS, OWED_IMPORT_BUDGET_MS } from './import-owed';
 
 export { emitFileEvents, fileEventNames } from './events';
 export type { FileEvent, EmitOutcome } from './events';
