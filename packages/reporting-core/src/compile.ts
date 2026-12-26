@@ -145,11 +145,12 @@ export interface ViewCustomColumn {
 }
 export interface ViewOptions {
   /**
-   * Which members to list. `with`, the default: those with rows on the view's streams. `any`: also those with a row
-   * on any other stream in the same dates whose figures are not all zero, such as a product with stock that sold nothing. `all`: also every other
+   * Which members to list. `with`, the default: those with rows on the view's streams. `snapshot`: also those with
+   * a figure that is not zero, in the view's own dates, on a stream that has a snapshot measure, such as a product with
+   * stock that sold nothing. `all`: also every other
    * member of the dimension's own table. `without`: only the members with no rows on the view's stream.
    */
-  activity?: 'with' | 'any' | 'without' | 'all';
+  activity?: 'with' | 'snapshot' | 'without' | 'all';
   total_row?: boolean;
   /** One row for the members a drill step on the group-by dimension leaves out. `__total` is 2 on it. */
   others_row?: boolean;
@@ -404,8 +405,8 @@ function compileMode(model: ReportingModel, view: ViewState, ctx: CompileContext
     }
   }
   if (view.mode === 'custom') return compileCustom(model, view, ctx);
-  // Members of the other streams are listed by grouping those streams beside the view's own.
-  if (view.options?.activity === 'any') return compileStreams(model, view, ctx);
+  // Members of the snapshot streams are listed by grouping those streams beside the view's own.
+  if (view.options?.activity === 'snapshot') return compileStreams(model, view, ctx);
   // A total or period variance view never takes the long shape, so it falls back whatever the shape.
   const direct = view.mode === 'total' || view.mode === 'period_variance';
   try {
@@ -469,7 +470,7 @@ export function compileRollupView(model: ReportingModel, view: ViewState, ctx: C
   const none = (detail: string): Refusal => ({ ok: false, reason: 'no_rollup', detail });
   if (view.mode === 'transaction') return none('a transaction list reads the rows themselves');
   // A month can net to zero where its rows do not, so a rollup cannot say which members were active.
-  if (view.options?.activity === 'any') return none('the activity option "any" reads the rows themselves');
+  if (view.options?.activity === 'snapshot') return none('the activity option "snapshot" reads the rows themselves');
   const windows: PeriodWindow[] = [plain.window, ...(plain.comparison ? [plain.comparison] : []), ...plain.buckets, ...(plain.windows ?? []), ...(plain.ruleWindows ?? [])];
   if (!windows.every((w) => w.from.endsWith('-01') && w.to.endsWith('-01'))) {
     return none('a rollup holds whole months, and this period does not start and end on the first of a month');
@@ -2217,6 +2218,10 @@ function placedOnly(groupBy: string, scope: Scope, by: string[]): string {
   return lacked.length === 0 ? groupBy : `${groupBy} HAVING ${lacked.map((key) => `GROUPING(${scope.propertyOf(key, 'code')}) = 1`).join(' AND ')}`;
 }
 
+/** Whether a stream has a snapshot measure: its rows are levels held on a day, such as stock, and not events. */
+const holdsLevels = (model: ReportingModel, streamKey: string): boolean =>
+  model.measures.some((m) => !isFormulaMeasure(m) && m.snapshot === true && m.stream === streamKey);
+
 /**
  * The condition that a fact row holds a figure: one of the columns its stream's sums read is not zero. A stream
  * can hold rows of nothing but zeros, such as a month-end stock line for a product long gone, and those list no one.
@@ -2302,11 +2307,11 @@ function compileStreams(model: ReportingModel, view: ViewState, ctx: CompileCont
   const options: ViewOptions = view.options ?? {};
   // A total, period, variance or period variance view comes here too, when one of its measures belongs to another stream.
   const what = view.mode === 'stream' ? 'stream mode' : 'a view of more than one stream';
-  const listAny = options.activity === 'any';
-  if (!listAny && (options.activity ?? 'with') !== 'with') fail('option_unsupported', `"${String(options.activity)}" as the activity option is not compiled for ${what} yet`);
+  const listHeld = options.activity === 'snapshot';
+  if (!listHeld && (options.activity ?? 'with') !== 'with') fail('option_unsupported', `"${String(options.activity)}" as the activity option is not compiled for ${what} yet`);
   if (options.others_row) fail('option_unsupported', `an others row is not compiled for ${what} yet`);
   // A member listed for its rows on another stream has blank figures, which this option would hide again.
-  if (listAny && options.hide_zero_rows) fail('option_unsupported', 'hiding zero rows with the activity option is not compiled yet');
+  if (listHeld && options.hide_zero_rows) fail('option_unsupported', 'hiding zero rows with the activity option is not compiled yet');
   const totalRow = options.total_row === true;
   const averageRow = options.average_row === true;
   const sumRow = options.sum_row === true;
@@ -2439,10 +2444,10 @@ function compileStreams(model: ReportingModel, view: ViewState, ctx: CompileCont
   const source = derived.length > 0 ? 'v' : 'g';
 
   // One stage per stream: the view's own first, then the others its measures read, in the model's order.
-  // With `any`, the streams no figure needs come too, only to list their members. One that lacks a dimension the view
-  // groups or filters by cannot say which members to list, so it is left out.
+  // With activity `snapshot`, the snapshot streams no figure needs come too, only to list their members. One that lacks
+  // a dimension the view groups or filters by cannot say which members to list, so it is left out.
   const listed = new Map<string, Scope>();
-  if (listAny) model.streams.filter((s) => s.key !== lead.stream.key && !needed.has(s.key)).forEach(({ key }) => {
+  if (listHeld) model.streams.filter((s) => s.key !== lead.stream.key && !needed.has(s.key) && holdsLevels(model, s.key)).forEach(({ key }) => {
     try {
       const own = scopeOf(model, { ...view, stream: key }, ctx, false, false, terms);
       if (nest) nestOf(view, own);
@@ -2472,7 +2477,8 @@ function compileStreams(model: ReportingModel, view: ViewState, ctx: CompileCont
     return {
       select: part,
       // A snapshot measure reads its own stream's latest day in each set of dates.
-      from: factAcross(stream, range, buckets, two ? two.comparison : null, mine.some(({ measure }) => measure.snapshot), earlierBuckets),
+      // One read only to list its members needs the view's own dates and no more.
+      from: listed.has(key) ? factAcross(stream, range, [], null, false, []) : factAcross(stream, range, buckets, two ? two.comparison : null, mine.some(({ measure }) => measure.snapshot), earlierBuckets),
       joins: [...scope.joins.values()],
       where: listed.has(key) ? [...scope.where, ...activeRow(model, key)] : scope.where,
       groupBy: placedOnly(
