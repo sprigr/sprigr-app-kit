@@ -4,7 +4,7 @@
  * file is neither lost nor read over and over.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { indexActorFiles } from '../src/index';
+import { drainPendingExtractions, indexActorFiles } from '../src/index';
 import type { FileIndexingEnv, FileSourceAdapter } from '../src/index';
 import type { FakeFile } from './helpers/fake-source';
 import { clock, rig } from './helpers/setup';
@@ -62,6 +62,7 @@ async function library(count: number) {
   }
   return {
     ...r,
+    adapter,
     put,
     downloads,
     listed,
@@ -127,6 +128,48 @@ describe('a library with one file the index keeps failing on', () => {
     await lib.pass();
     await lib.pass();
     expect(lib.row('f3')).toMatchObject({ name: 'renamed.txt', content: 'second' });
+  });
+
+  it.each(['import', 'update'] as const)('its %s lands late and the source calls it gone once: its text still comes', async (what) => {
+    const lib = await library(12);
+    if (what === 'update') {
+      await lib.pass();
+      lib.put('f3', { perms: ['bob@corp.com'] });
+    }
+    lib.bad[what].add('f3');
+    expect(await lib.pass()).toMatchObject({ importOwed: 1 });
+    // An update that keeps failing is replaced by a whole import, without text.
+    if (what === 'import') lib.bad.import.clear();
+    const download = lib.adapter.downloadText!;
+    lib.adapter.downloadText = async () => ({ text: '', missing: true });
+    await lib.pass();
+    lib.adapter.downloadText = download;
+    lib.bad.update.clear();
+    await lib.pass();
+    expect(lib.row('f3')!.content).toBe('body f3');
+  });
+
+  it('it changes while owed and an older version still has a job: the new text lands', async () => {
+    const lib = await library(12);
+    const mime = 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
+    lib.adapter.extractJobToken = async (o) => `job:${o.objectID}:${o.modifiedAt}`;
+    lib.src.binary.set('f3', new TextEncoder().encode('slides'));
+    lib.put('f3', { name: 'f3.pptx', mime, size: 1000 });
+    lib.bad.import.add('f3');
+    expect(await lib.pass()).toMatchObject({ importOwed: 1 });
+    const [old] = await lib.store.listPendingExtractions(5);
+    lib.put('f3', { modifiedAt: '2026-10-05T00:00:00Z' });
+    await lib.pass();
+    lib.bad.import.clear();
+    await lib.pass();
+    lib.fp.jobs.set(old!.job_token, { status: 'done', result: { ok: true, text: 'old slides' } });
+    await drainPendingExtractions(lib.store, lib.fp.env);
+    await lib.pass();
+    const [job] = await lib.store.listPendingExtractions(5);
+    expect(job).toBeDefined();
+    lib.fp.jobs.set(job!.job_token, { status: 'done', result: { ok: true, text: 'new slides' } });
+    await drainPendingExtractions(lib.store, lib.fp.env);
+    expect(lib.row('f3')!.content).toBe('new slides');
   });
 
   it('after a failed import, listing leaves half the pass for splitting the batch', async () => {

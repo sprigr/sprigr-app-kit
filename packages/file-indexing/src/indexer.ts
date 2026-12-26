@@ -541,6 +541,7 @@ async function indexScope<TEntry, TEnv extends FileIndexingEnv>(
   /** Files listed again unchanged: in the index already, with their text. */
   let keptUnchanged = 0;
   const knownFiles: KnownFiles[] = [];
+  const scopeByObjectId = new Map<string, string>();
   const extra: Record<string, unknown> = {};
   if (budget.includeExtraScopes !== false && adapter.extraScopes) {
     let plan: Awaited<ReturnType<NonNullable<typeof adapter.extraScopes>>> = null;
@@ -575,13 +576,16 @@ async function indexScope<TEntry, TEnv extends FileIndexingEnv>(
           // A re-listed scope has no cursor to hold: an unresolved file is
           // skipped this pass and read again on the next one.
           skipped += stamped.skipped + stamped.unresolved;
-          for (const [id, mime] of stamped.mimes) mimeByObjectId.set(id, mime);
+          for (const [id, mime] of stamped.mimes) {
+            mimeByObjectId.set(id, mime);
+            if (files) scopeByObjectId.set(id, sc.id);
+          }
           // A file the index holds in this version keeps its text: only its
           // permissions are written.
           let toImport = stamped.objects;
           const kindOf = (o: IndexedFileObject) => contentKindFor(adapter, ctx, o, mimeByObjectId.get(o.objectID) ?? '');
           if (files && toImport.length > 0) {
-            const oweUpdate = (o: IndexedFileObject) => oweImport(store, walkKey, owed, o, mimeByObjectId.get(o.objectID) ?? '', true);
+            const oweUpdate = (o: IndexedFileObject) => oweImport(store, walkKey, owed, o, mimeByObjectId.get(o.objectID) ?? '', true, sc.id);
             // An owed file is written from its own record: bring that up to
             // date, and do not read a text the import below would not write.
             const waiting = toImport.filter((o) => owed.has(o.objectID));
@@ -663,13 +667,15 @@ async function indexScope<TEntry, TEnv extends FileIndexingEnv>(
 
   // ── import BEFORE the cursor ──
   let indexed = 0;
+  const owe = (o: IndexedFileObject) =>
+    oweImport(store, walkKey, owed, o, mimeByObjectId.get(o.objectID) ?? '', false, scopeByObjectId.get(o.objectID));
   if (objects.length > 0) {
     try {
       // The drain must attach its text to THIS metadata (sprigr-apps#2291).
       await refreshPendingExtractions(store, objects);
       // An owed record is imported from its own row: give it this version.
       for (const o of objects) {
-        if (owed.has(o.objectID)) await oweImport(store, walkKey, owed, o, mimeByObjectId.get(o.objectID) ?? '');
+        if (owed.has(o.objectID)) await owe(o);
       }
     } catch (err) {
       const detail = `pending_extraction_refresh_failed: ${errMsg(err)}`;
@@ -687,7 +693,7 @@ async function indexScope<TEntry, TEnv extends FileIndexingEnv>(
           const r: WritePastFailuresResult = await writePastFailures(latest.slice(i, i + MAX_OBJECTS_PER_IMPORT), {
             write: async (batch) => ({ updated: await importFileObjects(env, batch, { label }), skippedMissing: 0 }),
             owed: alreadyOwed,
-            owe: (id) => oweImport(store, walkKey, owed, byId.get(id)!, mimeByObjectId.get(id) ?? ''),
+            owe: (id) => owe(byId.get(id)!),
             landed,
             remainingMs: () => remainingBudgetMs(deadline, now),
             label,

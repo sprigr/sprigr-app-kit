@@ -12,6 +12,7 @@ import { CONTENT_FILL_TOKEN_PREFIX, contentFillToken, recordContentFills, storeS
 import { importFileObjects, partitionValidObjects } from './import';
 import { syncPendingRecordPrincipals } from './pending';
 import { stampEntries } from './stamp';
+import { KnownFiles } from './text-known';
 import { budgetBelow } from './tick-budget';
 import type { FileIndexingContext, FileIndexingEnv, FileIndexingStore, FileSourceAdapter, IndexedFileObject } from './types';
 import { MIN_SPLIT_MS, isServerFailure } from './write-past-failures';
@@ -40,6 +41,9 @@ export interface OwedImport {
   /** Owed by a re-stamp: tried as an update first, which keeps the text the
    *  row has. */
   aclOnly: boolean;
+  /** The extra scope that lists the file: its text follows that scope's rules
+   *  once the row is in (RelistedRow). */
+  scopeId?: string;
 }
 
 /** A scope's owed records, by objectID. */
@@ -64,8 +68,14 @@ export async function loadOwedImports(store: FileIndexingStore, walkKey: string)
   const out: OwedImports = new Map();
   if (!storeSupportsContentFills(store) || !walkKey) return out;
   for (const row of await store.listPendingContentFills!(importOwedToken(walkKey), MAX_IMPORTS_OWED)) {
-    const { _aclOnly, ...record } = JSON.parse(row.record_json) as IndexedFileObject & { _aclOnly?: boolean };
-    out.set(record.objectID, { rowId: row.object_id, record, mime: row.format, aclOnly: _aclOnly === true });
+    const { _aclOnly, _scopeId, ...record } = JSON.parse(row.record_json) as IndexedFileObject & { _aclOnly?: boolean; _scopeId?: string };
+    out.set(record.objectID, {
+      rowId: row.object_id,
+      record,
+      mime: row.format,
+      aclOnly: _aclOnly === true,
+      ...(_scopeId !== undefined ? { scopeId: _scopeId } : {}),
+    });
   }
   return out;
 }
@@ -79,12 +89,21 @@ export async function oweImport(
   object: IndexedFileObject,
   mime: string,
   aclOnly = false,
+  scope?: string,
 ): Promise<void> {
   const known = owed.get(object.objectID);
   if (!known && owed.size >= MAX_IMPORTS_OWED) throw new Error(`import_owed_full: ${owed.size} records already wait`);
-  const item: OwedImport = { rowId: owedRowId(walkKey, object.objectID), record: { ...object, content: '' }, mime, aclOnly };
-  const recordJson = JSON.stringify({ ...item.record, ...(aclOnly ? { _aclOnly: true } : {}) });
-  if (known && known.mime === mime && known.aclOnly === aclOnly && JSON.stringify(known.record) === JSON.stringify(item.record)) return;
+  const scopeId = scope ?? known?.scopeId;
+  const inScope = scopeId !== undefined;
+  const item: OwedImport = {
+    rowId: owedRowId(walkKey, object.objectID),
+    record: { ...object, content: '' },
+    mime,
+    aclOnly,
+    ...(inScope ? { scopeId } : {}),
+  };
+  const recordJson = JSON.stringify({ ...item.record, ...(aclOnly ? { _aclOnly: true } : {}), ...(inScope ? { _scopeId: scopeId } : {}) });
+  if (known && known.mime === mime && known.aclOnly === aclOnly && known.scopeId === scopeId && JSON.stringify(known.record) === JSON.stringify(item.record)) return;
   await store.upsertPendingExtraction({ objectId: item.rowId, jobToken: importOwedToken(walkKey), recordJson, format: mime });
   owed.set(object.objectID, item);
 }
@@ -149,8 +168,11 @@ export async function importOwed<TEntry, TEnv extends FileIndexingEnv>(
       } else if (current) {
         await importFileObjects(ctx.env, [current.object], { label });
         if (contentKindFor(adapter, ctx, current.object, current.mime)) {
-          const fill = await recordContentFills(store, ctx, [current], { label });
+          const { scopeId } = item;
+          const fill = await recordContentFills(store, ctx, [current], { label, ...(scopeId !== undefined ? { relistedScope: scopeId } : {}) });
           if (fill.error) throw new Error(`its text could not be queued: ${fill.error}`);
+          // A job may be reading an older version: the listing asks again.
+          if (fill.left && scopeId !== undefined) await KnownFiles.forget(store, ctx.walkKey, scopeId, fill.left, label);
         }
       } else if (adapter.objectIdsActorScoped) {
         // Its file is gone, or nobody may see it. An install-wide row may be
