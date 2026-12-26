@@ -146,9 +146,9 @@ export interface ViewCustomColumn {
 export interface ViewOptions {
   /**
    * Which members to list. `with`, the default: those with rows on the view's streams. `snapshot`: also those with
-   * a figure that is not zero, in the view's own dates, on a stream that has a snapshot measure, such as a product with
-   * stock that sold nothing. `all`: also every other
-   * member of the dimension's own table. `without`: only the members with no rows on the view's stream.
+   * a figure that is not zero, on the latest day of the view's own dates, on a stream that has a snapshot measure,
+   * such as a product with stock that sold nothing. `all`: also every other member of the dimension's own table.
+   * `without`: only the members with no rows on the view's stream.
    */
   activity?: 'with' | 'snapshot' | 'without' | 'all';
   total_row?: boolean;
@@ -2477,10 +2477,10 @@ function compileStreams(model: ReportingModel, view: ViewState, ctx: CompileCont
     return {
       select: part,
       // A snapshot measure reads its own stream's latest day in each set of dates.
-      // One read only to list its members needs the view's own dates and no more.
-      from: listed.has(key) ? factAcross(stream, range, [], null, false, []) : factAcross(stream, range, buckets, two ? two.comparison : null, mine.some(({ measure }) => measure.snapshot), earlierBuckets),
+      // One read only to list its members needs the latest day of the view's own dates, as a snapshot measure does.
+      from: listed.has(key) ? factAcross(stream, range, [], null, true, []) : factAcross(stream, range, buckets, two ? two.comparison : null, mine.some(({ measure }) => measure.snapshot), earlierBuckets),
       joins: [...scope.joins.values()],
-      where: listed.has(key) ? [...scope.where, ...activeRow(model, key)] : scope.where,
+      where: listed.has(key) ? [...scope.where, `${FACT}."__lastw"`, ...activeRow(model, key)] : scope.where,
       groupBy: placedOnly(
         levels ? levels.groupBy(totalRow) : totalRow ? `GROUP BY GROUPING SETS ((${codeExpr}), ())` : `GROUP BY ${codeExpr}`,
         scope, [...(view.levels ?? []), groupDim.key],

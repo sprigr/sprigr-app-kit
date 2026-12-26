@@ -36,7 +36,9 @@ describe('compileView, members holding a figure on a snapshot stream', () => {
   it('groups the snapshot stream beside the view\'s own, for its members only', () => {
     const out = compiled();
     expect(out.streams).toEqual(['sales', 'stock']);
-    expect(out.sql).toContain(`), s2 AS (\nSELECT f."product_code" AS "code", CAST(GROUPING(f."product_code") AS INTEGER) AS "__total"\nFROM (SELECT * FROM "stock_days" ${NOV('stock_date')}`);
+    expect(out.sql).toContain(`), s2 AS (\nSELECT f."product_code" AS "code", CAST(GROUPING(f."product_code") AS INTEGER) AS "__total"\nFROM (SELECT *, `);
+    // Read on the latest day of the dates, as a snapshot measure is: stock gone before then lists no one.
+    expect(out.sql).toContain(`= (SELECT MAX("stock_date") FROM "stock_days" ${NOV('stock_date').replace(') AS f', '')})) AS "__lastw" FROM "stock_days" ${NOV('stock_date')}`);
     // No product table is read, so a code with rows that is missing there is listed too.
     expect(out.tables).toEqual(['sales_lines', 'stock_days']);
   });
@@ -87,7 +89,7 @@ describe('compileView, members holding a figure on a snapshot stream', () => {
   });
 
   it('counts a row only when one of its stream\'s summed columns is not zero, or any row where it has none', () => {
-    expect(compiled().sql).toContain('WHERE (f."units" <> 0)\nGROUP BY GROUPING SETS ((f."product_code"), ())\n), g AS (');
+    expect(compiled().sql).toContain('WHERE f."__lastw" AND (f."units" <> 0)\nGROUP BY GROUPING SETS ((f."product_code"), ())\n), g AS (');
     // The view's own stream lists every member with a row, as before.
     expect(compiled().sql.split('<> 0')).toHaveLength(2);
     const m = model();
