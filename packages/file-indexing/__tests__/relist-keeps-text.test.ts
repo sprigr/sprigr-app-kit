@@ -4,8 +4,8 @@
  * must not be queued for a fill again; and the listing must leave the pass
  * time to fill text.
  */
-import { describe, expect, it } from 'vitest';
-import { contentFillToken, indexActorFiles, purgeActor } from '../src/index';
+import { describe, expect, it, vi } from 'vitest';
+import { MAX_CONTENT_FILL_ATTEMPTS, contentFillToken, indexActorFiles, purgeActor } from '../src/index';
 import type { FileIndexingContext, FileSourceAdapter } from '../src/index';
 import type { FakeFile } from './helpers/fake-source';
 import { clock, rig, type Rig } from './helpers/setup';
@@ -169,6 +169,85 @@ describe('a file that is not the one the index holds', () => {
   });
 });
 
+describe('a file whose text could not be extracted', () => {
+  const refused = (status: number, error: string) => Object.assign(new Error(`files.extract failed: ${status} ${error}`), { status });
+
+  /** One PDF, with `fail` called before each extraction. */
+  async function onePdf(fail: () => void) {
+    const lib = await library([pdf('p1')]);
+    lib.src.binary.set('p1', new TextEncoder().encode('pdf text'));
+    const files = lib.fp.env.SPRIGR!.files!;
+    const extract = files.extract!.bind(files);
+    let tries = 0;
+    files.extract = async (input) => {
+      tries++;
+      fail();
+      return extract(input);
+    };
+    return { lib, tries: () => tries };
+  }
+
+  it.each([
+    ['the platform failed', () => refused(500, 'internal')],
+    ['the call never landed', () => new Error('fetch failed')],
+    ['the extractor gave up', () => refused(422, 'the extractor exited with an error')],
+  ])('once, because %s: it is filled on the next pass', async (_why, error) => {
+    let down = true;
+    const { lib } = await onePdf(() => {
+      if (down) throw error();
+    });
+    await lib.pass({ contentFillBudgetMs: 0 });
+    expect(await lib.queued()).toEqual([oid('p1')]);
+    down = false;
+    await lib.pass();
+    expect(lib.row('p1').content).toBe('pdf text');
+    expect(await lib.queued()).toEqual([]);
+  });
+
+  it('every time: it is given up on, not tried for ever', async () => {
+    const { lib, tries } = await onePdf(() => {
+      throw refused(500, 'internal');
+    });
+    for (let i = 0; i < 12; i++) await lib.pass();
+    expect(tries()).toBe(1 + MAX_CONTENT_FILL_ATTEMPTS); // once in the listing, then from the queue
+    expect(await lib.queued()).toEqual([]);
+  });
+
+  it('because the source was rate-limiting: it waits without using up a try', async () => {
+    const { lib, tries } = await onePdf(() => {});
+    const download = lib.adapter.downloadBinary!;
+    lib.adapter.downloadBinary = async () => new Response('slow down', { status: 429 });
+    for (let i = 0; i < 2 * MAX_CONTENT_FILL_ATTEMPTS; i++) await lib.pass();
+    expect(await lib.queued()).toEqual([oid('p1')]);
+    lib.adapter.downloadBinary = download;
+    await lib.pass();
+    expect(lib.row('p1').content).toBe('pdf text');
+    expect(tries()).toBe(1);
+  });
+
+  it('because it has none (a scan): it is not tried again', async () => {
+    const { lib, tries } = await onePdf(() => {});
+    lib.src.binary.set('p1', new Uint8Array());
+    for (let i = 0; i < 3; i++) await lib.pass();
+    expect(tries()).toBe(1);
+    expect(await lib.queued()).toEqual([]);
+  });
+
+  it('because its job could not be recorded: it is queued instead', async () => {
+    const lib = await library([{ id: 's1', name: 's1.pptx', mime: 'application/vnd.openxmlformats-officedocument.presentationml.presentation', size: 1000 }]);
+    lib.src.binary.set('s1', new TextEncoder().encode('slides'));
+    const upsert = lib.store.upsertPendingExtraction.bind(lib.store);
+    lib.store.upsertPendingExtraction = async () => {
+      throw new Error('D1_ERROR: overloaded');
+    };
+    await lib.pass({ contentFillBudgetMs: 0 });
+    expect(await lib.queued()).toEqual([oid('s1')]);
+    lib.store.upsertPendingExtraction = upsert;
+    await lib.pass();
+    expect((await lib.store.listPendingExtractions(5)).map((r) => r.object_id)).toEqual([oid('s1')]);
+  });
+});
+
 describe('what is remembered', () => {
   it('is no extraction job and no waiting file, and a purge drops it', async () => {
     const lib = await library([text('a')]);
@@ -240,6 +319,59 @@ describe('time for text while a library is listed', () => {
       left = now;
     }
     expect(files.filter((f) => lib.row(f.id).content !== `text ${f.id}`)).toEqual([]);
+  });
+
+  /** Permission reads at 1 s a file that stop at the deadline they are given,
+   *  as microsoft-365's do: the files after it come back unread. */
+  async function slowPermissions(files: FakeFile[]) {
+    const c = clock();
+    const lib = await library(files);
+    const read = lib.adapter.resolvePrincipals.bind(lib.adapter);
+    const seen: string[][] = [];
+    lib.adapter.resolvePrincipals = async (entries, ctx) => {
+      const inTime = entries.filter(() => {
+        if (c.now() >= ctx.deadline!.at) return false;
+        c.advance(1_000);
+        return true;
+      });
+      if (entries.length > 0) seen.push(inTime.map((f) => f.id));
+      return read(inTime, ctx);
+    };
+    return { lib, seen, pass: () => lib.pass({ now: c.now, deadline: { at: c.now() + 40_000 } }) };
+  }
+
+  it('permission reads that would take the whole pass leave time for text too', async () => {
+    const files = Array.from({ length: 60 }, (_, i) => text(`t${10 + i}`));
+    const { lib, pass } = await slowPermissions(files);
+    await pass(); // nothing waited yet: the reads had the whole pass, 40 files
+    expect(await lib.queued()).toHaveLength(40);
+    expect((await pass()).contentFilled).toBeGreaterThan(0);
+  });
+
+  it('when the reads are cut short, files the index does not hold go first and no file is always last', async () => {
+    const files = Array.from({ length: 60 }, (_, i) => text(`t${10 + i}`));
+    const { lib, seen, pass } = await slowPermissions(files);
+    await pass();
+    await pass();
+    expect(seen[1]!.slice(0, 20).sort()).toEqual(files.slice(40).map((f) => f.id));
+    expect(files.filter((f) => !lib.row(f.id))).toEqual([]);
+
+    // Something always waits, so every listing from here on is cut as well.
+    let n = 0;
+    const random = vi.spyOn(Math, 'random').mockImplementation(() => (n++ * 0.618) % 1);
+    seen.length = 0;
+    for (let i = 0; i < 12; i++) {
+      await lib.store.upsertPendingExtraction({
+        objectId: 'waits',
+        jobToken: contentFillToken(lib.store.walkKey(lib.scope)),
+        recordJson: '{}',
+        format: PDF,
+      });
+      await pass();
+    }
+    random.mockRestore();
+    expect(seen.every((ids) => ids.length < files.length)).toBe(true);
+    expect(new Set(seen.flat()).size).toBe(files.length);
   });
 
   it('the listing keeps at least half the pass, and all of it when nothing waits', async () => {
