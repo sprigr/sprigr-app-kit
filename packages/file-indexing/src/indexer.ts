@@ -17,9 +17,10 @@
 import { actorKey, partialUpdateData, type Actor } from '@sprigr/apps-app-sdk';
 import { recordAclIdentityLink, removeAclIdentityLink } from '@sprigr/apps-acl-identity-link';
 import { isFetchBudgetTimeout, type Deadline } from '@sprigr/apps-fetch-budget';
-import { enrichObjectsWithContent, type ExtractionBudget } from './content';
+import { contentKindFor, enrichObjectsWithContent, type ExtractionBudget } from './content';
 import {
   CONTENT_FILL_BUDGET_MS,
+  DEFAULT_FILL_BINARY_START_RESERVE_MS,
   IDLE_CONTENT_FILL_BUDGET_MS,
   IDLE_CONTENT_FILL_CONCURRENCY,
   IDLE_CONTENT_FILL_MAX_BINARIES,
@@ -30,6 +31,7 @@ import {
 } from './content-fill';
 import { stampedPrincipalsValid } from './doc-acl';
 import { ownerPrincipalOf, stampEntries } from './stamp';
+import { KnownFiles, canKeepText, forgetContentState, patchKeptFiles } from './text-known';
 import { emitFileEvents, fileEventNames, type FileEvent } from './events';
 import { importFileObjects, MAX_OBJECTS_PER_IMPORT } from './import';
 import {
@@ -536,6 +538,9 @@ async function indexScope<TEntry, TEnv extends FileIndexingEnv>(
   let extraScopesWalked = 0;
   let extraScopesDeferred = 0;
   let extraError: string | undefined;
+  /** Files listed again unchanged: in the index already, with their text. */
+  let keptUnchanged = 0;
+  const knownFiles: KnownFiles[] = [];
   const extra: Record<string, unknown> = {};
   if (budget.includeExtraScopes !== false && adapter.extraScopes) {
     let plan: Awaited<ReturnType<NonNullable<typeof adapter.extraScopes>>> = null;
@@ -546,30 +551,71 @@ async function indexScope<TEntry, TEnv extends FileIndexingEnv>(
     }
     if (plan) {
       const result: ExtraScopesResult = { walked: [], deferredFrom: null, deferred: 0, errors: [] };
+      // Files waiting for text keep a share of the pass, and so does splitting
+      // a batch that failed last time: listing stops early.
+      const listDeadline = extraScopeDeadline(startBy, budget, now, (walkFills.waiting ?? 0) + contentDeferred);
+      const listCtx = listDeadline ? { ...ctx, deadline: listDeadline } : ctx;
+      const scopeEnrichDeadline =
+        listDeadline && enrichDeadline ? { at: Math.min(listDeadline.at, enrichDeadline.at) } : enrichDeadline;
+      const keepText = canKeepText(store, ctx);
       for (const [i, sc] of plan.scopes.entries()) {
-        if (deadlinePassed(startBy, now)) {
+        if (deadlinePassed(listDeadline, now)) {
           result.deferred = plan.scopes.length - i;
           result.deferredFrom = sc.id;
           break;
         }
         try {
-          const entries = await sc.list(ctx);
-          const stamped = await stampEntries(adapter, ctx, entries);
+          const entries = await sc.list(listCtx);
+          const files = keepText && entries.length > 0 ? await KnownFiles.load(store, walkKey, sc.id, label) : undefined;
+          // Reading permissions is the slow part of a listing, so it stops at
+          // the listing's deadline too. What it does not reach is read the
+          // next time the scope lists it, hence the order.
+          const ordered = files ? files.newFirst(entries, (e) => adapter.objectIdOf(e, ctx)) : entries;
+          const stamped = await stampEntries(adapter, listCtx, ordered);
           // A re-listed scope has no cursor to hold: an unresolved file is
           // skipped this pass and read again on the next one.
           skipped += stamped.skipped + stamped.unresolved;
           for (const [id, mime] of stamped.mimes) mimeByObjectId.set(id, mime);
-          const scopeEnriched = await enrichObjectsWithContent(adapter, store, ctx, stamped.objects, {
+          // A file the index holds in this version keeps its text: only its
+          // permissions are written.
+          let toImport = stamped.objects;
+          const kindOf = (o: IndexedFileObject) => contentKindFor(adapter, ctx, o, mimeByObjectId.get(o.objectID) ?? '');
+          if (files && toImport.length > 0) {
+            const oweUpdate = (o: IndexedFileObject) => oweImport(store, walkKey, owed, o, mimeByObjectId.get(o.objectID) ?? '', true);
+            // An owed file is written from its own record: bring that up to
+            // date, and do not read a text the import below would not write.
+            const waiting = toImport.filter((o) => owed.has(o.objectID));
+            toImport = toImport.filter((o) => !owed.has(o.objectID));
+            for (const o of waiting) {
+              if (owed.get(o.objectID)!.aclOnly && files.has(o, kindOf(o))) await oweUpdate(o);
+              else {
+                objects.push(o);
+                files.set(o, kindOf(o));
+              }
+            }
+            const kept = toImport.filter((o) => files.has(o, kindOf(o)));
+            const past = mayOwe ? { owe: oweUpdate, remainingMs: () => remainingBudgetMs(deadline, now), label } : undefined;
+            const missing = new Set(await patchKeptFiles(store, env, kept, past));
+            const keep = new Set(kept.filter((o) => !missing.has(o)));
+            toImport = toImport.filter((o) => !keep.has(o));
+            keptUnchanged += keep.size;
+          }
+          const scopeEnriched = await enrichObjectsWithContent(adapter, store, ctx, toImport, {
             mimeByObjectId,
             budget: extractBudget,
             throttled,
-            ...(enrichDeadline ? { deadline: enrichDeadline } : {}),
+            retryUnreadable: true,
+            ...(scopeEnrichDeadline ? { deadline: scopeEnrichDeadline } : {}),
             ...(budget.binaryStartReserveMs !== undefined ? { binaryStartReserveMs: budget.binaryStartReserveMs } : {}),
           });
           contentDeferred += scopeEnriched.recorded;
           contentAttempted += scopeEnriched.attempted;
           fillRecordFailed ??= scopeEnriched.recordFailed;
-          objects.push(...stamped.objects);
+          objects.push(...toImport);
+          if (files) {
+            for (const o of toImport) files.set(o, kindOf(o));
+            knownFiles.push(files);
+          }
           result.walked.push(sc.id);
         } catch (err) {
           if (isDeadlineError(adapter, err)) {
@@ -655,6 +701,8 @@ async function indexScope<TEntry, TEnv extends FileIndexingEnv>(
       return { ...base(), error: detail };
     }
   }
+  indexed += keptUnchanged;
+  for (const files of knownFiles) await files.save();
 
   // ── seen set, after the import (a seen ID never outruns its row) ──
   if (walkActive && seenIds.length > 0) {
@@ -889,6 +937,24 @@ async function walkContentDeadline(
   }
   if (waiting === 0) return { deadline, waiting };
   return { deadline: { at: deadline.at - Math.min(sliceMs, Math.floor(left / 2)) }, waiting };
+}
+
+/**
+ * When the extra scopes stop listing. A listing can take all the time it is
+ * given, on every pass, so with files waiting for text it leaves the drain its
+ * slice plus the reserve a binary needs to start, at most half of what is
+ * left. Otherwise the pass deadline.
+ */
+function extraScopeDeadline(
+  deadline: Deadline | undefined,
+  budget: IndexActorFilesBudget,
+  now: () => number,
+  waiting: number,
+): Deadline | undefined {
+  const sliceMs = budget.contentFillBudgetMs ?? CONTENT_FILL_BUDGET_MS;
+  if (!deadline || sliceMs <= 0 || waiting === 0) return deadline;
+  const left = Math.max(0, deadline.at - now());
+  return { at: deadline.at - Math.min(sliceMs + DEFAULT_FILL_BINARY_START_RESERVE_MS, Math.floor(left / 2)) };
 }
 
 /**
@@ -1395,7 +1461,7 @@ export async function purgeActor<TEntry, TEnv extends FileIndexingEnv>(
   // whose fills carry their own walk keys (sprigr-apps#2702).
   if (ctx.walkKey && store.deletePendingContentFills) {
     try {
-      await store.deletePendingContentFills(contentFillToken(ctx.walkKey));
+      await forgetContentState(store, ctx.walkKey);
       await store.deletePendingContentFills(importOwedToken(ctx.walkKey));
     } catch (err) {
       result.errors.push(`content_fills: ${errMsg(err)}`);

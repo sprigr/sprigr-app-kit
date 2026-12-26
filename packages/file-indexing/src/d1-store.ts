@@ -32,8 +32,9 @@
  */
 
 import { actorKey, type D1Like } from '@sprigr/apps-app-sdk';
-import { CONTENT_FILL_TOKEN_PREFIX, contentFillToken } from './content-fill';
+import { CONTENT_FILL_TOKEN_PREFIX } from './content-fill';
 import { importOwedToken } from './import-owed';
+import { forgetContentState } from './text-known';
 import { PURGE_PENDING_TOKEN } from './purge-pending';
 import { actorOfFileRow, emptyWalkMarkerKey } from './indexer';
 import type { FileIndexingRow, FileIndexingScope, FileIndexingStore, PendingExtractionRow } from './types';
@@ -222,7 +223,7 @@ export function createD1FileIndexingStore(
       // A fresh row starts a full walk that records its own content fills; a
       // previous enablement's queue would only double-count (sprigr-apps#2702).
       const key = store.walkKey(scope);
-      if (key) await store.deletePendingContentFills!(contentFillToken(key));
+      if (key) await forgetContentState(store, key);
       if (key) await store.deletePendingContentFills!(importOwedToken(key));
       // ...and a previous enablement's empty-walk run (sprigr-apps#2690).
       if (key) await store.clearWalkSeen(emptyWalkMarkerKey(key));

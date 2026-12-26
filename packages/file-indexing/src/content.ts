@@ -23,7 +23,7 @@
 import { deleteAppFile, hmacSha256Hex, randomHex, resolveInstallBridge } from '@sprigr/apps-app-sdk';
 import type { ExtractFormat, FileIndexingContext, FileSourceAdapter, FileIndexingStore, IndexedFileObject } from './types';
 import { deadlinePassed, remainingBudgetMs, type Deadline } from './tick-budget';
-import { recordContentFills } from './content-fill';
+import { isThrottleError, recordContentFills } from './content-fill';
 
 /** Only TEXT-LIKE files at or under this many bytes are downloaded. */
 export const MAX_CONTENT_BYTES = 256 * 1024;
@@ -160,9 +160,34 @@ async function defaultDeleteStaged(ctx: FileIndexingContext, key: string, label:
   }
 }
 
+/**
+ * Why a binary gave no text (0.2.15). Absent when it was read and holds none.
+ *   - failed: a reason that may pass (network, a 5xx, storage);
+ *   - unreadable: the platform refused the document. Its 422 covers both a
+ *     broken file and an extractor that fell over, so it may pass too;
+ *   - throttled, missing: the source's answer, as for a text download.
+ */
+export type ExtractFailure = 'failed' | 'unreadable' | 'throttled' | 'missing';
+
 export interface BinaryExtractResult {
   text: string;
   deferred?: { jobToken: string };
+  failure?: ExtractFailure;
+}
+
+function downloadFailure(status: number): ExtractFailure {
+  if (status === 429) return 'throttled';
+  return status === 404 || status === 410 ? 'missing' : 'failed';
+}
+
+/** A 4xx is an answer about this file; anything else may pass. */
+function thrownFailure(err: unknown, throttled: boolean): ExtractFailure {
+  if (throttled) return 'throttled';
+  // The platform's extract call throws with its status only in the message.
+  const said = /files\.extract failed: (\d{3})\b/.exec(err instanceof Error ? err.message : '')?.[1];
+  const status = said ? Number(said) : (err as { status?: unknown } | null)?.status;
+  const passing = typeof status !== 'number' || status >= 500 || status === 408 || status === 429;
+  return passing ? 'failed' : 'unreadable';
 }
 
 /**
@@ -245,7 +270,7 @@ export async function extractBinaryFileContent<TEntry>(
     const resp = await adapter.downloadBinary(object, ctx);
     if (!resp.ok) {
       console.warn(`${label} binary download failed (${resp.status}) for ${object.objectID}; leaving content empty`);
-      return { text: '' };
+      return { text: '', failure: downloadFailure(resp.status) };
     }
     let length: number;
     try {
@@ -298,13 +323,13 @@ export async function extractBinaryFileContent<TEntry>(
           token ? 'queued for async backfill' : 'no job_token returned, leaving content empty'
         }`,
       );
-      return token ? { text: '', deferred: { jobToken: token } } : { text: '' };
+      return token ? { text: '', deferred: { jobToken: token } } : { text: '', failure: 'failed' };
     }
     if (!result.ok || typeof result.text !== 'string') {
       console.warn(
         `${label} extract returned no text for ${object.objectID} (${format})${result.error ? `: ${result.error}` : ''}; leaving content empty`,
       );
-      return { text: '' };
+      return { text: '', failure: 'unreadable' };
     }
     return {
       text: capText(result.text, { label, what: object.objectID, alreadyTruncated: result.truncated === true }),
@@ -314,7 +339,7 @@ export async function extractBinaryFileContent<TEntry>(
       `${label} extract failed for ${object.objectID} (${format}) [${describeTrace(trace)}]; leaving content empty:`,
       err instanceof Error ? err.message : String(err),
     );
-    return { text: '' };
+    return { text: '', failure: thrownFailure(err, trace.stage === 'download' && isThrottleError(adapter, err)) };
   } finally {
     if (staged) {
       if (adapter.deleteStaged) {
@@ -347,7 +372,8 @@ export interface EnrichSummary {
   deferredDeadline: number;
   /** Eligible files not asked because their throttle key answered 429. */
   skippedThrottled: number;
-  /** Text or native fetches that threw (0.1.2). */
+  /** Fetches that failed for a reason that may pass (0.1.2; binaries too
+   *  since 0.2.15). */
   failed: number;
   /** Files recorded for a later content fill (0.1.2, sprigr-apps#2702): the
    *  deadline, budget and throttle deferrals above plus the failed fetches. */
@@ -393,7 +419,8 @@ export type ContentFetch =
   | { status: 'job'; jobToken: string }
   | { status: 'throttled' }
   | { status: 'missing' }
-  | { status: 'failed' };
+  | { status: 'failed' }
+  | { status: 'unreadable' };
 
 /**
  * Fetch the content for one object along its route. Never throws: a failure
@@ -438,6 +465,7 @@ export async function fetchObjectContent<TEntry>(
     version: typeof obj.modifiedAt === 'string' ? obj.modifiedAt : undefined,
   });
   if (extract.deferred) return { status: 'job', jobToken: extract.deferred.jobToken };
+  if (extract.failure) return { status: extract.failure };
   return { status: 'filled', text: extract.text };
 }
 
@@ -474,6 +502,10 @@ export async function enrichObjectsWithContent<TEntry>(
     /** 0.1.4 (sprigr-team#10300): do not START a binary extraction with less
      *  than this left before `deadline`; record it for a content fill. */
     binaryStartReserveMs?: number;
+    /** 0.2.15: also queue a document the platform refused. The extra scopes
+     *  do, because nothing else tries their files again. The main walk does
+     *  not: Dropbox sends a PDF refused there to its own OCR. */
+    retryUnreadable?: boolean;
   } = {},
 ): Promise<EnrichSummary> {
   const label = adapter.logLabel ?? '[file-indexing]';
@@ -542,7 +574,7 @@ export async function enrichObjectsWithContent<TEntry>(
       waiting.push({ object: obj, mime });
       continue;
     }
-    if (got.status === 'failed') {
+    if (got.status === 'failed' || (got.status === 'unreadable' && opts.retryUnreadable)) {
       failed++;
       waiting.push({ object: obj, mime });
       continue;
@@ -557,12 +589,15 @@ export async function enrichObjectsWithContent<TEntry>(
         });
       } catch (err) {
         console.warn(
-          `${label} failed to record pending extraction for ${obj.objectID}; it stays metadata-only:`,
+          `${label} failed to record pending extraction for ${obj.objectID}; it is queued for a content fill:`,
           err instanceof Error ? err.message : String(err),
         );
+        failed++;
+        waiting.push({ object: obj, mime });
       }
     }
     // 'missing': the source says the file is gone; the walk's deletion handles it.
+    // 'unreadable' without retryUnreadable: the row stays without text.
   }
   if (deferredDeadline > 0) {
     console.warn(
