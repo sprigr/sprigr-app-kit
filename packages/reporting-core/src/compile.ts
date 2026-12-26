@@ -144,7 +144,12 @@ export interface ViewCustomColumn {
   hidden?: boolean;
 }
 export interface ViewOptions {
-  activity?: 'with' | 'without' | 'all';
+  /**
+   * Which members to list. `with`, the default: those with rows on the view's streams. `any`: also those with rows
+   * on any other stream in the same dates, such as a product with stock that sold nothing. `all`: also every other
+   * member of the dimension's own table. `without`: only the members with no rows on the view's stream.
+   */
+  activity?: 'with' | 'any' | 'without' | 'all';
   total_row?: boolean;
   /** One row for the members a drill step on the group-by dimension leaves out. `__total` is 2 on it. */
   others_row?: boolean;
@@ -399,6 +404,8 @@ function compileMode(model: ReportingModel, view: ViewState, ctx: CompileContext
     }
   }
   if (view.mode === 'custom') return compileCustom(model, view, ctx);
+  // Members of the other streams are listed by grouping those streams beside the view's own.
+  if (view.options?.activity === 'any') return compileStreams(model, view, ctx);
   // A total or period variance view never takes the long shape, so it falls back whatever the shape.
   const direct = view.mode === 'total' || view.mode === 'period_variance';
   try {
@@ -478,7 +485,9 @@ export function compileRollupView(model: ReportingModel, view: ViewState, ctx: C
     // A dimension only the rollup lacks would read as blank where the rows hold it, so such a rollup is passed over.
     const pick = smallestFirst.find((rollup) => {
       const tried = compileView(onRollup(model, key, rollup), view, ctx);
-      return tried.ok && (tried.missing_dimensions?.length ?? 0) === (plain.missing_dimensions?.length ?? 0);
+      // A stream read only to list its members is passed over when it lacks a dimension, so a rollup must not cause that.
+      return tried.ok && (tried.missing_dimensions?.length ?? 0) === (plain.missing_dimensions?.length ?? 0)
+        && (tried.streams?.length ?? 0) === (plain.streams?.length ?? 0);
     });
     if (!pick) return none(`no rollup of "${key}" holds every dimension and measure this view reads`);
     rolled = onRollup(rolled, key, pick);
@@ -2282,8 +2291,11 @@ function compileStreams(model: ReportingModel, view: ViewState, ctx: CompileCont
   const options: ViewOptions = view.options ?? {};
   // A total, period, variance or period variance view comes here too, when one of its measures belongs to another stream.
   const what = view.mode === 'stream' ? 'stream mode' : 'a view of more than one stream';
-  if ((options.activity ?? 'with') !== 'with') fail('option_unsupported', `the activity option is not compiled for ${what} yet`);
+  const listAny = options.activity === 'any';
+  if (!listAny && (options.activity ?? 'with') !== 'with') fail('option_unsupported', `"${String(options.activity)}" as the activity option is not compiled for ${what} yet`);
   if (options.others_row) fail('option_unsupported', `an others row is not compiled for ${what} yet`);
+  // A member listed for its rows on another stream has blank figures, which this option would hide again.
+  if (listAny && options.hide_zero_rows) fail('option_unsupported', 'hiding zero rows with the activity option is not compiled yet');
   const totalRow = options.total_row === true;
   const averageRow = options.average_row === true;
   const sumRow = options.sum_row === true;
@@ -2416,10 +2428,22 @@ function compileStreams(model: ReportingModel, view: ViewState, ctx: CompileCont
   const source = derived.length > 0 ? 'v' : 'g';
 
   // One stage per stream: the view's own first, then the others its measures read, in the model's order.
-  const streamKeys = [lead.stream.key, ...model.streams.map((s) => s.key).filter((key) => key !== lead.stream.key && needed.has(key))];
+  // With `any`, the streams no figure needs come too, only to list their members. One that lacks a dimension the view
+  // groups or filters by cannot say which members to list, so it is left out.
+  const listed = new Map<string, Scope>();
+  if (listAny) model.streams.filter((s) => s.key !== lead.stream.key && !needed.has(s.key)).forEach(({ key }) => {
+    try {
+      const own = scopeOf(model, { ...view, stream: key }, ctx, false, false, terms);
+      if (nest) nestOf(view, own);
+      listed.set(key, own);
+    } catch (err) {
+      if (!(err instanceof ReportingError) || err.reason !== 'dimension_not_on_stream') throw err;
+    }
+  });
+  const streamKeys = [lead.stream.key, ...model.streams.map((s) => s.key).filter((key) => key !== lead.stream.key && (needed.has(key) || listed.has(key)))];
   const stages = streamKeys.map((key, i): StreamStage => {
     // A stream that lacks a dimension the view uses refuses here, by name, unless the view reads it as blank.
-    const scope = i === 0 ? lead : scopeOf(model, { ...view, stream: key }, ctx, false, false, terms, true);
+    const scope = i === 0 ? lead : listed.get(key) ?? scopeOf(model, { ...view, stream: key }, ctx, false, false, terms, true);
     const { stream, codeExpr } = scope;
     const mine = needed.get(key) ?? [];
     const grouping = `GROUPING(${codeExpr})`;
