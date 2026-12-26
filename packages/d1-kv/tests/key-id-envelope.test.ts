@@ -87,6 +87,30 @@ describe('replacing an install key (#283)', () => {
   });
 });
 
+describe('a second key that is not usable', () => {
+  const BAD = 'tooshort';
+
+  it('does not stop a value the install key opens, in either format', async () => {
+    const sealed = await encryptValue(KEY_A, TOKEN);
+    const { store } = setup({ [T]: { refresh_token: sealed } }, { mode: 'encrypt', kek: KEY_A, secondaryKek: BAD });
+
+    expect(await store.get('refresh_token')).toBe(TOKEN);
+    expect(await decryptValue(KEY_A, await sealV2(KEY_A, TOKEN), 'x', { secondaryKek: BAD })).toBe(TOKEN);
+  });
+
+  it('is reported when a value needs it', async () => {
+    for (const sealed of [await encryptValue(KEY_B, TOKEN), await sealV2(KEY_B, TOKEN)]) {
+      await expect(decryptValue(KEY_A, sealed, 'x', { secondaryKek: BAD })).rejects.toThrow(/decoded to 8 bytes/);
+    }
+  });
+
+  it('an unusable install key is still refused, whatever the second key opens', async () => {
+    const sealed = await encryptValue(KEY_A, TOKEN);
+
+    await expect(decryptValue(BAD, sealed, 'x', { secondaryKek: KEY_A })).rejects.toThrow(/decoded to 8 bytes/);
+  });
+});
+
 describe('values that name their key (v2)', () => {
   it('reads a fixed v2 value, so the format cannot drift', async () => {
     expect(await decryptValue(KEY_A, FIXED_V2, 'users.refresh_token')).toBe(TOKEN);
