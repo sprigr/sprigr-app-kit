@@ -8,10 +8,10 @@
  *                                  throws err.code='no_grant_for_tool'. This
  *                                  is the CONSUMER side — see
  *                                  examples/showcase-consumer for a full app.
- *   integrations.invoke(req)       call a tool on a brand-connected built-in
- *                                  integration (declared in
- *                                  integration_dependencies). A missing
- *                                  integration throws err.code='no_integration'.
+ *   integrations.invoke(req)       call a tool on the company's Shopify app.
+ *                                  app_dependencies on "shopify" gives access
+ *                                  to the tool; integration_dependencies gives
+ *                                  on_install the store's integration id.
  *   emit(name, payload, opts)      emit a marketplace event; cross-tenant
  *                                  delivery is gated by cross_tenant_emits[]
  *                                  AND the granting brand's consent.
@@ -32,7 +32,7 @@ export async function pingHelloMarketplace(env: ShowcaseEnv): Promise<HandlerOk 
   );
 }
 
-/** Correlate an Acme deal with a Shopify order via integration_dependencies. */
+/** Correlate an Acme deal with a Shopify order. The tool is declared in app_dependencies on "shopify". */
 export async function correlateShopifyOrder(
   env: ShowcaseEnv,
   integrationId: string,
@@ -45,7 +45,7 @@ export async function correlateShopifyOrder(
         tool: 'shopify_list_orders',
         args: { limit: 5 },
       }),
-    'correlateShopifyOrder calls env.SPRIGR.integrations.invoke (integration_dependencies grant) — publish to staging.',
+    'correlateShopifyOrder calls env.SPRIGR.integrations.invoke (app_dependencies grant on shopify): publish to staging.',
   );
 }
 
