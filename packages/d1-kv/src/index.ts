@@ -40,5 +40,6 @@ export { ENVELOPE_PREFIX, isEncryptedValue } from './token-crypto';
  * and re-sealing a legacy cleartext value with a compare-and-set).
  */
 export { encryptValue, decryptValue } from './token-crypto';
+export type { DecryptOptions } from './token-crypto';
 
 export type { D1Like, D1PreparedStatementLike } from './types';
