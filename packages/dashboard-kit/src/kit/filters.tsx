@@ -34,7 +34,7 @@ export function Toggle({ on, onChange, label }: { on: boolean; onChange: (v: boo
   return (
     <button type="button" onClick={() => onChange(!on)} className="inline-flex items-center gap-2 text-[12.5px] font-medium" style={{ color: on ? 'var(--text)' : 'var(--text-3)' }}>
       <span className="relative transition-colors" style={{ width: 32, height: 18, borderRadius: 999, background: on ? 'var(--accent)' : 'var(--border-strong)' }}>
-        <span className="absolute top-0.5 transition-all" style={{ left: on ? 16 : 2, width: 14, height: 14, borderRadius: 999, background: 'white', boxShadow: '0 1px 2px rgba(0,0,0,0.2)' }} />
+        <span className="absolute top-0.5 transition-all" style={{ left: on ? 16 : 2, width: 14, height: 14, borderRadius: 999, background: on ? 'var(--on-accent)' : 'white', boxShadow: '0 1px 2px rgba(0,0,0,0.2)' }} />
       </span>
       {label}
     </button>
