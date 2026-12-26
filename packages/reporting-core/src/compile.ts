@@ -934,14 +934,6 @@ function scopeOf(model: ReportingModel, view: ViewState, ctx: CompileContext, wi
   // the joins are its own, so the view's stream and the measure's stream never meet row by row.
   /** The rules above each rule, in a filter that goes in order. */
   const above = new Map<LeafRule, FilterRules>();
-  // The table a member rule lists a dimension's members from: its own, else that of the dimension it hangs off,
-  // so a member exists only when some row of that table carries it.
-  const memberSource = (dim: ModelDimension): { table: string; column: string } => {
-    if (dim.table && dim.code) return { table: dim.table, column: dim.code };
-    const parent = dim.via ? dimension(dim.via.dimension) : undefined;
-    if (dim.via && parent?.table) return { table: parent.table, column: dim.via.column };
-    return fail('dimension_has_no_table', `"${dim.key}" has no table to list its members from`);
-  };
   // One side of a member rule: each member's figure of `key` on that measure's own stream over `window`.
   // With `where`, only the rows of that measure's stream that pass it are read.
   // `before`: the rules listed above it in a filter that goes in order, whose rows are the only ones read.
@@ -1016,20 +1008,19 @@ function scopeOf(model: ReportingModel, view: ViewState, ctx: CompileContext, wi
     if (rule.where !== undefined && rule.against !== undefined) fail('measure_filter_unsupported', 'a member rule limited by where compares with a value, not with another measure');
     const window = memberWindow(model, view, ctx, rule);
     const left = memberSide(rule, rule.measure, window, rule.where, above.get(rule));
-    // The members that pass when no side has rows are listed from a table, as the fact rows cannot name them.
-    const listedFrom = (joins: (listed: string) => string, test: string): string => {
-      const source = memberSource(dimension(rule.dimension));
-      const listed = `"__mb".${q(source.column)}`;
-      return `CAST(${outer} AS VARCHAR) IN (SELECT CAST(${listed} AS VARCHAR) FROM ${q(source.table)} AS "__mb" `
-        + `${joins(`CAST(${listed} AS VARCHAR)`)} WHERE ${test})`;
-    };
+    // When 0 passes, so does every member with no figure, and the fact rows of the figure cannot name those.
+    // The rule then drops the members whose figure fails. Listing the ones that pass from the dimension's table
+    // would lose a code that has rows but is missing there. A row with no code passes no member rule.
+    const allBut = (failing: string): string => `(${outer} IS NOT NULL AND CAST(${outer} AS VARCHAR) NOT IN (${failing}))`;
     if (rule.against !== undefined) {
       const right = memberSide(rule, rule.against, window, undefined, above.get(rule));
       const a = left.blankIsZero ? 'COALESCE("__a"."__v", 0)' : '"__a"."__v"';
       const b = right.blankIsZero ? 'COALESCE("__b"."__v", 0)' : '"__b"."__v"';
       const test = `${a} ${rule.cmp} ${b}`;
       if (left.blankIsZero && right.blankIsZero && zeroPasses(rule.cmp, 0)) {
-        return listedFrom((m) => `LEFT JOIN (${left.figures}) AS "__a" ON "__a"."__m" = ${m} LEFT JOIN (${right.figures}) AS "__b" ON "__b"."__m" = ${m}`, test);
+        return allBut(`SELECT COALESCE("__a"."__m", "__b"."__m") FROM (${left.figures}) AS "__a" `
+          + `FULL OUTER JOIN (${right.figures}) AS "__b" ON "__b"."__m" = "__a"."__m" `
+          + `WHERE COALESCE("__a"."__m", "__b"."__m") IS NOT NULL AND NOT (${test})`);
       }
       // A member with rows on either side; a blank that stays blank fails the test.
       return `CAST(${outer} AS VARCHAR) IN (SELECT COALESCE("__a"."__m", "__b"."__m") FROM (${left.figures}) AS "__a" `
@@ -1039,7 +1030,7 @@ function scopeOf(model: ReportingModel, view: ViewState, ctx: CompileContext, wi
     if (!(left.blankIsZero && zeroPasses(rule.cmp, rule.value as number))) {
       return `CAST(${outer} AS VARCHAR) IN (SELECT CAST(${left.member} AS VARCHAR) ${left.from} ${left.kept}GROUP BY ${left.member} HAVING ${left.figure} ${rule.cmp} ${value})`;
     }
-    return listedFrom((m) => `LEFT JOIN (${left.figures}) AS "__r" ON "__r"."__m" = ${m}`, `COALESCE("__r"."__v", 0) ${rule.cmp} ${value}`);
+    return allBut(`SELECT "__r"."__m" FROM (${left.figures}) AS "__r" WHERE "__r"."__m" IS NOT NULL AND NOT (COALESCE("__r"."__v", 0) ${rule.cmp} ${value})`);
   };
   const dimensionLeafWith = (resolve: (dimKey: string, property: string) => string) => (rule: LeafRule): string => {
     if (isMemberRule(rule)) {

@@ -70,7 +70,7 @@ describe('compileView, a member rule on an expression over points', () => {
     const { sql } = compiled(only(gap));
     expect(sql).not.toContain('FULL OUTER JOIN');
     expect(sql).not.toContain('COALESCE("__p');
-    expect(sql).not.toContain('"__mb"');
+    expect(sql).not.toContain('NOT IN');
   });
 
   it('is answered from rollups of both streams when each holds what it reads', () => {
