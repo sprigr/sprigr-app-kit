@@ -512,6 +512,9 @@ export interface FileIndexingStore {
   /** Rows carrying exactly this token, least recently touched first. */
   listPendingContentFills?(jobToken: string, limit: number): Promise<PendingExtractionRow[]>;
   countPendingContentFills?(jobToken: string): Promise<number>;
+  /** 0.2.13: rows per token, in one read. Without it a pass lists its owed
+   *  imports instead of counting them. */
+  countPendingByToken?(jobTokens: string[]): Promise<Map<string, number>>;
   deletePendingContentFills?(jobToken: string): Promise<void>;
 }
 

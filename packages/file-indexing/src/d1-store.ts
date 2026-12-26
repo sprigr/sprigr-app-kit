@@ -33,6 +33,7 @@
 
 import { actorKey, type D1Like } from '@sprigr/apps-app-sdk';
 import { CONTENT_FILL_TOKEN_PREFIX, contentFillToken } from './content-fill';
+import { importOwedToken } from './import-owed';
 import { PURGE_PENDING_TOKEN } from './purge-pending';
 import { actorOfFileRow, emptyWalkMarkerKey } from './indexer';
 import type { FileIndexingRow, FileIndexingScope, FileIndexingStore, PendingExtractionRow } from './types';
@@ -222,6 +223,7 @@ export function createD1FileIndexingStore(
       // previous enablement's queue would only double-count (sprigr-apps#2702).
       const key = store.walkKey(scope);
       if (key) await store.deletePendingContentFills!(contentFillToken(key));
+      if (key) await store.deletePendingContentFills!(importOwedToken(key));
       // ...and a previous enablement's empty-walk run (sprigr-apps#2690).
       if (key) await store.clearWalkSeen(emptyWalkMarkerKey(key));
       const now = clock();
@@ -474,6 +476,15 @@ export function createD1FileIndexingStore(
         .bind(jobToken)
         .first<{ n: number }>();
       return Number(row?.n ?? 0);
+    },
+
+    async countPendingByToken(jobTokens) {
+      if (jobTokens.length === 0) return new Map();
+      const res = await db
+        .prepare(`SELECT job_token, COUNT(*) AS n FROM ${PENDING} WHERE job_token IN (${jobTokens.map(() => '?').join(', ')}) GROUP BY job_token`)
+        .bind(...jobTokens)
+        .all<{ job_token: string; n: number }>();
+      return new Map(res.results.map((r) => [r.job_token, Number(r.n)]));
     },
 
     async deletePendingContentFills(jobToken) {

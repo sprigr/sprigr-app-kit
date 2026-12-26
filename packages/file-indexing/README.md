@@ -20,6 +20,7 @@ The package owns everything that must behave the same for every provider:
 | Principal grammar | `user:` / `group:` / `org:` / `public`, byte-identical to the platform (`__tests__/doc-acl-platform-parity.test.ts`, a fixture generated from sprigr-team `packages/shared/src/utils/doc-acl.ts`). A principal may hold no whitespace, U+0085 included, which the engine trims and JS does not. `keepValidPrincipals(candidates, scope)` drops invalid ones and warns once without the values |
 | Fail closed | A file whose permissions cannot be read is skipped, never stamped `public`. A row whose principals do not validate is never sent, so one bad row cannot reject a whole batch |
 | Cursor discipline | The cursor moves only after its rows are imported, seen IDs recorded, deletions applied and events emitted. Any failure keeps the old cursor |
+| Failing batches | Indexing continues past a failing batch: an import the index answers with a 5xx is split until the failing record stands alone, that record is set aside and imported on a later pass, and the cursor moves on. See "Failing batches" below |
 | Caught-up passes | A pass that moved nothing (same cursor, nothing indexed or skipped, last status ok) writes no state row until `last_indexed_at` is older than `CURSOR_HEARTBEAT_MS` (30 min; `cursorHeartbeatMs` overrides it), so `listEnabled` keeps its order. It counts the content-fill queue once (sprigr-app-kit#292) |
 | Unreadable permissions | A transient permission failure holds the cursor at that page so the file is retried (sprigr-apps#2419), bounded by `MAX_UNRESOLVED_HOLD_MS` |
 | Content | Text-like files up to 256 KB, native exports, and PDF/OOXML through the platform extract bridge (5 per pass, staged under random single-use keys); pptx drains as a durable job. Binaries of 16 MiB or more stay metadata-only. Text is capped at 32000 chars, and a cut is logged and marked |
@@ -251,6 +252,25 @@ A row is dropped (and logged) when the file vanished (`refetchEntry` returned nu
 
 Show the backlog. `outcome.contentPending` (and `countPendingContentFills(store, scope)` for a status tool) is the number of files of that scope still searchable by name only; `describeContentPending(n)` gives the sentence for the agent reading the status ("12 files are searchable by name only until their text is processed; a search by what a file says can miss it until then, so read the file itself before saying its text does not exist."). An app that reports "ok" while this is above zero tells agents the text does not exist.
 
+## Failing batches: indexing continues
+
+Since 0.2.13, an import batch the index answers with a 5xx is split in ten until the failing record stands alone. That record is stored as owed in the pending-extraction table (no migration), and the rest of the batch and the cursor go on. The scheduled re-stamp (`refreshAclPrincipals`) does the same with its updates.
+
+- **Nothing is owed until another write has landed.** While none has, the failure may be the index's, so the pass holds. A refresh page that holds only failing files first tries an update of up to 3 files from the top of the listing.
+- **A failed write never removes a row.** The index keeps the version it had until the owed write lands, as it did while the pass held. The other files are up to date.
+- Each later pass starts by trying up to `OWED_IMPORTS_PER_PASS` (10) owed records, starting none after `OWED_IMPORT_BUDGET_MS` (5 s). One that fails again stays owed, for as many passes as it takes. An import's text follows as a content fill. A record owed by a re-stamp is tried as an update first, which keeps the row's text, then as an import.
+- The owed record is kept current: a walk that sees the file again updates it, a deletion or a completed full walk that no longer sees the file drops it, and so do `purgeActor` and `enable`.
+- `outcome.importOwed` counts what is owed after the pass (`owed` on a refresh's outcome). It is not an error.
+- A record the search engine itself refuses is split out too: the platform reports that as a 502. Only a 4xx, the platform refusing the call, is not split.
+- The cursor still holds (`import_failed`) on a 4xx, when more than `MAX_SET_ASIDE_PER_BATCH` (5) records of one batch fail in a pass (splitting stops there; those five stay owed and are left out, so the next pass gets further), when `MAX_IMPORTS_OWED` (200) records already wait, when less than `MIN_SPLIT_MS` (5 s) is left, when nothing has landed, and when none of a batch's ten parts lands, whatever landed before it. The refresh holds its page in the same cases.
+- A record already owed never holds the refresh. One owed by indexing still gets its update tried, so a permission change can reach the row while the import fails; if that fails too, the owed record carries the new permissions.
+- After an `import_failed` pass with a deadline, the next pass starts no pages or text fetches in the second half of its time, so it can split the batch.
+- A store without the content-fill methods behaves as before: the cursor holds.
+
+A content-fill chunk is split the same way. A row that fails spends one of its `MAX_CONTENT_FILL_ATTEMPTS` and the others land. When no fill lands in the pass, for example because the failing row is the only one ready, no attempt is spent and it stays queued.
+
+An app with its own batched index write can use `writePastFailures(records, deps)` directly: pass `write`, the ids already `owed`, `owe` (store one, throw when it could not be stored) and `remainingMs`. Pass the returned `landed` to the next batch, and `probe` when a batch may hold only failing records.
+
 ## The store
 
 A new app uses the package's default tables: copy `DEFAULT_FILE_INDEXING_SCHEMA_SQL` into its first file-indexing migration (the app owns its migrations, which are immutable once published) and call `createD1FileIndexingStore(env.DB)` with no config. The two existing apps keep their tables:
@@ -298,7 +318,9 @@ It purges nothing, and says why in `purgeSkipped`, when the rows cannot be told 
 ## Failure modes
 
 - **`outcome.error = 'permissions_unresolved: ...'`, `held: true`**: some files' permissions could not be read; the cursor waits at that page and retries. After `MAX_UNRESOLVED_HOLD_MS` (6 h, needs `heldSinceColumn`) the pass skips them and reports `permissions_unresolved_released`.
-- **`import_failed` / `delete_failed` / `reconcile_failed` / `walk_seen_record_failed`**: the cursor did not move; the next pass re-walks.
+- **`import_failed` / `delete_failed` / `reconcile_failed` / `walk_seen_record_failed`**: the cursor did not move; the next pass re-walks. `import_failed` no longer means one bad record: see "Failing batches" above for when it still holds.
+- **`import_owed_read_failed: ...`**: the owed records could not be read, so the pass did nothing; the next one tries again.
+- **`outcome.importOwed > 0`**: records set aside because the index keeps failing on them; later passes write them, and the index keeps their old version meanwhile. Not an error.
 - **`<cursorResetDetail>`**: the provider rejected the cursor; it is reset and the next pass does a full walk.
 - **`busy: true`**: `adapter.runExclusive` found another invocation holding the scope; nothing ran.
 - **`purgeSkipped: 'shared_prefix'` / `'no_indexing_row'`**: see "Disconnect purge" above. Indexing is still switched off and the identity unlinked.
@@ -357,7 +379,18 @@ It purges nothing, and says why in `purgeSkipped`, when the rows cannot be told 
 
 0.2.6 (sprigr-team#13096) needs no code change. Bump the pin. A streamed staging put that hits a transient R2 fault now re-downloads the file once and retries (one extra provider download, only on that fault, skipped past the tick deadline), and the extract logs name the stage, branch, attempt and retry outcome (see "Failure modes").
 
+## Upgrading to 0.2.13
+
+0.2.13 needs no migration and no code change. Bump the pin. Indexing continues past a failing batch (see "Failing batches").
+
+1. **An app that queries the pending-extraction table itself** must leave out every token that starts with `CONTENT_FILL_TOKEN_PREFIX`, as `createD1FileIndexingStore` does: owed records carry `content-fill:owed#<walkKey>`.
+2. **Optional: show `outcome.importOwed`** next to `contentPending`.
+3. **An app with its own handling of a failing batch in its `restamp` hook** should drop it: the refresh does it. `restamp` is now called once per split batch, and `outcome.owed` counts the files set aside.
+4. **New store method, optional: `countPendingByToken`.** `createD1FileIndexingStore` has it. It replaces the content-fill count at the start of a pass, so a caught-up pass still makes one count.
+
 ## API
+
+Failing batches: `writePastFailures`, `WritePastFailuresDeps`, `WritePastFailuresResult`, `isServerFailure`, `MAX_SET_ASIDE_PER_BATCH`, `MIN_SPLIT_MS`, `MAX_IMPORTS_OWED`, `OWED_IMPORTS_PER_PASS`, `OWED_IMPORT_BUDGET_MS`.
 
 Grammar: `PUBLIC_PRINCIPAL`, `ACL_PRINCIPALS_ATTR`, `userPrincipal`, `groupPrincipal`, `orgPrincipal`, `isValidPrincipal`, `normalizePrincipal`, `stampedPrincipalsValid`.
 

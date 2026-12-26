@@ -27,6 +27,15 @@ function counting(store: FileIndexingStore) {
           },
         }
       : {}),
+    // The same COUNT, over two tokens in one read.
+    ...(store.countPendingByToken
+      ? {
+          countPendingByToken: async (tokens: string[]) => {
+            calls.countPendingContentFills++;
+            return store.countPendingByToken!(tokens);
+          },
+        }
+      : {}),
   };
   return { store: wrapped, calls };
 }

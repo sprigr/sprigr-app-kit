@@ -41,6 +41,7 @@ import {
 import { importFileObjects, partitionValidObjects } from './import';
 import { stampEntries } from './stamp';
 import { MIN_ITEM_BUDGET_MS, remainingBudgetMs } from './tick-budget';
+import { writePastFailures } from './write-past-failures';
 import type {
   FileIndexingContext,
   FileIndexingScope,
@@ -517,20 +518,45 @@ export async function drainContentFills<TEntry>(
       break;
     }
     const chunk = ready.slice(i, i + CONTENT_FILL_IMPORT_CHUNK);
+    // The chunk continues past a row the index keeps failing on. That row
+    // spends an attempt, unless nothing landed at all (the index is down).
+    const landed: string[] = [];
+    const failing = new Map<string, string>();
+    let settled = 0;
+    let failure: unknown;
     try {
-      await importFileObjects(
-        ctx.env,
-        chunk.map((r) => r.object),
-        { label },
-      );
-      await store.deletePendingExtractions(chunk.map((r) => r.row.object_id));
-      out.filled += chunk.length;
+      await writePastFailures(chunk.map((r) => r.object), {
+        write: async (batch) => {
+          const updated = await importFileObjects(ctx.env, batch, { label });
+          landed.push(...batch.map((o) => o.objectID));
+          return { updated, skippedMissing: 0 };
+        },
+        owed: new Set(),
+        landed: out.filled > 0,
+        owe: async (id, error) => void failing.set(id, error),
+        remainingMs: () => remainingBudgetMs(opts.deadline, now),
+        label,
+      });
     } catch (err) {
-      // The import (or the cleanup after it) failed: this chunk and the ones
-      // after it stay queued and are fetched again next pass. Not counted
-      // against their attempts.
-      const rest = ready.length - i;
-      out.error = `content_fill_import_failed: ${err instanceof Error ? err.message : String(err)}`;
+      failure = err;
+    }
+    try {
+      if (landed.length > 0) await store.deletePendingExtractions(landed);
+      out.filled += landed.length;
+      settled = landed.length;
+      for (const { row } of chunk) {
+        if (!failing.has(row.object_id)) continue;
+        await retry(row, `the index write failed: ${failing.get(row.object_id)}`);
+        settled++;
+      }
+    } catch (err) {
+      failure ??= err;
+    }
+    if (failure !== undefined) {
+      // What did not land stays queued, with the chunks after it, and is
+      // fetched again next pass.
+      const rest = ready.length - i - settled;
+      out.error = `content_fill_import_failed: ${failure instanceof Error ? failure.message : String(failure)}`;
       console.warn(`${label} ${out.error}; ${rest} row(s) stay queued`);
       out.waiting += rest;
       break;
