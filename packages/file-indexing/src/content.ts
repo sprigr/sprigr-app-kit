@@ -183,7 +183,9 @@ function downloadFailure(status: number): ExtractFailure {
 /** A 4xx is an answer about this file; anything else may pass. */
 function thrownFailure(err: unknown, throttled: boolean): ExtractFailure {
   if (throttled) return 'throttled';
-  const status = (err as { status?: unknown } | null)?.status;
+  // The platform's extract call throws with its status only in the message.
+  const said = /files\.extract failed: (\d{3})\b/.exec(err instanceof Error ? err.message : '')?.[1];
+  const status = said ? Number(said) : (err as { status?: unknown } | null)?.status;
   const passing = typeof status !== 'number' || status >= 500 || status === 408 || status === 429;
   return passing ? 'failed' : 'unreadable';
 }
