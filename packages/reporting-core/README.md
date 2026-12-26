@@ -141,6 +141,7 @@ Refused with a named reason until built: an others row in stream mode; the activ
 - A range (`{ range: { from, to } }`) gives each end its own form: `{ date }` for a day that stays put, or `{ unit, offset }` for a whole unit counted from the current one. It starts on the first day `from` names and ends on the last day `to` names, so `{ range: { from: { date: '2024-01-15' }, to: { unit: 'day', offset: 0 } } }` runs from 15 January 2024 to today.
 - A quarter, as a grain and as a unit, is counted from the start of the financial year. It is the calendar quarter when that year starts in January, April, July or October. Its label is its months, such as "Jul to Sep 2026".
 - `-2^2` is -4.
+- A sort on a figure ranks a blank as zero and compares to six decimals, so two members with the same figure list by code. A sort on a code or a property lists blanks last.
 - `AVERAGE` and `SUM` skip blanks.
 - In a variance, a blank counts as 0, and the percentage is blank when there is no previous value.
 - With a filter on a measure, the total row is the total of every member, not of the rows left showing.

@@ -64,7 +64,7 @@ describe('calculations on the view', () => {
       calculations: [{ key: 'net', formula: 'sales - cost' }, { key: 'twice', formula: 'net * 2' }],
       sort: { by: 'total.twice', dir: 'desc' },
     });
-    expect(out.sql).toContain('"m__twice" DESC');
+    expect(out.sql).toContain('ORDER BY round(COALESCE("m__twice", 0), 6) DESC');
   });
 
   it('is read by a custom column', () => {

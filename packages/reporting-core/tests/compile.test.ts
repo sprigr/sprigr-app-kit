@@ -32,7 +32,7 @@ describe('compileView, total mode', () => {
       'FROM (SELECT * FROM "sales_lines" WHERE "sale_date" >= DATE \'2026-11-01\' AND "sale_date" < DATE \'2026-12-01\') AS f',
       'GROUP BY f."branch_code"',
       '), r AS (',
-      'SELECT g.*, row_number() OVER (PARTITION BY "__total" ORDER BY "m__sales" DESC NULLS LAST, "code" ASC) AS "__rn",',
+      'SELECT g.*, row_number() OVER (PARTITION BY "__total" ORDER BY round(COALESCE("m__sales", 0), 6) DESC, "code" ASC) AS "__rn",',
       'CAST(sum(CASE WHEN "__total" = 0 THEN 1 ELSE 0 END) OVER () AS INTEGER) AS "__rows"',
       'FROM g',
       ')',
@@ -53,6 +53,19 @@ describe('compileView, total mode', () => {
     expect(out.sql).toContain('GROUP BY GROUPING SETS ((f."branch_code"), ())');
     expect(out.sql).toContain('CAST(GROUPING(f."branch_code") AS INTEGER) AS "__total"');
     expect(out.sql).toContain('WHERE "__total" = 1 OR ("__rn" > 100 AND "__rn" <= 150)');
+  });
+});
+
+describe('compileView, the order of the rows', () => {
+  it('ranks a blank figure as zero and figures equal but for noise as equal, then by code', () => {
+    for (const dir of ['asc', 'desc'] as const) {
+      expect(compiled({ sort: { by: 'total.sales', dir } }).sql)
+        .toContain(`ORDER BY round(COALESCE("m__sales", 0), 6) ${dir.toUpperCase()}, "code" ASC`);
+    }
+  });
+
+  it('lists a blank code last and does not round it', () => {
+    expect(compiled({ sort: { by: 'code', dir: 'desc' } }).sql).toContain('ORDER BY "code" DESC NULLS LAST, "code" ASC');
   });
 });
 
@@ -116,7 +129,7 @@ describe('compileView, period mode', () => {
   });
 
   it('sorts by a period column', () => {
-    expect(compiled({ ...view, sort: { by: 'period.2.sales', dir: 'asc' } }).sql).toContain('ORDER BY "b2__sales" ASC NULLS LAST, "code" ASC');
+    expect(compiled({ ...view, sort: { by: 'period.2.sales', dir: 'asc' } }).sql).toContain('ORDER BY round(COALESCE("b2__sales", 0), 6) ASC, "code" ASC');
   });
 });
 
@@ -307,7 +320,7 @@ describe('compileView, variance mode', () => {
     expect(sql).toContain('CAST(SUM(f."amount") FILTER (WHERE f."__cur") AS DOUBLE) AS "m__sales"');
     expect(sql).toContain('CAST(SUM(f."amount") FILTER (WHERE f."__prev") AS DOUBLE) AS "prev__sales"');
     expect(sql).toContain('), v AS (\nSELECT g.*, COALESCE("m__sales", 0) - COALESCE("prev__sales", 0) AS "var__sales", (COALESCE("m__sales", 0) - "prev__sales") / NULLIF(abs("prev__sales"), 0) AS "varp__sales", ');
-    expect(sql).toContain('SELECT v.*, row_number() OVER (PARTITION BY "__total" ORDER BY "m__sales" DESC NULLS LAST, "code" ASC) AS "__rn",');
+    expect(sql).toContain('SELECT v.*, row_number() OVER (PARTITION BY "__total" ORDER BY round(COALESCE("m__sales", 0), 6) DESC, "code" ASC) AS "__rn",');
   });
 
   it('gives each measure four columns, the last a percent', () => {
@@ -334,7 +347,7 @@ describe('compileView, variance mode', () => {
       sort: { by: 'variance_pct.sales', dir: 'asc' },
       filters: { op: 'and', rules: [{ measure: 'sales', of: 'variance', cmp: '<', value: 0 }] },
     });
-    expect(sql).toContain('ORDER BY "varp__sales" ASC NULLS LAST, "code" ASC');
+    expect(sql).toContain('ORDER BY round(COALESCE("varp__sales", 0), 6) ASC, "code" ASC');
     expect(sql).toContain('FROM v\nWHERE "__total" = 1 OR ("var__sales" < 0)\n)');
   });
 
@@ -629,7 +642,7 @@ describe('compileView, stream mode', () => {
       'FROM (SELECT * FROM s1 UNION ALL BY NAME SELECT * FROM s2) AS u',
       'GROUP BY "code", "__total"',
       '), r AS (',
-      'SELECT g.*, row_number() OVER (PARTITION BY "__total" ORDER BY "m__sales" DESC NULLS LAST, "code" ASC) AS "__rn",',
+      'SELECT g.*, row_number() OVER (PARTITION BY "__total" ORDER BY round(COALESCE("m__sales", 0), 6) DESC, "code" ASC) AS "__rn",',
       'CAST(sum(CASE WHEN "__total" = 0 THEN 1 ELSE 0 END) OVER () AS INTEGER) AS "__rows"',
       'FROM g',
       ')',
@@ -715,7 +728,7 @@ describe('compileView, a period or variance view with a measure of another strea
       'FROM (SELECT * FROM s1 UNION ALL BY NAME SELECT * FROM s2) AS u',
       'GROUP BY "code", "__total"',
       '), r AS (',
-      'SELECT g.*, row_number() OVER (PARTITION BY "__total" ORDER BY "m__sales" DESC NULLS LAST, "code" ASC) AS "__rn",',
+      'SELECT g.*, row_number() OVER (PARTITION BY "__total" ORDER BY round(COALESCE("m__sales", 0), 6) DESC, "code" ASC) AS "__rn",',
       'CAST(sum(CASE WHEN "__total" = 0 THEN 1 ELSE 0 END) OVER () AS INTEGER) AS "__rows"',
       'FROM g',
       ')',
@@ -766,7 +779,7 @@ describe('compileView, a period or variance view with a measure of another strea
       'SELECT g.*, COALESCE("m__sales", 0) - COALESCE("prev__sales", 0) AS "var__sales", (COALESCE("m__sales", 0) - "prev__sales") / NULLIF(abs("prev__sales"), 0) AS "varp__sales", COALESCE("m__ordered", 0) - COALESCE("prev__ordered", 0) AS "var__ordered", (COALESCE("m__ordered", 0) - "prev__ordered") / NULLIF(abs("prev__ordered"), 0) AS "varp__ordered"',
       'FROM g',
       '), r AS (',
-      'SELECT v.*, row_number() OVER (PARTITION BY "__total" ORDER BY "m__sales" DESC NULLS LAST, "code" ASC) AS "__rn",',
+      'SELECT v.*, row_number() OVER (PARTITION BY "__total" ORDER BY round(COALESCE("m__sales", 0), 6) DESC, "code" ASC) AS "__rn",',
       'CAST(sum(CASE WHEN "__total" = 0 THEN 1 ELSE 0 END) OVER () AS INTEGER) AS "__rows"',
       'FROM v',
       ')',
@@ -852,7 +865,7 @@ describe('compileView, a period or variance view with a measure of another strea
     expect(out.columns.filter((c) => c.measure !== 'ordered')).toEqual(one.columns);
     expect(out.sql).toContain('list_avg(["b1__ordered", "b2__ordered", "b3__ordered"]) AS "avg__ordered"');
     expect(compiled({ ...periods, mode, sort: { by: 'average.ordered', dir: 'desc' }, options: { average_column: true } }).sql)
-      .toContain('ORDER BY "avg__ordered" DESC NULLS LAST, "code" ASC');
+      .toContain('ORDER BY round(COALESCE("avg__ordered", 0), 6) DESC, "code" ASC');
   });
 
   it('reads a snapshot measure on the latest day of each period of each window in a period variance', () => {
@@ -915,7 +928,7 @@ describe('compileView, a period or variance view with a measure of another strea
     const { sql } = compiled({ ...periods, sort: { by: 'period.2.ordered', dir: 'asc' } }, { periodShape: 'long' });
     expect(sql).toContain('SUM(f."amount") AS "a__ordered", SUM(f."amount") FILTER (WHERE f."__b" = 2) AS "a2__ordered", CAST(GROUPING(');
     expect(sql).toContain('CAST(any_value("a2__ordered") AS DOUBLE) AS "__sort", "__total", "__across_total"');
-    expect(sql).toContain('ORDER BY "__sort" ASC NULLS LAST, "code" ASC) AS "__row"');
+    expect(sql).toContain('ORDER BY round(COALESCE("__sort", 0), 6) ASC, "code" ASC) AS "__row"');
     expect(sql).toContain('SELECT g.* EXCLUDE ("__sort"), COALESCE(rw."__row", 0) AS "__row"');
   });
 
@@ -983,11 +996,11 @@ describe('compileView, matrix mode', () => {
       'LEFT JOIN "products" AS "d_product" ON "d_product"."code" = f."product_code"',
       'GROUP BY GROUPING SETS ((f."branch_code", f."product_code"), (f."branch_code"), (f."product_code"), ())',
       '), rw AS (',
-      'SELECT "code", row_number() OVER (ORDER BY "m__sales" DESC NULLS LAST, "code" ASC) AS "__row"',
+      'SELECT "code", row_number() OVER (ORDER BY round(COALESCE("m__sales", 0), 6) DESC, "code" ASC) AS "__row"',
       'FROM g',
       'WHERE "__total" = 0 AND "__across_total" = 1',
       '), cl AS (',
-      'SELECT "across", row_number() OVER (ORDER BY "m__sales" DESC NULLS LAST, "across" ASC) AS "__col"',
+      'SELECT "across", row_number() OVER (ORDER BY round(COALESCE("m__sales", 0), 6) DESC, "across" ASC) AS "__col"',
       'FROM g',
       'WHERE "__total" = 1 AND "__across_total" = 0',
       ')',
@@ -1060,7 +1073,7 @@ describe('compileView, a matrix with a measure of another stream', () => {
       'FROM (SELECT * FROM s1 UNION ALL BY NAME SELECT * FROM s2) AS u',
       'GROUP BY "code", "across", "__total", "__across_total"',
       '), rw AS (',
-      'SELECT "code", row_number() OVER (ORDER BY "m__sales" DESC NULLS LAST, "code" ASC) AS "__row"',
+      'SELECT "code", row_number() OVER (ORDER BY round(COALESCE("m__sales", 0), 6) DESC, "code" ASC) AS "__row"',
     ].join('\n'));
     // From stage rw on, the statement is the one a matrix of one stream has.
     const one = compiled({ ...mx, measures: ['sales'] });
@@ -1110,7 +1123,7 @@ describe('compileView, the long shape of a period view', () => {
       'FROM (SELECT *, CASE WHEN "sale_date" < DATE \'2026-10-01\' THEN 1 WHEN "sale_date" < DATE \'2026-11-01\' THEN 2 WHEN "sale_date" < DATE \'2026-12-01\' THEN 3 END AS "__b" FROM "sales_lines" WHERE "sale_date" >= DATE \'2026-09-01\' AND "sale_date" < DATE \'2026-12-01\') AS f',
       'GROUP BY GROUPING SETS ((f."branch_code", f."__b"), (f."branch_code"), (f."__b"), ())',
       '), rw AS (',
-      'SELECT "code", row_number() OVER (ORDER BY "m__sales" DESC NULLS LAST, "code" ASC) AS "__row"',
+      'SELECT "code", row_number() OVER (ORDER BY round(COALESCE("m__sales", 0), 6) DESC, "code" ASC) AS "__row"',
       'FROM g',
       'WHERE "__total" = 0 AND "__across_total" = 1',
       '), cl AS (',
@@ -1166,7 +1179,7 @@ describe('compileView, the long shape of a period view', () => {
   it('sorts rows by one period of one measure, and numbers the periods newest first when reversed', () => {
     const out = compiled({ ...view, sort: { by: 'period.2.sales', dir: 'asc' }, options: { reverse_periods: true, total_row: true } }, long);
     expect(out.sql).toContain('CAST(SUM(f."amount") FILTER (WHERE f."__b" = 2) AS DOUBLE) AS "__sort", CAST(GROUPING(f."branch_code") AS INTEGER) AS "__total"');
-    expect(out.sql).toContain('ORDER BY "__sort" ASC NULLS LAST, "code" ASC) AS "__row"');
+    expect(out.sql).toContain('ORDER BY round(COALESCE("__sort", 0), 6) ASC, "code" ASC) AS "__row"');
     expect(out.sql).toContain('SELECT g.* EXCLUDE ("__sort"), COALESCE(rw."__row", 0) AS "__row"');
     expect(out.sql).toContain('SELECT "across", 4 - "across" AS "__col"');
     expect(out.sql).toContain('WHERE (g."__total" = 1 OR (rw."__row" > 0 AND rw."__row" <= 200)) AND');
@@ -1251,7 +1264,7 @@ describe('compileView, the average column and hiding zero rows', () => {
 
   it('sorts by the average column, and averages it on an average row', () => {
     const sorted = compiled({ ...periods, sort: { by: 'average.sales', dir: 'asc' }, options: { average_column: true } });
-    expect(sorted.sql).toContain('ORDER BY "avg__sales" ASC NULLS LAST, "code" ASC');
+    expect(sorted.sql).toContain('ORDER BY round(COALESCE("avg__sales", 0), 6) ASC, "code" ASC');
     const both = compiled({ ...periods, options: { average_column: true, average_row: true } });
     expect(both.sql).toContain('avg("m__sales") AS "m__sales", avg("avg__sales") AS "avg__sales", 3 AS "__total"');
   });
@@ -1282,7 +1295,7 @@ describe('compileView, the average column and hiding zero rows', () => {
     ]);
     // Every other column is as it was.
     expect(out.columns.filter((c) => !c.average)).toEqual(compiled(view).columns);
-    expect(compiled({ ...view, sort: { by: 'average.sales', dir: 'asc' }, options: { average_column: true } }).sql).toContain('ORDER BY "avg__sales" ASC NULLS LAST, "code" ASC');
+    expect(compiled({ ...view, sort: { by: 'average.sales', dir: 'asc' }, options: { average_column: true } }).sql).toContain('ORDER BY round(COALESCE("avg__sales", 0), 6) ASC, "code" ASC');
     expect(refusal({ ...view, sort: { by: 'average.sales', dir: 'asc' } })).toBe('bad_sort');
   });
 
@@ -1560,7 +1573,7 @@ describe('compileView, custom mode', () => {
         + 'CAST(((("p3") / NULLIF(("p1"), 0)) * 100) AS DOUBLE) AS "c__share"',
       'FROM g',
       '), r AS (',
-      'SELECT v.*, row_number() OVER (PARTITION BY "__total" ORDER BY "c__now" DESC NULLS LAST, "code" ASC) AS "__rn",',
+      'SELECT v.*, row_number() OVER (PARTITION BY "__total" ORDER BY round(COALESCE("c__now", 0), 6) DESC, "code" ASC) AS "__rn",',
       'CAST(sum(CASE WHEN "__total" = 0 THEN 1 ELSE 0 END) OVER () AS INTEGER) AS "__rows"',
       'FROM v',
       ')',
@@ -1585,10 +1598,10 @@ describe('compileView, custom mode', () => {
       { sort: { by: 'column.a', dir: 'asc' } },
     ));
     expect(out.columns.map((c) => c.name)).toEqual(['code', 'c__b', '__total', '__rows']);
-    expect(out.sql).toContain('ORDER BY "c__a" ASC NULLS LAST, "code" ASC');
+    expect(out.sql).toContain('ORDER BY round(COALESCE("c__a", 0), 6) ASC, "code" ASC');
     expect(out.sql).toContain('SELECT * EXCLUDE ("__rn", "c__a", "p1", "p2") FROM r');
     const unsorted = compiled(custom([{ key: 'a', point: { measure: 'sales' }, hidden: true }, { key: 'b', point: { measure: 'qty' } }]));
-    expect(unsorted.sql).toContain('ORDER BY "c__b" DESC NULLS LAST');
+    expect(unsorted.sql).toContain('ORDER BY round(COALESCE("c__b", 0), 6) DESC');
   });
 
   it('works a formula measure and a snapshot measure out over the point\'s own dates', () => {
@@ -1703,7 +1716,7 @@ describe('compileView, a custom view with points of another stream', () => {
         + 'CAST((("p1") / NULLIF(("p2"), 0)) AS DOUBLE) AS "c__share"',
       'FROM g',
       '), r AS (',
-      'SELECT v.*, row_number() OVER (PARTITION BY "__total" ORDER BY "c__now" DESC NULLS LAST, "code" ASC) AS "__rn",',
+      'SELECT v.*, row_number() OVER (PARTITION BY "__total" ORDER BY round(COALESCE("c__now", 0), 6) DESC, "code" ASC) AS "__rn",',
       'CAST(sum(CASE WHEN "__total" = 0 THEN 1 ELSE 0 END) OVER () AS INTEGER) AS "__rows"',
       'FROM v',
       ')',
@@ -1829,7 +1842,7 @@ describe('compileView, period variance mode', () => {
     expect(out.sql).toContain('CAST(SUM(f."amount") FILTER (WHERE f."__b" = 2) AS DOUBLE) AS "b2__sales", CAST(SUM(f."amount") FILTER (WHERE f."__pb" = 2) AS DOUBLE) AS "pb2__sales"');
     expect(out.sql).toContain('CAST(SUM(f."amount") FILTER (WHERE f."__cur") AS DOUBLE) AS "m__sales", CAST(SUM(f."amount") FILTER (WHERE f."__prev") AS DOUBLE) AS "prev__sales"');
     expect(out.sql).toContain('COALESCE("b3__sales", 0) - COALESCE("pb3__sales", 0) AS "bv3__sales", (COALESCE("b3__sales", 0) - "pb3__sales") / NULLIF(abs("pb3__sales"), 0) AS "bvp3__sales"');
-    expect(out.sql).toContain('ORDER BY "m__sales" DESC NULLS LAST, "code" ASC');
+    expect(out.sql).toContain('ORDER BY round(COALESCE("m__sales", 0), 6) DESC, "code" ASC');
     expect(out.columns[1]).toMatchObject({ label: 'Sales Sep 2026', part: 'current', bucket: 1, period: { from: '2026-09-01', to: '2026-10-01' } });
     expect(out.columns[2]).toMatchObject({ label: 'Sales Sep 2025', part: 'previous', bucket: 1, period: { from: '2025-09-01', to: '2025-10-01' } });
     expect(out.columns[4]).toMatchObject({ label: 'Sales Sep 2026 Variance %', format: 'percent', part: 'variance_pct', bucket: 1, period: { from: '2026-09-01' } });
@@ -1852,7 +1865,7 @@ describe('compileView, period variance mode', () => {
       sort: { by: 'period.2.sales', dir: 'asc' },
       filters: { op: 'and', rules: [{ measure: 'sales', of: 'variance', cmp: '<', value: 0 }] },
     });
-    expect(sql).toContain('ORDER BY "b2__sales" ASC NULLS LAST, "code" ASC');
+    expect(sql).toContain('ORDER BY round(COALESCE("b2__sales", 0), 6) ASC, "code" ASC');
     expect(sql).toContain('FROM v\nWHERE "__total" = 1 OR ("var__sales" < 0)\n)');
   });
 
@@ -1892,8 +1905,8 @@ describe('compileView, nested rows', () => {
       'FROM (SELECT * FROM "sales_lines" WHERE "sale_date" >= DATE \'2026-11-01\' AND "sale_date" < DATE \'2026-12-01\') AS f',
       'GROUP BY GROUPING SETS ((f."branch_code"), (f."branch_code", f."product_code"), ())',
       '), r AS (',
-      'SELECT k.*, row_number() OVER (PARTITION BY "__total" ORDER BY "__k1" DESC NULLS LAST, "lv1" ASC NULLS LAST, ("__level" > 1) ASC, '
-        + '"m__sales" DESC NULLS LAST, "code" ASC) AS "__rn",',
+      'SELECT k.*, row_number() OVER (PARTITION BY "__total" ORDER BY round(COALESCE("__k1", 0), 6) DESC, "lv1" ASC NULLS LAST, ("__level" > 1) ASC, '
+        + 'round(COALESCE("m__sales", 0), 6) DESC, "code" ASC) AS "__rn",',
       'CAST(sum(CASE WHEN "__total" = 0 THEN 1 ELSE 0 END) OVER () AS INTEGER) AS "__rows"',
       'FROM (SELECT g.*, max(CASE WHEN "__level" = 1 THEN "m__sales" END) OVER (PARTITION BY "lv1") AS "__k1" FROM g) AS k',
       ')',
@@ -1934,8 +1947,8 @@ describe('compileView, nested rows', () => {
         + 'max(CASE WHEN "__level" = 2 THEN "var__sales" END) OVER (PARTITION BY "lv1", "lv2") AS "__k2" FROM v) AS k',
     );
     expect(sql).toContain(
-      'ORDER BY "__k1" ASC NULLS LAST, "lv1" ASC NULLS LAST, ("__level" > 1) ASC, "__k2" ASC NULLS LAST, "lv2" ASC NULLS LAST, ("__level" > 2) ASC, '
-        + '"var__sales" ASC NULLS LAST, "code" ASC) AS "__rn",',
+      'ORDER BY round(COALESCE("__k1", 0), 6) ASC, "lv1" ASC NULLS LAST, ("__level" > 1) ASC, round(COALESCE("__k2", 0), 6) ASC, "lv2" ASC NULLS LAST, ("__level" > 2) ASC, '
+        + 'round(COALESCE("var__sales", 0), 6) ASC, "code" ASC) AS "__rn",',
     );
     expect(sql).toContain('SELECT * EXCLUDE ("__rn", "__k1", "__k2") FROM r');
   });
