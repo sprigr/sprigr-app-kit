@@ -158,29 +158,30 @@ export async function decryptValue(
 ): Promise<string> {
   if (!isEncryptedValue(stored)) return stored;
   const { keyId, iv, ct, header } = parseEnvelope(stored, label);
-  let keys = [await deriveKey(kek)];
-  if (hasKey(opts.secondaryKek)) keys.push(await deriveKey(opts.secondaryKek));
-  if (keyId !== null) {
-    keys = keys.filter((k) => k.id === keyId);
-    if (keys.length === 0) {
-      throw new Error(
-        `d1-kv: ${label} is sealed with a key this install does not hold. ` +
-          'Reconnect the integration to mint fresh credentials.',
-      );
-    }
-  }
   const params = {
     name: 'AES-GCM',
     iv: iv as unknown as BufferSource,
     ...(header === null ? {} : { additionalData: new TextEncoder().encode(header) as unknown as BufferSource }),
   };
-  for (const key of keys) {
+  let held = false;
+  // The second key is derived only when `kek` did not open the value, so a
+  // malformed one cannot stop the reads that do not need it.
+  for (const candidate of hasKey(opts.secondaryKek) ? [kek, opts.secondaryKek] : [kek]) {
+    const key = await deriveKey(candidate);
+    if (keyId !== null && key.id !== keyId) continue;
+    held = true;
     try {
       const plain = await crypto.subtle.decrypt(params, key.aes, ct as unknown as BufferSource);
       return new TextDecoder().decode(plain);
     } catch {
       // Wrong key or an altered value: try the next key, then throw below.
     }
+  }
+  if (!held) {
+    throw new Error(
+      `d1-kv: ${label} is sealed with a key this install does not hold. ` +
+        'Reconnect the integration to mint fresh credentials.',
+    );
   }
   // Deliberately no ciphertext and no key material in the message.
   throw new Error(

@@ -89,7 +89,8 @@ reader can ship before the first v2 value exists.
 
 `secondaryKek` is an optional second key for reading. A v2 value opens with
 whichever key it names; a v1 value names none, so it is tried with `kek` and
-then with `secondaryKek`. Writes always use `kek`:
+then with `secondaryKek`. A malformed second key throws only when a value needs
+it. Writes always use `kek`:
 
 ```ts
 encryption: { mode: 'encrypt', kek, secondaryKek }
