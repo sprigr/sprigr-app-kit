@@ -53,7 +53,7 @@ export {
   contentKindFor,
   fetchObjectContent,
 } from './content';
-export type { BinaryExtractResult, ExtractionBudget, EnrichSummary, ContentKind, ContentFetch } from './content';
+export type { BinaryExtractResult, ExtractFailure, ExtractionBudget, EnrichSummary, ContentKind, ContentFetch } from './content';
 
 export {
   CONTENT_FILL_TOKEN_PREFIX,

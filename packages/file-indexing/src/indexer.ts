@@ -524,9 +524,12 @@ async function indexScope<TEntry, TEnv extends FileIndexingEnv>(
         }
         try {
           const entries = await sc.list(listCtx);
-          // Under the pass deadline, not the listing's: a scope that keeps its
-          // own place has moved past these files already.
-          const stamped = await stampEntries(adapter, ctx, entries);
+          const files = keepText && entries.length > 0 ? await KnownFiles.load(store, walkKey, sc.id, label) : undefined;
+          // Reading permissions is the slow part of a listing, so it stops at
+          // the listing's deadline too. What it does not reach is read the
+          // next time the scope lists it, hence the order.
+          const ordered = files ? files.newFirst(entries, (e) => adapter.objectIdOf(e, ctx)) : entries;
+          const stamped = await stampEntries(adapter, listCtx, ordered);
           // A re-listed scope has no cursor to hold: an unresolved file is
           // skipped this pass and read again on the next one.
           skipped += stamped.skipped + stamped.unresolved;
@@ -535,20 +538,18 @@ async function indexScope<TEntry, TEnv extends FileIndexingEnv>(
           // permissions are written.
           let toImport = stamped.objects;
           const kindOf = (o: IndexedFileObject) => contentKindFor(adapter, ctx, o, mimeByObjectId.get(o.objectID) ?? '');
-          let files: KnownFiles | undefined;
-          if (keepText && toImport.length > 0) {
-            const known = await KnownFiles.load(store, walkKey, sc.id, label);
-            const kept = toImport.filter((o) => known.has(o, kindOf(o)));
+          if (files && toImport.length > 0) {
+            const kept = toImport.filter((o) => files.has(o, kindOf(o)));
             const missing = new Set(await patchKeptFiles(store, env, kept));
             const keep = new Set(kept.filter((o) => !missing.has(o)));
             toImport = toImport.filter((o) => !keep.has(o));
             keptUnchanged += keep.size;
-            files = known;
           }
           const scopeEnriched = await enrichObjectsWithContent(adapter, store, ctx, toImport, {
             mimeByObjectId,
             budget: extractBudget,
             throttled,
+            retryUnreadable: true,
             ...(scopeEnrichDeadline ? { deadline: scopeEnrichDeadline } : {}),
             ...(budget.binaryStartReserveMs !== undefined ? { binaryStartReserveMs: budget.binaryStartReserveMs } : {}),
           });

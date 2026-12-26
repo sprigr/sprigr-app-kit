@@ -263,7 +263,7 @@ const emptyFillOutcome = (): ContentFillOutcome => ({
 });
 
 /** Whether an error a source call threw is the source rate-limiting us. */
-function isThrottleError(adapter: FileSourceAdapter<any, any>, err: unknown): boolean {
+export function isThrottleError(adapter: FileSourceAdapter<any, any>, err: unknown): boolean {
   if (adapter.isThrottleError) return adapter.isThrottleError(err);
   return typeof err === 'object' && err !== null && (err as { status?: unknown }).status === 429;
 }

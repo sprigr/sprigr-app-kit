@@ -23,7 +23,7 @@ The package owns everything that must behave the same for every provider:
 | Caught-up passes | A pass that moved nothing (same cursor, nothing indexed or skipped, last status ok) writes no state row until `last_indexed_at` is older than `CURSOR_HEARTBEAT_MS` (30 min; `cursorHeartbeatMs` overrides it), so `listEnabled` keeps its order. It counts the content-fill queue once (sprigr-app-kit#292) |
 | Unreadable permissions | A transient permission failure holds the cursor at that page so the file is retried (sprigr-apps#2419), bounded by `MAX_UNRESOLVED_HOLD_MS` |
 | Content | Text-like files up to 256 KB, native exports, and PDF/OOXML through the platform extract bridge (5 per pass, staged under random single-use keys); pptx drains as a durable job. Binaries of 16 MiB or more stay metadata-only. Text is capped at 32000 chars, and a cut is logged and marked |
-| Content backlog | A file the pass could not fetch text for (the deadline passed, the 5-binary cap was spent, its drive answered 429, or the fetch threw) is queued for a content fill and filled by later passes of the same scope, 4 rows at a time (sprigr-apps#2725); `outcome.contentPending` counts what still waits (sprigr-apps#2702) |
+| Content backlog | A file the pass could not fetch text for (the deadline passed, the 5-binary cap was spent, its drive answered 429, the fetch threw, or a binary's extraction failed) is queued for a content fill and filled by later passes of the same scope, 4 rows at a time (sprigr-apps#2725); `outcome.contentPending` counts what still waits (sprigr-apps#2702) |
 | Extra scopes | A file listed again unchanged keeps the text the index holds: only its permissions are written, and it is not queued again. With files waiting for text, listing stops early so every pass can fill some (0.2.15) |
 | Reconcile | A completed full walk deletes index rows the walk did not see (diff of `data.listIds`, never on uncertainty). A completed walk that saw NOTHING (the user emptied the drive) deletes rows only on the second consecutive such walk, each also confirmed by the adapter's `confirmEmpty` when it has one; see "Empty walks" below (sprigr-apps#2690). An errored, cut or held walk, or one that established no cursor, deletes nothing |
 | Events | `<prefix>.file.created/updated/deleted` on incremental passes, with no per-run cap (sprigr-apps#2521). Pages are emitted in order, but the events WITHIN a page go out with bounded concurrency (`DEFAULT_FETCH_CONCURRENCY`, 6), so their order is not guaranteed; a subscriber that cares orders by `modifiedAt` |
@@ -224,7 +224,7 @@ async runExclusive(scope, walkKey, fn, { env, deadline }) {
 
 Team folders (Dropbox Business) slot in as `extraScopes`: one `ExtraScope` per team folder, each re-listed whole per pass, the same way microsoft-365 walks SharePoint libraries.
 
-The pass remembers the version of each file it imported from an extra scope (0.2.15), so listing one again does not wipe its text. The version is everything `toObject` returns except `acl_principals` and `content`: **a field that differs on every listing, such as a signed URL, makes the file count as changed on every pass**, so leave such fields out. `list` gets a `ctx.deadline` that can be earlier than the pass's own; stop paging at it and carry on from there next time.
+The pass remembers the version of each file it imported from an extra scope (0.2.15), so listing one again does not wipe its text. The version is everything `toObject` returns except `acl_principals` and `content`: **a field that differs on every listing, such as a signed URL, makes the file count as changed on every pass**, so leave such fields out. `list` and `resolvePrincipals` get a `ctx.deadline` that is earlier than the pass's own while files wait for text. **Stop at it in both**: page on from there next time, and leave out the entries whose permissions were not read. They are read when the scope is next listed; files the index does not hold are read first, the rest from a random start. An adapter that ignores the deadline can still leave text no time.
 
 ## Content fills: the backlog a pass leaves
 
@@ -251,6 +251,8 @@ Per row the drain:
 - imports the row through the validated `withAcl` import and deletes the queue row. A `withAcl` partial update cannot carry `content` (the platform only allows `acl_principals` there), so the row is imported whole.
 
 A row is dropped (and logged) when the file vanished (`refetchEntry` returned null, or `downloadText` returned `{ missing: true }`), no longer qualifies for text, lost every principal, or its fetch failed `MAX_CONTENT_FILL_ATTEMPTS` (5) times. A walk that imports the file WITH its text drops the row; a deleted file, the reconcile and `purgeActor` drop it as well. A file that already has a platform extraction job or an app's own queue row is never overwritten by a fill.
+
+A binary follows the same rules since 0.2.15. A network error, a 5xx, a storage fault or a failed download is queued and spends an attempt, a 429 waits without spending one, and a 404 or 410 means the file is gone. Before, each of these stored empty text and was not tried again. A document the platform refuses (its 422) is retried too, except on the main walk, where it stays without text so an app can try its own reader (Dropbox's OCR). A document that was read and holds no text, such as a scan, is not retried.
 
 Show the backlog. `outcome.contentPending` (and `countPendingContentFills(store, scope)` for a status tool) is the number of files of that scope still searchable by name only; `describeContentPending(n)` gives the sentence for the agent reading the status ("12 files are searchable by name only until their text is processed; a search by what a file says can miss it until then, so read the file itself before saying its text does not exist."). An app that reports "ok" while this is above zero tells agents the text does not exist.
 
@@ -362,13 +364,14 @@ It purges nothing, and says why in `purgeSkipped`, when the rows cannot be told 
 
 ## Upgrading to 0.2.15
 
-0.2.15 needs no migration and no code change, and only affects an adapter with `extraScopes`. Before it, every pass imported each listed file again without its text and queued it again, so a large library never kept its text.
+0.2.15 needs no migration and no code change. Points 1 to 5 only affect an adapter with `extraScopes`; point 6 affects every app. Before it, every pass imported each listed file again without its text and queued it again, so a large library never kept its text.
 
 1. **The first pass after the upgrade still treats every file as changed once.** After that, only new and changed files are read.
 2. **Every stored field counts**, so a rename or a move reads the file again. A permission change does not.
 3. **A file whose text came back empty, or whose fill was dropped after `MAX_CONTENT_FILL_ATTEMPTS`, is tried again only when it changes**, the same as on the main walk. Before, the next listing tried it again.
 4. **It needs `env.SPRIGR.data.partialUpdate`** and a store with the content-fill methods (`createD1FileIndexingStore` has them). Without them, extra scopes behave as in 0.2.12.
 5. **What it stores:** one row per scope in the pending-extraction table, about 12 bytes per file for up to `MAX_KNOWN_FILES_PER_SCOPE` (100,000) files, rewritten only when a file changed. Its token starts with `content-fill:`, so an app that leaves content fills out of its own listing leaves this out too. `purgeActor` and `store.enable` drop it.
+6. **A binary whose extraction failed is queued and retried** up to `MAX_CONTENT_FILL_ATTEMPTS` times instead of being stored without text (see "Content fills"). `extractBinaryFileContent` says why in `failure`, and `fetchObjectContent` can answer `unreadable`.
 
 ## API
 

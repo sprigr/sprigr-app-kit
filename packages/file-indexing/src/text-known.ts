@@ -143,6 +143,17 @@ export class KnownFiles {
     return this.files.get(idKey(object.objectID)) === versionOf(object, kind);
   }
 
+  /** The order to read a listing's permissions in, when time may run out
+   *  part way: files not in the index first, then the rest from a random
+   *  start, so the same files are not left out every time. */
+  newFirst<T>(entries: T[], idOf: (entry: T) => string): T[] {
+    const added: T[] = [];
+    const rest: T[] = [];
+    for (const e of entries) (this.files.has(idKey(idOf(e))) ? rest : added).push(e);
+    const start = Math.floor(Math.random() * rest.length);
+    return [...added, ...rest.slice(start), ...rest.slice(0, start)];
+  }
+
   /** Remember a file as imported in this version. Kept only by `save`. */
   set(object: IndexedFileObject, kind: ContentKind | null): void {
     const key = idKey(object.objectID);
