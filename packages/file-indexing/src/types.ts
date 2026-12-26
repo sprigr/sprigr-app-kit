@@ -489,10 +489,10 @@ export interface FileIndexingStore {
   listPendingExtractions(limit: number): Promise<PendingExtractionRow[]>;
   /** `job_token` is returned by createD1FileIndexingStore since 0.1.2; a store
    *  that leaves it out still works (an unknown token is treated as a job,
-   *  so a content fill never overwrites it). */
+   *  so a content fill never overwrites it). `format` likewise, since 0.2.15. */
   listPendingExtractionsFor(
     objectIds: string[],
-  ): Promise<Array<Pick<PendingExtractionRow, 'object_id' | 'record_json'> & { job_token?: string }>>;
+  ): Promise<Array<Pick<PendingExtractionRow, 'object_id' | 'record_json'> & { job_token?: string; format?: string }>>;
   refreshPendingExtractionRecord(objectId: string, recordJson: string): Promise<void>;
   bumpPendingExtraction(objectId: string): Promise<void>;
   deletePendingExtraction(objectId: string): Promise<void>;

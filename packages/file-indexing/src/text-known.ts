@@ -177,18 +177,31 @@ export class KnownFiles {
         `${this.label} ${this.refused} file(s) of ${this.scopeId} are past the ${MAX_KNOWN_FILES_PER_SCOPE} a scope can remember; they are imported again on every pass`,
       );
     }
-    if (!this.changed) return;
     try {
-      await this.store.upsertPendingExtraction({
-        objectId: this.rowId,
-        jobToken: textKnownToken(this.walkKey),
-        recordJson: encode(this.files),
-        format: 'text-known',
-      });
-      this.changed = false;
+      await this.write();
     } catch (err) {
       console.warn(`${this.label} remembering the file versions of ${this.scopeId} failed:`, err instanceof Error ? err.message : String(err));
     }
+  }
+
+  /** Forget files whose text will not come, so the next listing that shows
+   *  them imports them again. Only inside the pass's lease and after `save`.
+   *  Throws when the store fails. */
+  static async forget(store: FileIndexingStore, walkKey: string, scopeId: string, objectIds: string[], label: string): Promise<void> {
+    const known = await KnownFiles.load(store, walkKey, scopeId, label);
+    for (const id of objectIds) if (known.files.delete(idKey(id))) known.changed = true;
+    await known.write();
+  }
+
+  private async write(): Promise<void> {
+    if (!this.changed) return;
+    await this.store.upsertPendingExtraction({
+      objectId: this.rowId,
+      jobToken: textKnownToken(this.walkKey),
+      recordJson: encode(this.files),
+      format: 'text-known',
+    });
+    this.changed = false;
   }
 }
 
