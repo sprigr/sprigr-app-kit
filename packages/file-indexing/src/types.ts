@@ -94,7 +94,7 @@ export interface FileIndexingEnv {
   SPRIGR?: {
     data?: FileIndexingDataApi;
     files?: FileIndexingFilesApi;
-    emit?(event: string, payload: unknown): Promise<unknown>;
+    emit?(event: string, payload: unknown, opts?: { dedupId?: string }): Promise<unknown>;
     acl?: AclIdentityBridge;
     /** `env.SPRIGR.log` (sprigr-team#7154): one Analytics Engine row per
      *  entry. The pass logs its content-fill outcome through it when present
