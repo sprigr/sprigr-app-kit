@@ -48,15 +48,14 @@ describe('compileView, a member rule comparing two measures', () => {
     expect([...out.tables].sort()).toEqual(['order_lines', 'sales_lines']);
   });
 
-  it('lists the members from the dimension\'s table when two blank flow figures pass, each blank read as 0', () => {
+  it('drops only the members that fail when two blank flow figures pass, each blank read as 0', () => {
     const out = compiled(only({ ...salesVsOrdered, cmp: '>=' }));
     expect(out.sql).toContain(
-      'CAST(f."product_code" AS VARCHAR) IN (SELECT CAST("__mb"."code" AS VARCHAR) FROM "products" AS "__mb" '
-        + `LEFT JOIN (${SALES}) AS "__a" ON "__a"."__m" = CAST("__mb"."code" AS VARCHAR) `
-        + `LEFT JOIN (${ORDERED}) AS "__b" ON "__b"."__m" = CAST("__mb"."code" AS VARCHAR) `
-        + 'WHERE COALESCE("__a"."__v", 0) >= COALESCE("__b"."__v", 0))',
+      '(f."product_code" IS NOT NULL AND CAST(f."product_code" AS VARCHAR) NOT IN (SELECT COALESCE("__a"."__m", "__b"."__m") '
+        + `FROM (${SALES}) AS "__a" FULL OUTER JOIN (${ORDERED}) AS "__b" ON "__b"."__m" = "__a"."__m" `
+        + 'WHERE COALESCE("__a"."__m", "__b"."__m") IS NOT NULL AND NOT (COALESCE("__a"."__v", 0) >= COALESCE("__b"."__v", 0))))',
     );
-    expect([...out.tables].sort()).toEqual(['order_lines', 'products', 'sales_lines']);
+    expect([...out.tables].sort()).toEqual(['order_lines', 'sales_lines']);
   });
 
   it('leaves a blank snapshot figure blank, so a member with no stock passes nothing', () => {
@@ -70,7 +69,7 @@ describe('compileView, a member rule comparing two measures', () => {
   it('needs no member list when one side is a snapshot, even where two zeros would pass', () => {
     const { sql } = compiled(only({ ...salesVsOrdered, cmp: '<=', against: 'soh' }));
     expect(sql).toContain('WHERE COALESCE("__a"."__v", 0) <= "__b"."__v")');
-    expect(sql).not.toContain('"__mb"');
+    expect(sql).not.toContain('NOT IN');
   });
 
   it('is answered from rollups of both streams when each holds what it reads', () => {

@@ -2196,14 +2196,15 @@ describe('compileView, member rules', () => {
   // A member with no rows for a sum or count has a figure of 0, as Phocas reads it.
   const FY_SALES = 'FROM (SELECT * FROM "sales_lines" WHERE "sale_date" >= DATE \'2025-07-01\' AND "sale_date" < DATE \'2026-07-01\') AS f';
   const zeroPasses = (cmp: string, value: number, from: string) =>
-    `CAST(f."product_code" AS VARCHAR) IN (SELECT CAST("__mb"."code" AS VARCHAR) FROM "products" AS "__mb" `
-    + `LEFT JOIN (SELECT CAST(f."product_code" AS VARCHAR) AS "__m", SUM(f."amount") AS "__v" ${from} GROUP BY f."product_code") AS "__r" `
-    + `ON "__r"."__m" = CAST("__mb"."code" AS VARCHAR) WHERE COALESCE("__r"."__v", 0) ${cmp} ${value})`;
+    `(f."product_code" IS NOT NULL AND CAST(f."product_code" AS VARCHAR) NOT IN (SELECT "__r"."__m" FROM (`
+    + `SELECT CAST(f."product_code" AS VARCHAR) AS "__m", SUM(f."amount") AS "__v" ${from} GROUP BY f."product_code") AS "__r" `
+    + `WHERE "__r"."__m" IS NOT NULL AND NOT (COALESCE("__r"."__v", 0) ${cmp} ${value})))`;
 
-  it('counts a member with no rows as 0 when 0 passes, listing the members from the dimension\'s table', () => {
+  it('counts a member with no rows as 0 when 0 passes, dropping only the members whose figure fails', () => {
     const out = compiled(only({ ...sold, cmp: '<', value: 100 }));
     expect(out.sql).toContain(`WHERE (${zeroPasses('<', 100, FY_SALES)})`);
-    expect(out.tables).toEqual(['sales_lines', 'products']);
+    // The product table is not read, so a code with rows that is missing there still passes.
+    expect(out.tables).toEqual(['sales_lines']);
   });
 
   it('keeps products with stock and no sales: stock over 0 and sales of 0', () => {
@@ -2222,31 +2223,31 @@ describe('compileView, member rules', () => {
   it('leaves a blank snapshot figure blank, so it passes nothing', () => {
     const { sql } = compiled(only({ dimension: 'product', measure: 'soh', cmp: '<', value: 5 }));
     expect(sql).toContain('GROUP BY f."product_code" HAVING SUM(f."qty") FILTER (WHERE f."__lastw") < 5)');
-    expect(sql).not.toContain('"__mb"');
+    expect(sql).not.toContain('NOT IN');
   });
 
   it('counts a member with no rows as a count of 0', () => {
     const { sql } = compiled(only({ ...sold, measure: 'lines', cmp: '<=', value: 2 }));
     expect(sql).toContain('COUNT(*) AS "__v"');
-    expect(sql).toContain('WHERE COALESCE("__r"."__v", 0) <= 2)');
+    expect(sql).toContain('AND NOT (COALESCE("__r"."__v", 0) <= 2)');
   });
 
-  it('lists the members of a dimension with no table of its own from the table of the dimension it hangs off', () => {
+  it('reads the member of a dimension that hangs off another through that dimension\'s table', () => {
     const json = structuredClone(MODEL_JSON);
     const checked = validateModel({ ...json, dimensions: [...json.dimensions, { key: 'brand', label: 'Brand', via: { dimension: 'product', column: 'brand' } }] });
     if (!checked.ok) throw new Error(JSON.stringify(checked.problems));
     const out = compileView(checked.model, { ...base, ...only({ ...sold, dimension: 'brand', cmp: '<', value: 100 }) } as ViewState, { today: TODAY });
     if (!out.ok) throw new Error(`refused: ${out.reason}: ${out.detail}`);
     expect(out.sql).toContain(
-      'CAST("d_product"."brand" AS VARCHAR) IN (SELECT CAST("__mb"."brand" AS VARCHAR) FROM "products" AS "__mb" '
-        + 'LEFT JOIN (SELECT CAST("d_product"."brand" AS VARCHAR) AS "__m", SUM(f."amount") AS "__v" ',
+      '("d_product"."brand" IS NOT NULL AND CAST("d_product"."brand" AS VARCHAR) NOT IN (SELECT "__r"."__m" FROM ('
+        + 'SELECT CAST("d_product"."brand" AS VARCHAR) AS "__m", SUM(f."amount") AS "__v" ',
     );
-    expect(out.sql).toContain('GROUP BY "d_product"."brand") AS "__r" ON "__r"."__m" = CAST("__mb"."brand" AS VARCHAR) WHERE COALESCE("__r"."__v", 0) < 100)');
+    expect(out.sql).toContain('GROUP BY "d_product"."brand") AS "__r" WHERE "__r"."__m" IS NOT NULL AND NOT (COALESCE("__r"."__v", 0) < 100)))');
   });
 
-  it('refuses a rule 0 passes on a dimension with no table to list its members from', () => {
-    expect(refusal(only({ ...sold, dimension: 'branch', cmp: '<', value: 100 }))).toBe('dimension_has_no_table');
-    // A rule 0 fails needs no list, so it compiles as before.
+  it('takes a rule 0 passes on a dimension with no table', () => {
+    const { sql } = compiled(only({ ...sold, dimension: 'branch', cmp: '<', value: 100 }));
+    expect(sql).toContain('(f."branch_code" IS NOT NULL AND CAST(f."branch_code" AS VARCHAR) NOT IN (SELECT "__r"."__m" FROM (');
     expect(compiled(only({ ...sold, dimension: 'branch' })).sql).toContain('HAVING SUM(f."amount") > 100)');
   });
 

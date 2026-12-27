@@ -27,9 +27,9 @@ describe('compileView, a member rule on a figure limited by where', () => {
   it('reads the figure from the rows that pass where, and counts a member with none there as 0', () => {
     const { sql } = compiled(only(noneAtB1));
     expect(sql).toContain(
-      'CAST(f."product_code" AS VARCHAR) IN (SELECT CAST("__mb"."code" AS VARCHAR) FROM "products" AS "__mb" '
-        + `LEFT JOIN (SELECT CAST(f."product_code" AS VARCHAR) AS "__m", SUM(f."amount") AS "__v" ${SALES_NOV} ${AT_B1} GROUP BY f."product_code") AS "__r" `
-        + 'ON "__r"."__m" = CAST("__mb"."code" AS VARCHAR) WHERE COALESCE("__r"."__v", 0) = 0)',
+      '(f."product_code" IS NOT NULL AND CAST(f."product_code" AS VARCHAR) NOT IN (SELECT "__r"."__m" FROM ('
+        + `SELECT CAST(f."product_code" AS VARCHAR) AS "__m", SUM(f."amount") AS "__v" ${SALES_NOV} ${AT_B1} GROUP BY f."product_code") AS "__r" `
+        + 'WHERE "__r"."__m" IS NOT NULL AND NOT (COALESCE("__r"."__v", 0) = 0)))',
     );
   });
 
@@ -40,12 +40,13 @@ describe('compileView, a member rule on a figure limited by where', () => {
     );
   });
 
-  // A product with no sales row anywhere is in no figure at all, so only a list from its own table can name it.
-  it('passes = 0 for a member with no row anywhere in the stream, listing members from the dimension\'s table', () => {
-    const { sql } = compiled(only(noneAtB1));
-    expect(sql).toContain('IN (SELECT CAST("__mb"."code" AS VARCHAR) FROM "products" AS "__mb" LEFT JOIN (');
+  // No figure names a product with no sales row, so the rule names the ones that fail and keeps the rest.
+  it('passes = 0 for a member with no row anywhere in the stream, and needs no table of members', () => {
+    const { sql, tables } = compiled(only(noneAtB1));
+    expect(tables).toEqual(['sales_lines']);
     expect(sql).not.toContain(`IN (SELECT CAST(f."product_code" AS VARCHAR) ${SALES_NOV}`);
-    expect(refusal(only({ ...noneAtB1, dimension: 'branch', where: { dimension: 'product', cmp: 'in', values: ['P1'] } }))).toBe('dimension_has_no_table');
+    const branch = compiled(only({ ...noneAtB1, dimension: 'branch', where: { dimension: 'product', cmp: 'in', values: ['P1'] } })).sql;
+    expect(branch).toContain('CAST(f."branch_code" AS VARCHAR) NOT IN (SELECT "__r"."__m" FROM (');
   });
 
   it('joins what where needs on the measure\'s own stream', () => {

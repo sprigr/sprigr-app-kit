@@ -144,7 +144,13 @@ export interface ViewCustomColumn {
   hidden?: boolean;
 }
 export interface ViewOptions {
-  activity?: 'with' | 'without' | 'all';
+  /**
+   * Which members to list. `with`, the default: those with rows on the view's streams. `snapshot`: also those with
+   * a figure that is not zero, on the latest day of the view's own dates, on a stream that has a snapshot measure,
+   * such as a product with stock that sold nothing. `all`: also every other member of the dimension's own table.
+   * `without`: only the members with no rows on the view's stream.
+   */
+  activity?: 'with' | 'snapshot' | 'without' | 'all';
   total_row?: boolean;
   /** One row for the members a drill step on the group-by dimension leaves out. `__total` is 2 on it. */
   others_row?: boolean;
@@ -399,6 +405,8 @@ function compileMode(model: ReportingModel, view: ViewState, ctx: CompileContext
     }
   }
   if (view.mode === 'custom') return compileCustom(model, view, ctx);
+  // Members of the snapshot streams are listed by grouping those streams beside the view's own.
+  if (view.options?.activity === 'snapshot') return compileStreams(model, view, ctx);
   // A total or period variance view never takes the long shape, so it falls back whatever the shape.
   const direct = view.mode === 'total' || view.mode === 'period_variance';
   try {
@@ -461,6 +469,8 @@ export function compileRollupView(model: ReportingModel, view: ViewState, ctx: C
   if (!plain.ok) return plain;
   const none = (detail: string): Refusal => ({ ok: false, reason: 'no_rollup', detail });
   if (view.mode === 'transaction') return none('a transaction list reads the rows themselves');
+  // A month can net to zero where its rows do not, so a rollup cannot say which members were active.
+  if (view.options?.activity === 'snapshot') return none('the activity option "snapshot" reads the rows themselves');
   const windows: PeriodWindow[] = [plain.window, ...(plain.comparison ? [plain.comparison] : []), ...plain.buckets, ...(plain.windows ?? []), ...(plain.ruleWindows ?? [])];
   if (!windows.every((w) => w.from.endsWith('-01') && w.to.endsWith('-01'))) {
     return none('a rollup holds whole months, and this period does not start and end on the first of a month');
@@ -934,14 +944,6 @@ function scopeOf(model: ReportingModel, view: ViewState, ctx: CompileContext, wi
   // the joins are its own, so the view's stream and the measure's stream never meet row by row.
   /** The rules above each rule, in a filter that goes in order. */
   const above = new Map<LeafRule, FilterRules>();
-  // The table a member rule lists a dimension's members from: its own, else that of the dimension it hangs off,
-  // so a member exists only when some row of that table carries it.
-  const memberSource = (dim: ModelDimension): { table: string; column: string } => {
-    if (dim.table && dim.code) return { table: dim.table, column: dim.code };
-    const parent = dim.via ? dimension(dim.via.dimension) : undefined;
-    if (dim.via && parent?.table) return { table: parent.table, column: dim.via.column };
-    return fail('dimension_has_no_table', `"${dim.key}" has no table to list its members from`);
-  };
   // One side of a member rule: each member's figure of `key` on that measure's own stream over `window`.
   // With `where`, only the rows of that measure's stream that pass it are read.
   // `before`: the rules listed above it in a filter that goes in order, whose rows are the only ones read.
@@ -1016,20 +1018,19 @@ function scopeOf(model: ReportingModel, view: ViewState, ctx: CompileContext, wi
     if (rule.where !== undefined && rule.against !== undefined) fail('measure_filter_unsupported', 'a member rule limited by where compares with a value, not with another measure');
     const window = memberWindow(model, view, ctx, rule);
     const left = memberSide(rule, rule.measure, window, rule.where, above.get(rule));
-    // The members that pass when no side has rows are listed from a table, as the fact rows cannot name them.
-    const listedFrom = (joins: (listed: string) => string, test: string): string => {
-      const source = memberSource(dimension(rule.dimension));
-      const listed = `"__mb".${q(source.column)}`;
-      return `CAST(${outer} AS VARCHAR) IN (SELECT CAST(${listed} AS VARCHAR) FROM ${q(source.table)} AS "__mb" `
-        + `${joins(`CAST(${listed} AS VARCHAR)`)} WHERE ${test})`;
-    };
+    // When 0 passes, so does every member with no figure, and the fact rows of the figure cannot name those.
+    // The rule then drops the members whose figure fails. Listing the ones that pass from the dimension's table
+    // would lose a code that has rows but is missing there. A row with no code passes no member rule.
+    const allBut = (failing: string): string => `(${outer} IS NOT NULL AND CAST(${outer} AS VARCHAR) NOT IN (${failing}))`;
     if (rule.against !== undefined) {
       const right = memberSide(rule, rule.against, window, undefined, above.get(rule));
       const a = left.blankIsZero ? 'COALESCE("__a"."__v", 0)' : '"__a"."__v"';
       const b = right.blankIsZero ? 'COALESCE("__b"."__v", 0)' : '"__b"."__v"';
       const test = `${a} ${rule.cmp} ${b}`;
       if (left.blankIsZero && right.blankIsZero && zeroPasses(rule.cmp, 0)) {
-        return listedFrom((m) => `LEFT JOIN (${left.figures}) AS "__a" ON "__a"."__m" = ${m} LEFT JOIN (${right.figures}) AS "__b" ON "__b"."__m" = ${m}`, test);
+        return allBut(`SELECT COALESCE("__a"."__m", "__b"."__m") FROM (${left.figures}) AS "__a" `
+          + `FULL OUTER JOIN (${right.figures}) AS "__b" ON "__b"."__m" = "__a"."__m" `
+          + `WHERE COALESCE("__a"."__m", "__b"."__m") IS NOT NULL AND NOT (${test})`);
       }
       // A member with rows on either side; a blank that stays blank fails the test.
       return `CAST(${outer} AS VARCHAR) IN (SELECT COALESCE("__a"."__m", "__b"."__m") FROM (${left.figures}) AS "__a" `
@@ -1039,7 +1040,7 @@ function scopeOf(model: ReportingModel, view: ViewState, ctx: CompileContext, wi
     if (!(left.blankIsZero && zeroPasses(rule.cmp, rule.value as number))) {
       return `CAST(${outer} AS VARCHAR) IN (SELECT CAST(${left.member} AS VARCHAR) ${left.from} ${left.kept}GROUP BY ${left.member} HAVING ${left.figure} ${rule.cmp} ${value})`;
     }
-    return listedFrom((m) => `LEFT JOIN (${left.figures}) AS "__r" ON "__r"."__m" = ${m}`, `COALESCE("__r"."__v", 0) ${rule.cmp} ${value}`);
+    return allBut(`SELECT "__r"."__m" FROM (${left.figures}) AS "__r" WHERE "__r"."__m" IS NOT NULL AND NOT (COALESCE("__r"."__v", 0) ${rule.cmp} ${value})`);
   };
   const dimensionLeafWith = (resolve: (dimKey: string, property: string) => string) => (rule: LeafRule): string => {
     if (isMemberRule(rule)) {
@@ -2217,6 +2218,21 @@ function placedOnly(groupBy: string, scope: Scope, by: string[]): string {
   return lacked.length === 0 ? groupBy : `${groupBy} HAVING ${lacked.map((key) => `GROUPING(${scope.propertyOf(key, 'code')}) = 1`).join(' AND ')}`;
 }
 
+/** Whether a stream has a snapshot measure: its rows are levels held on a day, such as stock, and not events. */
+const holdsLevels = (model: ReportingModel, streamKey: string): boolean =>
+  model.measures.some((m) => !isFormulaMeasure(m) && m.snapshot === true && m.stream === streamKey);
+
+/**
+ * The condition that a fact row holds a figure: one of the columns its stream's sums read is not zero. A stream
+ * can hold rows of nothing but zeros, such as a month-end stock line for a product long gone, and those list no one.
+ * A stream with no sums has only its rows to go by, so each of them counts.
+ */
+function activeRow(model: ReportingModel, streamKey: string): string[] {
+  const summed = model.measures.flatMap((m) => (!isFormulaMeasure(m) && m.stream === streamKey && m.agg === 'sum' && m.column !== undefined ? [m.column] : []));
+  const tests = [...new Set(summed)].map((column) => `${FACT}.${q(column)} <> 0`);
+  return tests.length === 0 ? [] : [`(${tests.join(' OR ')})`];
+}
+
 /**
  * Stages s1, s2, ... each grouping one stream, then stage g, which stacks them by column name and folds them
  * to one row per member (and one total row). A member one stream lacks gets blanks in that stream's columns.
@@ -2291,8 +2307,11 @@ function compileStreams(model: ReportingModel, view: ViewState, ctx: CompileCont
   const options: ViewOptions = view.options ?? {};
   // A total, period, variance or period variance view comes here too, when one of its measures belongs to another stream.
   const what = view.mode === 'stream' ? 'stream mode' : 'a view of more than one stream';
-  if ((options.activity ?? 'with') !== 'with') fail('option_unsupported', `the activity option is not compiled for ${what} yet`);
+  const listHeld = options.activity === 'snapshot';
+  if (!listHeld && (options.activity ?? 'with') !== 'with') fail('option_unsupported', `"${String(options.activity)}" as the activity option is not compiled for ${what} yet`);
   if (options.others_row) fail('option_unsupported', `an others row is not compiled for ${what} yet`);
+  // A member listed for its rows on another stream has blank figures, which this option would hide again.
+  if (listHeld && options.hide_zero_rows) fail('option_unsupported', 'hiding zero rows with the activity option is not compiled yet');
   const totalRow = options.total_row === true;
   const averageRow = options.average_row === true;
   const sumRow = options.sum_row === true;
@@ -2425,10 +2444,22 @@ function compileStreams(model: ReportingModel, view: ViewState, ctx: CompileCont
   const source = derived.length > 0 ? 'v' : 'g';
 
   // One stage per stream: the view's own first, then the others its measures read, in the model's order.
-  const streamKeys = [lead.stream.key, ...model.streams.map((s) => s.key).filter((key) => key !== lead.stream.key && needed.has(key))];
+  // With activity `snapshot`, the snapshot streams no figure needs come too, only to list their members. One that lacks
+  // a dimension the view groups or filters by cannot say which members to list, so it is left out.
+  const listed = new Map<string, Scope>();
+  if (listHeld) model.streams.filter((s) => s.key !== lead.stream.key && !needed.has(s.key) && holdsLevels(model, s.key)).forEach(({ key }) => {
+    try {
+      const own = scopeOf(model, { ...view, stream: key }, ctx, false, false, terms);
+      if (nest) nestOf(view, own);
+      listed.set(key, own);
+    } catch (err) {
+      if (!(err instanceof ReportingError) || err.reason !== 'dimension_not_on_stream') throw err;
+    }
+  });
+  const streamKeys = [lead.stream.key, ...model.streams.map((s) => s.key).filter((key) => key !== lead.stream.key && (needed.has(key) || listed.has(key)))];
   const stages = streamKeys.map((key, i): StreamStage => {
     // A stream that lacks a dimension the view uses refuses here, by name, unless the view reads it as blank.
-    const scope = i === 0 ? lead : scopeOf(model, { ...view, stream: key }, ctx, false, false, terms, true);
+    const scope = i === 0 ? lead : listed.get(key) ?? scopeOf(model, { ...view, stream: key }, ctx, false, false, terms, true);
     const { stream, codeExpr } = scope;
     const mine = needed.get(key) ?? [];
     const grouping = `GROUPING(${codeExpr})`;
@@ -2446,9 +2477,10 @@ function compileStreams(model: ReportingModel, view: ViewState, ctx: CompileCont
     return {
       select: part,
       // A snapshot measure reads its own stream's latest day in each set of dates.
-      from: factAcross(stream, range, buckets, two ? two.comparison : null, mine.some(({ measure }) => measure.snapshot), earlierBuckets),
+      // One read only to list its members needs the latest day of the view's own dates, as a snapshot measure does.
+      from: listed.has(key) ? factAcross(stream, range, [], null, true, []) : factAcross(stream, range, buckets, two ? two.comparison : null, mine.some(({ measure }) => measure.snapshot), earlierBuckets),
       joins: [...scope.joins.values()],
-      where: scope.where,
+      where: listed.has(key) ? [...scope.where, `${FACT}."__lastw"`, ...activeRow(model, key)] : scope.where,
       groupBy: placedOnly(
         levels ? levels.groupBy(totalRow) : totalRow ? `GROUP BY GROUPING SETS ((${codeExpr}), ())` : `GROUP BY ${codeExpr}`,
         scope, [...(view.levels ?? []), groupDim.key],
