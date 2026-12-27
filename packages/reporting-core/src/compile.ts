@@ -754,6 +754,24 @@ function rowsOf(stream: ReadableStream): string {
 }
 
 /**
+ * A property as an expression over its dimension's table, which `tableOf` joins once the property is known. One that names another dimension reads
+ * that member's name, off a join of its own: the view may read the same dimension by another way beside it.
+ */
+function propertySql(dim: ModelDimension, property: string, tableOf: () => string, joins: Map<string, string>, dimension: (key: string) => ModelDimension, prefix: string): string {
+  const own = dim.properties.find((p) => p.key === property);
+  const column = property === 'name' ? dim.name : own?.column;
+  if (column === undefined) fail('unknown_property', `"${dim.key}" has no property "${String(property)}"`);
+  const table = tableOf();
+  if (property === 'name' || own?.of === undefined) return `${table}.${q(column)}`;
+  const named = dimension(own.of);
+  if (!named.table || !named.code || !named.name) fail('dimension_has_no_table', `"${named.key}" has no table with a name to read`);
+  // The length keeps two pairs of keys from ever making one alias.
+  const a = q(`${prefix}p${dim.key.length}_${dim.key}_${property}`);
+  if (!joins.has(a)) joins.set(a, `LEFT JOIN ${q(named.table)} AS ${a} ON ${a}.${q(named.code)} = ${table}.${q(column)}`);
+  return `${a}.${q(named.name)}`;
+}
+
+/**
  * What a statement reads a stream's rows from: its table, or with a `where` only the rows that pass, as a view's
  * dimension filter keeps them. A dimension it counts through another adds that code to each row. Every read
  * of a stream goes through here, so none can skip the filter. A
@@ -785,9 +803,7 @@ function sourceOf(stream: ReadableStream): string {
     const code = codeOf(dimKey);
     if (property === 'code') return code;
     const dim = dimension(dimKey);
-    const column = property === 'name' ? dim.name : dim.properties.find((p) => p.key === property)?.column;
-    if (column === undefined) fail('unknown_property', `"${dim.key}" has no property "${String(property)}"`);
-    return `${joined(dim, code)}.${q(column)}`;
+    return propertySql(dim, property, () => joined(dim, code), joins, dimension, '__w');
   };
   const cond = stream.where ? streamFilterSql(stream.where, (rule) => dimensionRuleSql(rule, resolve)) : null;
   const also = counted.map((key) => `, ${codeOf(key)} AS ${q(countedColumn(key))}`).join('');
@@ -831,7 +847,7 @@ interface MemberList {
   table: string;
   /** The member's code, read from that table. */
   code: string;
-  joins: string[];
+  joins: ReadonlyMap<string, string>;
   /** Which members to list: the keyword, and the path steps and filters the member's own table can answer. */
   conds: string[];
   property: (property: string) => string;
@@ -875,17 +891,15 @@ function scopeOf(model: ReportingModel, view: ViewState, ctx: CompileContext, wi
     const parent = dimension(dim.via.dimension);
     return `${join(parent, codeOf(parent.key, depth + 1, into, on), into)}.${q(dim.via.column)}`;
   };
-  const columnOf = (dim: ModelDimension, property: string): string => {
-    const column = property === 'name' ? dim.name : dim.properties.find((p) => p.key === property)?.column;
-    return column ?? fail('unknown_property', `"${dim.key}" has no property "${String(property)}"`);
-  };
   const propertyOf = (dimKey: string, property: string): string => {
     const code = codeOf(dimKey);
     if (property === 'code') return code;
     const dim = dimension(dimKey);
-    const column = columnOf(dim, property);
-    if (lacks(dimKey)) return code;
-    return `${join(dim, code)}.${q(column)}`;
+    if (lacks(dimKey)) {
+      if (property === 'name' ? dim.name === undefined : !dim.properties.some((p) => p.key === property)) fail('unknown_property', `"${dim.key}" has no property "${String(property)}"`);
+      return code;
+    }
+    return propertySql(dim, property, () => join(dim, code), joins, dimension, 'd');
   };
 
   /**
@@ -931,8 +945,7 @@ function scopeOf(model: ReportingModel, view: ViewState, ctx: CompileContext, wi
       const code = codeHere(dimKey);
       if (property === 'code') return code;
       const dim = dimension(dimKey);
-      const column = columnOf(dim, property);
-      return `${tableOf(dim, code)}.${q(column)}`;
+      return propertySql(dim, property, () => tableOf(dim, code), joinsHere, dimension, 'mb');
     };
     const conds: string[] = [];
     return { table, joinsHere, reaches, codeHere, propertyHere, conds };
@@ -972,7 +985,7 @@ function scopeOf(model: ReportingModel, view: ViewState, ctx: CompileContext, wi
       const code = codeOf(dimKey, 0, own, on);
       if (property === 'code') return code;
       const dim = dimension(dimKey);
-      return `${join(dim, code, own)}.${q(columnOf(dim, property))}`;
+      return propertySql(dim, property, () => join(dim, code, own), own, dimension, 'd');
     };
     const conds = [
       ...(where === undefined ? [] : [dimensionRuleSql(where, resolveOn)]),
@@ -1149,7 +1162,7 @@ function scopeOf(model: ReportingModel, view: ViewState, ctx: CompileContext, wi
   const members: MemberList | null = mb && {
     table: mb.table,
     code: mb.codeHere(groupDim.key),
-    joins: [...mb.joinsHere.values()],
+    joins: mb.joinsHere,
     conds: mb.conds,
     property: (property) => mb.propertyHere(groupDim.key, property),
   };
@@ -1798,7 +1811,7 @@ function compileGrouped(model: ReportingModel, view: ViewState, ctx: CompileCont
     `SELECT ${FACT}.*, ${scope.codeExpr} AS "__code", 1 AS "__in"`,
     ...factRows,
     `) AS ${FACT} ON ${FACT}."__code" = ${members.code}`,
-    ...members.joins,
+    ...members.joins.values(),
     ...(members.conds.length > 0 ? [`WHERE ${FACT}."__in" IS NOT NULL OR (${members.conds.join(' AND ')})`] : []),
   ];
 
