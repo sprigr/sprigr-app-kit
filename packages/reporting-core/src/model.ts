@@ -80,7 +80,13 @@ export interface ModelRollup {
   measure_columns: Record<string, string>;
 }
 
-export interface ModelProperty { key: string; label: string; column: string }
+export interface ModelProperty {
+  key: string;
+  label: string;
+  column: string;
+  /** The dimension whose code `column` holds: the property then reads that member's name, off that dimension's table. */
+  of?: string;
+}
 export interface ModelStreamColumn { key: string; label: string; column: string }
 
 export interface ModelDimension {
@@ -166,6 +172,7 @@ const FIELDS = {
   filter: ['op', 'rules', 'dimension', 'property', 'cmp', 'values'],
   history: ['table', 'date', 'dimension_keys', 'columns'],
   dimension: ['key', 'label', 'table', 'code', 'name', 'properties', 'via', 'group'],
+  property: ['key', 'label', 'column', 'of'],
   via: ['dimension', 'column'],
   measure: ['key', 'label', 'agg', 'column', 'times', 'dimension', 'stream', 'format', 'snapshot', 'formula'],
   periods: ['fiscal_year_start_month', 'week_start', 'custom'],
@@ -272,11 +279,17 @@ export function validateModel(input: unknown): ModelValidation {
     listAt(raw.properties, `${path}.properties`).forEach((rawProp, j) => {
       const propPath = `${path}.properties[${j}]`;
       if (!isRec(rawProp)) { bad('missing_field', propPath, 'a property must be an object'); return; }
-      fields(rawProp, `${propPath}.`, 'column');
+      fields(rawProp, `${propPath}.`, 'property');
       const pk = key(rawProp.key, `${propPath}.key`);
       const column = ident(rawProp.column, `${propPath}.column`);
       if (pk === null || column === null || !unique(propKeys, pk, `${propPath}.key`)) return;
-      dim.properties.push({ key: pk, label: label(rawProp.label, pk, propPath), column });
+      const property: ModelProperty = { key: pk, label: label(rawProp.label, pk, propPath), column };
+      if (rawProp.of !== undefined && rawProp.of !== null) {
+        const of = key(rawProp.of, `${propPath}.of`);
+        if (of === null) return;
+        property.of = of;
+      }
+      dim.properties.push(property);
     });
     if (raw.via !== undefined && raw.via !== null) {
       if (!isRec(raw.via)) { bad('missing_field', `${path}.via`, 'via must be an object'); } else {
@@ -297,6 +310,13 @@ export function validateModel(input: unknown): ModelValidation {
   });
   const dimByKey = new Map(dimensions.map((d) => [d.key, d]));
   dimensions.forEach((dim) => {
+    dim.properties.forEach((p) => {
+      if (p.of === undefined) return;
+      const path = `dimensions.${dim.key}.properties.${p.key}.of`;
+      const named = dimByKey.get(p.of);
+      if (!named) bad('unknown_dimension', path, `no dimension "${p.of}"`);
+      else if (named.table === undefined || named.name === undefined) bad('dimension_table_incomplete', path, `"${named.key}" has no table with a name to read`);
+    });
     if (!dim.via) return;
     const parent = dimByKey.get(dim.via.dimension);
     if (!parent) { bad('unknown_dimension', `dimensions.${dim.key}.via`, `no dimension "${dim.via.dimension}"`); return; }

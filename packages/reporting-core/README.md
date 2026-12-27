@@ -33,6 +33,7 @@ run(out.sql, { params: out.params, months: out.months });
 - `validateModel` returns `notices` beside an accepted model (0.0.31): `{ reason, path }` for each field it does not know (`unknown_field`, such as `measures[3].lable`) and each label that is missing, blank or not text (`missing_label`, such as `streams[0].label`), where the key stands in. Neither refuses the model, so a save screen can show them. The list is empty when there are none. A host that keeps fields of its own leaves their paths out of what it shows. A refused model has no `notices`.
 - A dimension's lookup table must hold one row per code, or sums multiply.
 - A dimension may name the heading a host lists it under, in `group` (0.0.27): at most `MAX_GROUP_LENGTH` (80) characters after trimming, refused as a long label is. It need not follow `via`, and it changes no statement. Blank is the same as left out.
+- A property may name another dimension in `of` (0.0.36): `column` then holds that dimension's code, and the property reads its name, through a join of its own. A product's preferred supplier shows as a name this way, beside a supplier the view groups or filters by. The dimension named must have a table with a name: otherwise the model is refused with `unknown_dimension` or `dimension_table_incomplete`. A host on an earlier version drops `of` with an `unknown_field` notice and shows the code, so update the host before saving one.
 - "Today" is passed in, in the tenant's time zone.
 
 ## A stream's own filter
