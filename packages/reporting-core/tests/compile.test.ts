@@ -136,10 +136,10 @@ describe('compileView, period mode', () => {
 describe('compileView, dimensions and filters', () => {
   it('groups by an attribute of another dimension, joining the parent before the lookup', () => {
     const { sql } = compiled({ group_by: 'department', properties: ['name'] });
-    expect(sql).toContain('SELECT "d_product"."dept" AS "code", any_value("d_department"."name") AS "prop__name"');
+    expect(sql).toContain('SELECT CASE WHEN CAST("d_product"."dept" AS VARCHAR) <> \'\' THEN "d_product"."dept" END AS "code", any_value("d_department"."name") AS "prop__name"');
     expect(sql).toContain('LEFT JOIN "departments" AS "d_department" ON "d_department"."code" = "d_product"."dept"');
     expect(sql.indexOf('LEFT JOIN "products"')).toBeLessThan(sql.indexOf('LEFT JOIN "departments"'));
-    expect(sql).toContain('GROUP BY "d_product"."dept"');
+    expect(sql).toContain('GROUP BY CASE WHEN CAST("d_product"."dept" AS VARCHAR) <> \'\' THEN "d_product"."dept" END');
   });
 
   it('combines filter groups and keeps rows with no code under not_in', () => {
@@ -1056,10 +1056,10 @@ describe('compileView, matrix mode', () => {
 
 describe('compileView, a matrix with a measure of another stream', () => {
   const mx = { mode: 'matrix', group_by: 'product', across: { dimension: 'department' }, measures: ['sales', 'ordered'] };
-  const SETS = 'GROUP BY GROUPING SETS ((f."product_code", "d_product"."dept"), (f."product_code"), ("d_product"."dept"), ())';
-  const stage = (sum: string) => 'SELECT f."product_code" AS "code", "d_product"."dept" AS "across", '
-    + 'CASE WHEN GROUPING("d_product"."dept") = 0 THEN any_value("d_department"."name") END AS "across__name", '
-    + `SUM(f."amount") AS "${sum}", CAST(GROUPING(f."product_code") AS INTEGER) AS "__total", CAST(GROUPING("d_product"."dept") AS INTEGER) AS "__across_total"`;
+  const SETS = 'GROUP BY GROUPING SETS ((f."product_code", CASE WHEN CAST("d_product"."dept" AS VARCHAR) <> \'\' THEN "d_product"."dept" END), (f."product_code"), (CASE WHEN CAST("d_product"."dept" AS VARCHAR) <> \'\' THEN "d_product"."dept" END), ())';
+  const stage = (sum: string) => 'SELECT f."product_code" AS "code", CASE WHEN CAST("d_product"."dept" AS VARCHAR) <> \'\' THEN "d_product"."dept" END AS "across", '
+    + 'CASE WHEN GROUPING(CASE WHEN CAST("d_product"."dept" AS VARCHAR) <> \'\' THEN "d_product"."dept" END) = 0 THEN any_value("d_department"."name") END AS "across__name", '
+    + `SUM(f."amount") AS "${sum}", CAST(GROUPING(f."product_code") AS INTEGER) AS "__total", CAST(GROUPING(CASE WHEN CAST("d_product"."dept" AS VARCHAR) <> '' THEN "d_product"."dept" END) AS INTEGER) AS "__across_total"`;
 
   it('groups each stream four ways in its own stage, folds them by cell, and ranks and pages as a matrix of one stream', () => {
     const out = compiled(mx);
@@ -1785,13 +1785,13 @@ describe('compileView, a custom view with points of another stream', () => {
 
   it('nests a custom view of two streams, each level grouped in each stream\'s stage', () => {
     const out = compiled(custom([now, ord], { levels: ['department'], options: { total_row: true } }));
-    const head = (point: string) => 'SELECT "d_product"."dept" AS "lv1", '
-      + 'CASE WHEN GROUPING("d_product"."dept") = 0 THEN any_value("d_department"."name") END AS "lvn1", f."product_code" AS "code", '
-      + `CAST(SUM(f."amount") FILTER (WHERE f."__w1") AS DOUBLE) AS "${point}", CAST(GROUPING("d_product"."dept") AS INTEGER) AS "__total", `
-      + 'CAST(2 - (GROUPING("d_product"."dept") + GROUPING(f."product_code")) AS INTEGER) AS "__level"';
+    const head = (point: string) => 'SELECT CASE WHEN CAST("d_product"."dept" AS VARCHAR) <> \'\' THEN "d_product"."dept" END AS "lv1", '
+      + 'CASE WHEN GROUPING(CASE WHEN CAST("d_product"."dept" AS VARCHAR) <> \'\' THEN "d_product"."dept" END) = 0 THEN any_value("d_department"."name") END AS "lvn1", f."product_code" AS "code", '
+      + `CAST(SUM(f."amount") FILTER (WHERE f."__w1") AS DOUBLE) AS "${point}", CAST(GROUPING(CASE WHEN CAST("d_product"."dept" AS VARCHAR) <> '' THEN "d_product"."dept" END) AS INTEGER) AS "__total", `
+      + 'CAST(2 - (GROUPING(CASE WHEN CAST("d_product"."dept" AS VARCHAR) <> \'\' THEN "d_product"."dept" END) + GROUPING(f."product_code")) AS INTEGER) AS "__level"';
     expect(out.sql).toContain(`WITH s1 AS (\n${head('p1')}\nFROM (SELECT *, (${salesNow})`);
     expect(out.sql).toContain(`), s2 AS (\n${head('p2')}\nFROM (SELECT *, (${ordNow})`);
-    expect(out.sql.split('GROUP BY GROUPING SETS (("d_product"."dept"), ("d_product"."dept", f."product_code"), ())')).toHaveLength(3);
+    expect(out.sql.split('GROUP BY GROUPING SETS ((CASE WHEN CAST("d_product"."dept" AS VARCHAR) <> \'\' THEN "d_product"."dept" END), (CASE WHEN CAST("d_product"."dept" AS VARCHAR) <> \'\' THEN "d_product"."dept" END, f."product_code"), ())')).toHaveLength(3);
     expect(out.sql).toContain([
       '), g AS (',
       'SELECT "lv1", any_value("lvn1") AS "lvn1", "code", any_value("p1") AS "p1", any_value("p2") AS "p2", "__total", "__level"',
@@ -1922,13 +1922,13 @@ describe('compileView, nested rows', () => {
   it('takes a level from a parent dimension and names it where it has a name', () => {
     const out = compiled({ group_by: 'product', levels: ['branch', 'department'], properties: ['name'], sort: { by: 'code', dir: 'desc' } });
     expect(out.sql).toContain(
-      'SELECT f."branch_code" AS "lv1", "d_product"."dept" AS "lv2", '
-        + 'CASE WHEN GROUPING("d_product"."dept") = 0 THEN any_value("d_department"."name") END AS "lvn2", f."product_code" AS "code", '
+      'SELECT f."branch_code" AS "lv1", CASE WHEN CAST("d_product"."dept" AS VARCHAR) <> \'\' THEN "d_product"."dept" END AS "lv2", '
+        + 'CASE WHEN GROUPING(CASE WHEN CAST("d_product"."dept" AS VARCHAR) <> \'\' THEN "d_product"."dept" END) = 0 THEN any_value("d_department"."name") END AS "lvn2", f."product_code" AS "code", '
         + 'CASE WHEN GROUPING(f."product_code") = 0 THEN any_value("d_product"."name") END AS "prop__name", '
         + 'CAST(SUM(f."amount") AS DOUBLE) AS "m__sales", 0 AS "__total", '
-        + 'CAST(3 - (GROUPING(f."branch_code") + GROUPING("d_product"."dept") + GROUPING(f."product_code")) AS INTEGER) AS "__level"',
+        + 'CAST(3 - (GROUPING(f."branch_code") + GROUPING(CASE WHEN CAST("d_product"."dept" AS VARCHAR) <> \'\' THEN "d_product"."dept" END) + GROUPING(f."product_code")) AS INTEGER) AS "__level"',
     );
-    expect(out.sql).toContain('GROUP BY GROUPING SETS ((f."branch_code"), (f."branch_code", "d_product"."dept"), (f."branch_code", "d_product"."dept", f."product_code"))');
+    expect(out.sql).toContain('GROUP BY GROUPING SETS ((f."branch_code"), (f."branch_code", CASE WHEN CAST("d_product"."dept" AS VARCHAR) <> \'\' THEN "d_product"."dept" END), (f."branch_code", CASE WHEN CAST("d_product"."dept" AS VARCHAR) <> \'\' THEN "d_product"."dept" END, f."product_code"))');
     // Sorted by code, each level is in code order and no subtotal is looked up.
     expect(out.sql).toContain(
       'SELECT g.*, row_number() OVER (PARTITION BY "__total" ORDER BY "lv1" DESC NULLS LAST, ("__level" > 1) ASC, '
@@ -1996,14 +1996,14 @@ describe('compileView, nested rows', () => {
 
 describe('compileView, nested rows across two streams', () => {
   const nested = { mode: 'stream', group_by: 'product', measures: ['sales', 'ordered'], levels: ['department'], options: { total_row: true } };
-  const LEVELS = 'GROUP BY GROUPING SETS (("d_product"."dept"), ("d_product"."dept", f."product_code"), ())';
+  const LEVELS = 'GROUP BY GROUPING SETS ((CASE WHEN CAST("d_product"."dept" AS VARCHAR) <> \'\' THEN "d_product"."dept" END), (CASE WHEN CAST("d_product"."dept" AS VARCHAR) <> \'\' THEN "d_product"."dept" END, f."product_code"), ())';
 
   it('groups every level in each stream\'s stage, and folds each level\'s rows apart from its members', () => {
     const out = compiled(nested);
-    const head = (sum: string) => 'SELECT "d_product"."dept" AS "lv1", '
-      + 'CASE WHEN GROUPING("d_product"."dept") = 0 THEN any_value("d_department"."name") END AS "lvn1", f."product_code" AS "code", '
-      + `SUM(f."amount") AS "${sum}", CAST(GROUPING("d_product"."dept") AS INTEGER) AS "__total", `
-      + 'CAST(2 - (GROUPING("d_product"."dept") + GROUPING(f."product_code")) AS INTEGER) AS "__level"';
+    const head = (sum: string) => 'SELECT CASE WHEN CAST("d_product"."dept" AS VARCHAR) <> \'\' THEN "d_product"."dept" END AS "lv1", '
+      + 'CASE WHEN GROUPING(CASE WHEN CAST("d_product"."dept" AS VARCHAR) <> \'\' THEN "d_product"."dept" END) = 0 THEN any_value("d_department"."name") END AS "lvn1", f."product_code" AS "code", '
+      + `SUM(f."amount") AS "${sum}", CAST(GROUPING(CASE WHEN CAST("d_product"."dept" AS VARCHAR) <> '' THEN "d_product"."dept" END) AS INTEGER) AS "__total", `
+      + 'CAST(2 - (GROUPING(CASE WHEN CAST("d_product"."dept" AS VARCHAR) <> \'\' THEN "d_product"."dept" END) + GROUPING(f."product_code")) AS INTEGER) AS "__level"';
     expect(out.sql).toContain(`WITH s1 AS (\n${head('a__sales')}\nFROM (SELECT * FROM "sales_lines"`);
     expect(out.sql).toContain(`), s2 AS (\n${head('a__ordered')}\nFROM (SELECT * FROM "order_lines"`);
     expect(out.sql.split(LEVELS)).toHaveLength(3);
@@ -2025,7 +2025,7 @@ describe('compileView, nested rows across two streams', () => {
     const { sql } = compiled({ ...nested, properties: ['name'], options: {} });
     expect(sql).toContain('CASE WHEN GROUPING(f."product_code") = 0 THEN any_value("d_product"."name") END AS "prop__name"');
     expect(sql).toContain('0 AS "__total", CAST(2 - ');
-    expect(sql).toContain('GROUP BY GROUPING SETS (("d_product"."dept"), ("d_product"."dept", f."product_code"))\n');
+    expect(sql).toContain('GROUP BY GROUPING SETS ((CASE WHEN CAST("d_product"."dept" AS VARCHAR) <> \'\' THEN "d_product"."dept" END), (CASE WHEN CAST("d_product"."dept" AS VARCHAR) <> \'\' THEN "d_product"."dept" END, f."product_code"))\n');
   });
 
   it('nests a variance view of two streams and orders each level by its own variance', () => {

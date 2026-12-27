@@ -651,9 +651,10 @@ function dimensionRuleSql(rule: ViewDimensionRule, resolve: (dimKey: string, pro
   const what = `the filter on "${String(rule.dimension)}"`;
   const values = stringList(rule.values, what);
   if (whole) {
-    return rule.cmp === 'in'
-      ? `CAST(${expr} AS VARCHAR) IN ${inList(values)}`
-      : `(${expr} IS NULL OR CAST(${expr} AS VARCHAR) NOT IN ${inList(values)})`;
+    // The empty code stands for every row with no code, whether the data holds an empty text there or nothing.
+    const none = (rule.property ?? 'code') === 'code' && values.includes('');
+    if (rule.cmp === 'in') return none ? `(${expr} IS NULL OR CAST(${expr} AS VARCHAR) IN ${inList(values)})` : `CAST(${expr} AS VARCHAR) IN ${inList(values)}`;
+    return none ? `(${expr} IS NOT NULL AND CAST(${expr} AS VARCHAR) NOT IN ${inList(values)})` : `(${expr} IS NULL OR CAST(${expr} AS VARCHAR) NOT IN ${inList(values)})`;
   }
   // Text found anywhere in the value. Finding any one of the texts is enough.
   const patterns = values.map((text) => {
@@ -802,6 +803,8 @@ interface Scope {
   joins: Map<string, string>;
   dimension: (key: string) => ModelDimension;
   propertyOf: (dimKey: string, property: string) => string;
+  /** The code rows are grouped by, where an empty text and nothing are one member. */
+  groupCode: (dimKey: string) => string;
   /** True for a dimension this stream has no way to, which it then reads as blank. Never on the view's own stream. */
   lacks: (dimKey: string) => boolean;
   groupDim: ModelDimension;
@@ -885,8 +888,17 @@ function scopeOf(model: ReportingModel, view: ViewState, ctx: CompileContext, wi
     return `${join(dim, code)}.${q(column)}`;
   };
 
+  /**
+   * A dimension's code as rows are grouped by it. One read from another's table is an empty text where that row
+   * leaves it out, and nothing where the row itself is missing: both are the one member with no code.
+   */
+  const groupCode = (key: string): string => {
+    const code = codeOf(key);
+    return stream.dimension_keys[key] !== undefined || lacks(key) ? code : `CASE WHEN CAST(${code} AS VARCHAR) <> '' THEN ${code} END`;
+  };
+
   const groupDim = dimension(view.group_by);
-  const codeExpr = codeOf(groupDim.key);
+  const codeExpr = groupCode(groupDim.key);
 
   // The member list resolves a dimension from the group-by dimension's own table instead of from a fact row.
   const membersOf = () => {
@@ -1141,7 +1153,7 @@ function scopeOf(model: ReportingModel, view: ViewState, ctx: CompileContext, wi
     conds: mb.conds,
     property: (property) => mb.propertyHere(groupDim.key, property),
   };
-  return { stream, measureByKey, joins, dimension, propertyOf, lacks, groupDim, codeExpr, where, dimensionRule: dimensionLeaf, having, filterMeasures, members, focus };
+  return { stream, measureByKey, joins, dimension, propertyOf, groupCode, lacks, groupDim, codeExpr, where, dimensionRule: dimensionLeaf, having, filterMeasures, members, focus };
 }
 
 function shownMeasures(view: ViewState, measureByKey: Map<string, ModelMeasure>): ModelMeasure[] {
@@ -1521,7 +1533,7 @@ interface Nest {
  * the rows, so a level's row is the subtotal of the rows beneath it, with formulas worked out from
  * its own sums. `__level` is 1 on the outermost level's rows, one more on each level below, and 0 on the total row.
  */
-function nestOf(view: ViewState, scope: Pick<Scope, 'dimension' | 'propertyOf' | 'codeExpr' | 'lacks'>): Nest | null {
+function nestOf(view: ViewState, scope: Pick<Scope, 'dimension' | 'propertyOf' | 'groupCode' | 'codeExpr' | 'lacks'>): Nest | null {
   if (view.levels === undefined) return null;
   const keys: unknown = view.levels;
   if (!Array.isArray(keys) || keys.length === 0 || keys.length > MAX_LEVELS) fail('bad_levels', `levels lists from 1 to ${MAX_LEVELS} dimensions`);
@@ -1531,7 +1543,7 @@ function nestOf(view: ViewState, scope: Pick<Scope, 'dimension' | 'propertyOf' |
   (keys as unknown[]).forEach((key, i) => {
     if (typeof key !== 'string') fail('bad_levels', 'a level is named by its dimension key');
     const dim = scope.dimension(key);
-    const code = scope.propertyOf(dim.key, 'code');
+    const code = scope.groupCode(dim.key);
     if (code === scope.codeExpr || codes.includes(code)) fail('bad_levels', `"${key}" is the row dimension, or is listed twice`);
     codes.push(code);
     const level = i + 1;
@@ -2215,7 +2227,7 @@ interface StreamStage {
  */
 function placedOnly(groupBy: string, scope: Scope, by: string[]): string {
   const lacked = by.filter((key) => scope.lacks(key));
-  return lacked.length === 0 ? groupBy : `${groupBy} HAVING ${lacked.map((key) => `GROUPING(${scope.propertyOf(key, 'code')}) = 1`).join(' AND ')}`;
+  return lacked.length === 0 ? groupBy : `${groupBy} HAVING ${lacked.map((key) => `GROUPING(${scope.groupCode(key)}) = 1`).join(' AND ')}`;
 }
 
 /** Whether a stream has a snapshot measure: its rows are levels held on a day, such as stock, and not events. */
@@ -2577,7 +2589,7 @@ function compileMatrix(model: ReportingModel, view: ViewState, ctx: CompileConte
     if (order !== 'value' && order !== 'code') fail('bad_across', `"${String(order)}" is not a column order`);
     keep = across.limit ?? DEFAULT_ACROSS_MEMBERS;
     if (!Number.isInteger(keep) || keep < 1) fail('bad_across', 'across.limit must be a whole number, 1 or more');
-    colCode = scope.propertyOf(acrossDim.key, 'code');
+    colCode = scope.groupCode(acrossDim.key);
     acrossColumn = { name: 'across', kind: 'across', label: acrossDim.label, dimension: acrossDim.key };
     if (acrossDim.table && acrossDim.name) {
       acrossName = { name: 'across__name', kind: 'across', label: propertyLabel(acrossDim, 'name'), dimension: acrossDim.key, property: 'name' };
@@ -2677,7 +2689,7 @@ function compileMatrix(model: ReportingModel, view: ViewState, ctx: CompileConte
     const own = i === 0 ? scope : scopeOf(model, { ...view, stream: key }, ctx, false, false, terms, true);
     const row = own.codeExpr;
     // By period, every stream numbers its own rows by its own date column.
-    const col = byPeriod ? `${FACT}."__b"` : own.propertyOf(own.dimension(acrossColumn.dimension ?? '').key, 'code');
+    const col = byPeriod ? `${FACT}."__b"` : own.groupCode(own.dimension(acrossColumn.dimension ?? '').key);
     const mine = folded?.needed.get(key) ?? [];
     const blank = own.lacks(groupDim.key);
     const blankColumn = acrossColumn.dimension !== undefined && own.lacks(acrossColumn.dimension);
