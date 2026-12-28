@@ -106,6 +106,12 @@ export const CONTENT_FILL_IMPORT_CHUNK = 100;
  *  metadata-only until it next changes (logged). */
 export const MAX_CONTENT_FILL_ATTEMPTS = 5;
 
+/** 0.2.16: how long a main-walk binary waits after its first failed try from
+ *  the queue; doubled after each further one. Five tries then span at least
+ *  two and a half hours, so a source that is down for an hour neither uses
+ *  them up nor sends the same file over and over. */
+export const FAILED_BINARY_RETRY_WAIT_MS = 10 * 60_000;
+
 /** The token every content-fill row of one scope carries. */
 export function contentFillToken(walkKey: string): string {
   return `${CONTENT_FILL_TOKEN_PREFIX}${walkKey}`;
@@ -392,6 +398,15 @@ export async function drainContentFills<TEntry>(
     console.warn(`${label} ${key} is rate-limited (429); content fills for it wait for a later pass`);
   };
 
+  /** Whether a binary failed in this pass, or too short a time ago to try again. */
+  const failedRecently = (row: PendingExtractionRow): boolean => {
+    if (budget.failed?.has(row.object_id)) return true;
+    if (row.attempts === 0) return false;
+    const age = now() - row.updated_at;
+    // A clock that went back must not hold a row.
+    return age >= 0 && age < FAILED_BINARY_RETRY_WAIT_MS * 2 ** (row.attempts - 1);
+  };
+
   /** One row, start to finish. Returns the object to import, or null when
    *  the row was settled (dropped, retried, converted, left waiting). */
   const fillOne = async (row: PendingExtractionRow): Promise<IndexedFileObject | null> => {
@@ -412,10 +427,16 @@ export async function drainContentFills<TEntry>(
     let mime = relisted?.mime ?? row.format;
     // sprigr-team#13478: a binary the cap cannot take waits before its
     // re-read and permission read, not after; it spends no attempt.
-    if (budget.extracted >= maxBinaries && contentKindFor(adapter, ctx, object, mime)?.kind === 'binary') {
-      budget.deferred++;
-      out.waiting++;
-      return null;
+    if (contentKindFor(adapter, ctx, object, mime)?.kind === 'binary') {
+      if (!relisted && failedRecently(row)) {
+        out.waiting++;
+        return null;
+      }
+      if (budget.extracted >= maxBinaries) {
+        budget.deferred++;
+        out.waiting++;
+        return null;
+      }
     }
     if (adapter.refetchEntry) {
       let entry: TEntry | null;

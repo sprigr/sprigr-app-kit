@@ -55,7 +55,7 @@ it('a file the app does not read itself is queued beside one it does', async () 
   };
   await indexActorFiles(adapter, r.store, r.fp.env, r.scope);
   const rows = [...r.fp.acl.values()];
-  const pending = await r.store.listPendingExtractionsFor(rows.map((o) => o.objectID));
+  const pending = await r.store.listPendingExtractionsFor(rows.map((o) => String(o.objectID)));
   expect(pending.map((p) => p.object_id)).toEqual([rows.find((o) => o.name === 'w.docx')!.objectID]);
 });
 
