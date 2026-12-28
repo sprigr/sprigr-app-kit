@@ -233,3 +233,96 @@ describe('a restore whose outcome is unknown (sprigr-app-kit#320)', () => {
     for (const r of await run({ nothingWritten: 'true' })) expect(r.error).toBe('restore_failed');
   });
 });
+
+describe('a restore of several parts that stopped part way', () => {
+  const REFUSED = { name: 'Task B', reason: 'no access' };
+  const LOST = { name: 'Task C', reason: 'no answer', mayBeDone: true };
+  const REST = { tasks: ['B'] };
+
+  type Partly = Record<string, unknown> & { note: string };
+  async function runParts(partial: Record<string, unknown>, over: { ok?: boolean; fidelity?: 'full' | 'recreated'; capture?: unknown } = {}) {
+    const journal = {
+      loadBefore: vi.fn(async () => ({ entity: 'move', original_id: 'P1', connection: 'eu', before: { tasks: ['A', 'B', 'C'] } }) as never),
+      dropBefore: vi.fn(async () => {}),
+      captureBefore: vi.fn(async (): Promise<{ ref: string } | null> => ({ ref: 'cap_rest' })),
+    };
+    if (over.capture !== undefined) journal.captureBefore = over.capture as never;
+    const r = await runUndoApply({ ref: 'cap_1' }, {
+      env: {},
+      journal,
+      specs: { move: { resource: 'task move', fidelity: over.fidelity ?? 'full', restore: async () => ({ ok: over.ok ?? true, partial } as never) } },
+      pin: (e) => e,
+    });
+    return { r: r as unknown as Partly, journal };
+  }
+
+  it('says how much is back and names the rest, never a plain success', async () => {
+    const { r, journal } = await runParts({ restoredCount: 1, total: 3, notRestored: [REFUSED, LOST] });
+    expect(r).toMatchObject({
+      ok: false,
+      error: 'partially_restored',
+      partially_restored: true,
+      restored_count: 1,
+      total: 3,
+      not_restored: [REFUSED, { name: 'Task C', reason: 'no answer', may_be_done: true }],
+    });
+    expect(r.note).toMatch(/1 of 3/);
+    expect(r.note).not.toMatch(/to its saved values/);
+    expect(journal.dropBefore).not.toHaveBeenCalled();
+  });
+
+  it('saves a new copy of just the rest, on the same connection, and returns its ref', async () => {
+    const { r, journal } = await runParts({ restoredCount: 1, total: 3, notRestored: [REFUSED, LOST], remaining: REST });
+    expect(journal.captureBefore).toHaveBeenCalledWith({ entity: 'move', originalId: 'P1', before: REST, connection: 'eu' });
+    expect(r.remaining_ref).toBe('cap_rest');
+  });
+
+  it('gives no ref when the rest could not be saved', async () => {
+    const failures = [async () => null, async () => { throw new Error('disk full'); }];
+    for (const capture of failures) {
+      const { r } = await runParts({ restoredCount: 1, total: 2, notRestored: [REFUSED], remaining: REST }, { capture });
+      expect(r.error).toBe('partially_restored');
+      expect(r).not.toHaveProperty('remaining_ref');
+    }
+  });
+
+  it('saves nothing when a second run could repeat a write: only lost answers, or a recreate', async () => {
+    const lostOnly = await runParts({ restoredCount: 1, total: 2, notRestored: [LOST], remaining: REST });
+    const recreate = await runParts({ restoredCount: 1, total: 2, notRestored: [REFUSED], remaining: REST }, { fidelity: 'recreated' });
+    for (const { r, journal } of [lostOnly, recreate]) {
+      expect(r.error).toBe('partially_restored');
+      expect(journal.captureBefore).not.toHaveBeenCalled();
+      expect(r).not.toHaveProperty('remaining_ref');
+    }
+  });
+
+  it('works with a journal that cannot save', async () => {
+    const { r } = await runParts({ restoredCount: 1, total: 2, notRestored: [REFUSED], remaining: REST }, { capture: null });
+    expect(r.error).toBe('partially_restored');
+    expect(r).not.toHaveProperty('remaining_ref');
+  });
+
+  it('with no part back is a refusal, or unknown when an answer was lost, whatever ok says', async () => {
+    for (const ok of [true, false]) {
+      const refused = await runParts({ restoredCount: 0, total: 1, notRestored: [REFUSED], remaining: REST }, { ok });
+      expect(refused.r.error).toBe('restore_failed');
+      expect(refused.r.note).toContain('Task B (no access)');
+      const lost = await runParts({ restoredCount: 0, total: 2, notRestored: [REFUSED, LOST], remaining: REST }, { ok });
+      expect(lost.r).toMatchObject({ error: 'write_outcome_unknown', write_may_have_applied: true });
+      expect(lost.journal.captureBefore).not.toHaveBeenCalled();
+      expect(lost.journal.dropBefore).not.toHaveBeenCalled();
+    }
+  });
+
+  it('with every part back is a plain success', async () => {
+    const { r, journal } = await runParts({ restoredCount: 3, total: 3, notRestored: [] });
+    expect(r).toMatchObject({ ok: true, fidelity: 'full' });
+    expect(r).not.toHaveProperty('partially_restored');
+    expect(journal.dropBefore).toHaveBeenCalledWith('cap_1');
+  });
+
+  it('counts a part missing from the list as not back', async () => {
+    const { r } = await runParts({ restoredCount: 2, total: 3, notRestored: [] });
+    expect(r).toMatchObject({ ok: false, error: 'partially_restored', restored_count: 2, total: 3 });
+  });
+});
