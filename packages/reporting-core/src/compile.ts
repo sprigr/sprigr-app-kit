@@ -18,7 +18,9 @@
  *   SELECT ... one page of rows, with the total row first
  *
  * Each period column is an aggregate with `FILTER (WHERE "__b" = n)`, so the
- * date is compared once per row, not once per column. Variance mode reads two
+ * date is compared once per row, not once per column. Where every measure can be
+ * added up twice, FROM holds the rows already grouped by code and period, so
+ * those filters test one row per member and period. Variance mode reads two
  * windows the same way and adds a stage `v` that subtracts them. Transaction
  * mode lists the fact rows themselves and has no GROUP BY. Stream mode groups
  * each stream in its own stage and folds the stages into one row per member.
@@ -1374,6 +1376,33 @@ function measureOver(src: MeasureSource, key: string, slice: Slice | null, depth
   return measure.agg === 'count' && measure.rolled ? `COALESCE(${over}, 0)` : over;
 }
 
+/** The aggregates that give the same answer when their own results are added up again. */
+const ADDED_UP_TWICE: ReadonlySet<string> = new Set(['sum', 'count', 'min', 'max']);
+
+/**
+ * The base measures behind `shown` as sums a first grouping makes, and the measures read back from those sums, or
+ * null when one of them cannot be added up twice: an average, a distinct count, a level read on a latest day, or
+ * another stream's.
+ */
+function addedUpFirst(stream: ModelStream, measureByKey: Map<string, ModelMeasure>, shown: ModelMeasure[]): { select: string[]; measureByKey: Map<string, ModelMeasure> } | null {
+  const select: string[] = [];
+  const again = new Map(measureByKey);
+  const seen = new Set<string>();
+  const add = (key: string): boolean => {
+    if (seen.has(key)) return true;
+    seen.add(key);
+    const measure = measureByKey.get(key);
+    if (!measure) return false;
+    if (isFormulaMeasure(measure)) return formulaRefs(parseFormula(measure.formula)).every(add);
+    if (measure.stream !== stream.key || measure.snapshot || !ADDED_UP_TWICE.has(measure.agg)) return false;
+    const column = `__v${select.length}`;
+    select.push(`${aggregateOf(measure, 'COUNT(*)')} AS ${q(column)}`);
+    again.set(key, { ...measure, column, rolled: true });
+    return true;
+  };
+  return shown.every((m) => add(m.key)) ? { select, measureByKey: again } : null;
+}
+
 /** A stream's fact rows in one window, aliased f. With `latest`, each row is flagged when it is on the window's latest day. */
 function factOver(stream: ModelStream, range: PeriodWindow, latest: boolean): string {
   const date = q(stream.date);
@@ -1602,8 +1631,8 @@ function averageColumns(measure: ModelMeasure, count: number, compared: boolean)
   ];
 }
 
-/** Total, period and variance modes: one row per member of the group-by dimension. */
-function compileGrouped(model: ReportingModel, view: ViewState, ctx: CompileContext): Compiled {
+/** Total, period and variance modes: one row per member of the group-by dimension. `addFirst` false reads the fact rows directly. */
+function compileGrouped(model: ReportingModel, view: ViewState, ctx: CompileContext, addFirst = true): Compiled {
   const options: ViewOptions = view.options ?? {};
   const activity = options.activity ?? 'with';
   if (activity !== 'with' && activity !== 'without' && activity !== 'all') fail('option_unsupported', `"${String(activity)}" is not an activity option`);
@@ -1629,8 +1658,6 @@ function compileGrouped(model: ReportingModel, view: ViewState, ctx: CompileCont
   // A member with no code is never one the focus picked.
   const focused = scope.focus.length > 0 ? `COALESCE(${scope.focus.join(' AND ')}, FALSE)` : null;
   const othersRow = focused !== null;
-  // With the member list joined in, a row's code comes from whichever side has it.
-  const codeExpr = members ? `COALESCE(${members.code}, ${FACT}."__code")` : scope.codeExpr;
   const shown = shownMeasures(view, measureByKey);
   // A measure a filter reads but the view does not show is computed, then left out of the result.
   const unseen = scope.filterMeasures
@@ -1641,6 +1668,10 @@ function compileGrouped(model: ReportingModel, view: ViewState, ctx: CompileCont
   const period = resolvePeriod(view.period, model.periods, ctx.today, { periodToDate: options.period_to_date === true });
   const periodVariance = view.mode === 'period_variance';
   const buckets = view.mode === 'period' || periodVariance ? period.buckets : [];
+  // Period columns: the rows are added up by code and period first, so each period's filter tests those sums, not every row.
+  const pre = addFirst && buckets.length > 0 && !members && !nest && focused === null ? addedUpFirst(stream, measureByKey, [...shown, ...unseen]) : null;
+  // With the member list joined in, a row's code comes from whichever side has it.
+  const codeExpr = members ? `COALESCE(${members.code}, ${FACT}."__code")` : pre ? `${FACT}."__code"` : scope.codeExpr;
   const averageColumn = options.average_column === true && buckets.length > 0;
   const windowDays = period.buckets.reduce((sum, b) => sum + b.days, 0);
   const date = q(stream.date);
@@ -1690,7 +1721,7 @@ function compileGrouped(model: ReportingModel, view: ViewState, ctx: CompileCont
   const uses = new Set<'snapshot'>();
   const reads: MeasureSource = {
     stream,
-    measureByKey,
+    measureByKey: pre?.measureByKey ?? measureByKey,
     parsed: new Map(),
     // A member with no fact rows still has one row in the join, which a bare COUNT(*) would count.
     countAll: members ? `COUNT(${FACT}."__in")` : 'COUNT(*)',
@@ -1707,7 +1738,12 @@ function compileGrouped(model: ReportingModel, view: ViewState, ctx: CompileCont
   (view.properties ?? []).forEach((property, i) => {
     if (property === 'code') return;
     if ((view.properties ?? []).indexOf(property) !== i) return;
-    const expr = `any_value(${members ? members.property(property) : scope.propertyOf(groupDim.key, property)})`;
+    let expr = `any_value(${members ? members.property(property) : scope.propertyOf(groupDim.key, property)})`;
+    if (pre) {
+      const held = q(`__k${i}`);
+      pre.select.push(`${expr} AS ${held}`);
+      expr = `any_value(${FACT}.${held})`;
+    }
     const name = `prop__${property}`;
     select.push(`${totalRow || othersRow || nest ? `CASE WHEN ${grouping} = 0 THEN ${expr} END` : expr} AS ${q(name)}`);
     const label = propertyLabel(groupDim, property);
@@ -1803,9 +1839,14 @@ function compileGrouped(model: ReportingModel, view: ViewState, ctx: CompileCont
       { where: inWindow(comparison), flag: '__lastp', ...(periodVariance ? { periods: { by: periodOf(earlierBuckets), flag: '__plast' } } : {}) },
     ]);
   const factRows = [`FROM ${fact}`, ...joins.values(), ...(where.length > 0 ? [`WHERE ${where.join(' AND ')}`] : [])];
+  const parts = ['__b', ...(periodVariance ? ['__pb', '__cur', '__prev'] : [])].map((name) => `${FACT}.${q(name)}`);
   // With the member list, the filtered fact rows become a subquery joined to the dimension's own table:
   // "all" keeps both sides, "without" keeps the members no fact row matched.
-  const from = !members ? factRows : [
+  const from = pre ? [
+    `FROM (SELECT ${[`${scope.codeExpr} AS "__code"`, ...parts, ...pre.select].join(', ')}`,
+    ...factRows,
+    `GROUP BY ${[scope.codeExpr, ...parts].join(', ')}) AS ${FACT}`,
+  ] : !members ? factRows : [
     `FROM ${q(members.table)} AS "mb"`,
     `${activity === 'all' ? 'FULL' : 'LEFT'} JOIN (`,
     `SELECT ${FACT}.*, ${scope.codeExpr} AS "__code", 1 AS "__in"`,
@@ -1833,7 +1874,13 @@ function compileGrouped(model: ReportingModel, view: ViewState, ctx: CompileCont
       ...(nest ? { nest: { levels: nest.count, byMeasure: sortColumn.kind === 'measure' } } : {}),
     }),
   ].join('\n');
-  checkLength(sql, ctx);
+  try {
+    checkLength(sql, ctx);
+  } catch (tooLong) {
+    // Adding up first can be the longer statement of the two, so the direct one is tried before the view is refused.
+    if (!pre || !(tooLong instanceof ReportingError) || tooLong.reason !== 'sql_too_long') throw tooLong;
+    return compileGrouped(model, view, ctx, false);
+  }
 
   // The months read run from the earlier start to the later end of the two windows.
   const read: PeriodWindow = comparison ? {
