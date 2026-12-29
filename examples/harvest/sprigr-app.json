@@ -166,11 +166,15 @@
           },
           "redirectUri": {
             "type": "string"
+          },
+          "state": {
+            "type": "string"
           }
         },
         "required": [
           "code",
-          "redirectUri"
+          "redirectUri",
+          "state"
         ]
       }
     },
