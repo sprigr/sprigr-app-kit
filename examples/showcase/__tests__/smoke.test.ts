@@ -45,6 +45,9 @@ import {
 import { putReportCsv, reportUrl } from '../src/handlers/files';
 import { pingHelloMarketplace, correlateShopifyOrder, registerChatWorkspace } from '../src/handlers/cross-tenant';
 import { encodeState } from '@sprigr/apps-app-sdk';
+import { ACCOUNT_ID_SETTING, ACCOUNT_NAME_SETTING } from '../src/lib/acme';
+import { getSetting, setSetting, tokens } from '../src/lib/store';
+import type { ShowcaseEnv } from '../src/lib/env';
 
 async function hmacBase64(secret: string, msg: string): Promise<string> {
   const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
@@ -218,6 +221,12 @@ describe('channels', () => {
 });
 
 describe('connection lifecycle', () => {
+  async function expectNotConnected(env: ShowcaseEnv) {
+    expect(await tokens(env).get('access_token')).toBeNull();
+    expect(await getSetting(env.DB, ACCOUNT_ID_SETTING)).toBeNull();
+    expect(await getSetting(env.DB, ACCOUNT_NAME_SETTING)).toBeNull();
+  }
+
   it('oauth callback verifies csrf against D1 and persists tokens (local)', async () => {
     const env = makeEnv();
     // Seed csrf as the /oauth/start route would.
@@ -229,9 +238,34 @@ describe('connection lifecycle', () => {
 
   it('oauth callback rejects a mismatched csrf', async () => {
     const env = makeEnv();
+    await setSetting(env.DB, 'oauth_csrf', 'csrf-1');
     const state = encodeState({ installId: 'inst_test', csrf: 'wrong', iat: Date.now() });
     const res = await runOAuthCallback(env, { code: 'abc', redirectUri: 'https://x/cb', state });
-    expect(res.ok).toBe(false);
+    expect(res).toEqual({ ok: false, reason: 'csrf mismatch (expired or replayed consent link)' });
+    await expectNotConnected(env);
+  });
+
+  it.each([
+    ['no state', undefined],
+    ['an empty state', ''],
+  ])('oauth callback refuses %s and stores nothing', async (_label, state) => {
+    const env = makeEnv();
+    await setSetting(env.DB, 'oauth_csrf', 'csrf-1');
+    const res = await runOAuthCallback(env, { code: 'abc', redirectUri: 'https://x/cb', state: state as string });
+    expect(res).toEqual({ ok: false, reason: 'missing state' });
+    await expectNotConnected(env);
+    expect(await getSetting(env.DB, 'oauth_csrf')).toBe('csrf-1');
+  });
+
+  it('oauth callback refuses a state that was already used', async () => {
+    const env = makeEnv();
+    await setSetting(env.DB, 'oauth_csrf', 'csrf-1');
+    const state = encodeState({ installId: 'inst_test', csrf: 'csrf-1', iat: Date.now() });
+    const first = await runOAuthCallback(env, { code: 'abc', redirectUri: 'https://x/cb', state });
+    expect(first.ok).toBe(true);
+    const again = await runOAuthCallback(env, { code: 'def', redirectUri: 'https://x/cb', state });
+    expect(again).toEqual({ ok: false, reason: 'csrf mismatch (expired or replayed consent link)' });
+    expect(await tokens(env).get('access_token')).toBe('acme-access-abc');
   });
 
   it('inbound import persists token, records tenant, starts backfill (staging)', async () => {

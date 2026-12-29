@@ -20,7 +20,8 @@ import type { HarvestEnv } from '../lib/env';
 interface CallbackArgs {
   code: string;
   redirectUri: string;
-  state?: string;
+  /** Raw encoded state from /oauth/start. Required: the bouncer always sends it. */
+  state: string;
 }
 
 type CallbackResult =
@@ -29,16 +30,17 @@ type CallbackResult =
 
 export async function runOAuthCallback(env: HarvestEnv, args: CallbackArgs): Promise<CallbackResult> {
   try {
-    // A stale or replayed consent link must fail loudly; the bouncer
+    // A missing, stale or replayed state must fail loudly; the bouncer
     // surfaces `error` to the user instead of a false success page.
-    if (args.state) {
-      const { csrf } = decodeState(args.state) as { csrf?: string };
-      const expected = await getSetting(env.DB, 'oauth_csrf');
-      if (!expected || !csrf || csrf !== expected) {
-        return { ok: false, reason: 'csrf mismatch', error: 'expired_or_unknown_csrf' };
-      }
-      await deleteSetting(env.DB, 'oauth_csrf');
+    if (typeof args.state !== 'string' || args.state === '') {
+      return { ok: false, reason: 'missing state', error: 'expired_or_unknown_csrf' };
     }
+    const { csrf } = decodeState(args.state) as { csrf?: string };
+    const expected = await getSetting(env.DB, 'oauth_csrf');
+    if (!expected || !csrf || csrf !== expected) {
+      return { ok: false, reason: 'csrf mismatch', error: 'expired_or_unknown_csrf' };
+    }
+    await deleteSetting(env.DB, 'oauth_csrf');
 
     await completeOAuthCallback({
       env,

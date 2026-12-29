@@ -26,21 +26,23 @@ import type { ShowcaseEnv, HandlerResult } from '../lib/env';
 interface CallbackArgs {
   code: string;
   redirectUri: string;
-  state?: string;
+  /** Raw encoded state from /oauth/start. Required: the bouncer always sends it. */
+  state: string;
 }
 
 // ── showcase_oauth_callback (bouncer flow) ───────────────────────────────────
 export async function runOAuthCallback(env: ShowcaseEnv, args: CallbackArgs): Promise<HandlerResult> {
   try {
-    // Verify the csrf carried in the signed state blob against per-install D1.
-    if (args.state) {
-      const { csrf } = decodeState(args.state) as { csrf?: string };
-      const expected = await getSetting(env.DB, 'oauth_csrf');
-      if (!expected || !csrf || csrf !== expected) {
-        return { ok: false, reason: 'csrf mismatch (expired or replayed consent link)' };
-      }
-      await deleteSetting(env.DB, 'oauth_csrf');
+    // The state is required: verify the csrf it carries against per-install D1.
+    if (typeof args.state !== 'string' || args.state === '') {
+      return { ok: false, reason: 'missing state' };
     }
+    const { csrf } = decodeState(args.state) as { csrf?: string };
+    const expected = await getSetting(env.DB, 'oauth_csrf');
+    if (!expected || !csrf || csrf !== expected) {
+      return { ok: false, reason: 'csrf mismatch (expired or replayed consent link)' };
+    }
+    await deleteSetting(env.DB, 'oauth_csrf');
     // On the platform this exchanges the code at auth.acme.example. Stubbed so
     // local dev completes the whole loop; a real exchange is completeOAuthCallback
     // from @sprigr/apps-oauth-utils (see harvest's src/lib/oauth.ts).

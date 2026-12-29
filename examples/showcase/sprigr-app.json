@@ -356,7 +356,8 @@
         },
         "required": [
           "code",
-          "redirectUri"
+          "redirectUri",
+          "state"
         ]
       }
     },
