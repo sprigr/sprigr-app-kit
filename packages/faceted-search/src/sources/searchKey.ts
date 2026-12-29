@@ -7,7 +7,8 @@
  *
  *   POST {host}/1/indexes/{indexName}/query
  *   header: X-Sprigr-API-Key: <apiKey>
- *   body:   { query, filters, facets, page, hits_per_page }
+ *   body:   { query, filters, facets, page, hits_per_page,
+ *             sort_by?, rule_contexts? }
  *           (the engine also accepts the camelCase `hitsPerPage` alias)
  *   resp:   { query, hits, nb_hits, page, nb_pages, hits_per_page,
  *             facets?: { attr: { value: count } }, ... }
@@ -77,6 +78,8 @@ export function normalizeSearchKeyResponse(
 export function searchKeySearch(indexName: string, apiKey: string, host?: string) {
   return async (params: SearchParams): Promise<SearchResult> => {
     const base = (host ?? defaultSearchHost()).replace(/\/+$/, '');
+    // The engine refuses the whole query for one empty context.
+    const ruleContexts = params.ruleContexts?.filter((c) => c !== '');
     const res = await fetch(`${base}/1/indexes/${encodeURIComponent(indexName)}/query`, {
       method: 'POST',
       headers: {
@@ -90,9 +93,11 @@ export function searchKeySearch(indexName: string, apiKey: string, host?: string
         page: params.page,
         hits_per_page: params.hitsPerPage,
         // The engine's SearchRequest uses `sort_by` (comma-separated
-        // asc()/desc() terms). Forward the selected sort verbatim; it is a
-        // no-op when the value isn't a valid sort expression.
-        ...(params.sort ? { sort_by: params.sort } : {}),
+        // asc()/desc() terms). Any non-empty value, valid or not, skips query
+        // rules and the index's customRanking, so the default ranking sends
+        // none.
+        ...(params.sort && params.sort !== 'relevance' ? { sort_by: params.sort } : {}),
+        ...(ruleContexts?.length ? { rule_contexts: ruleContexts } : {}),
       }),
     });
     if (!res.ok) {

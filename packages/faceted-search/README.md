@@ -145,7 +145,9 @@ gateway path, resolved per search call: a `staging` page hostname (e.g.
 anything else (including SSR) to `https://search.sprigr.com`. An explicit
 `host` always wins. Without this, a site on a staging tenant would query PROD
 search with a staging key and get 403 Invalid API key. The request
-body is `{ query, filters, facets, page, hits_per_page }`. The raw search API
+body is `{ query, filters, facets, page, hits_per_page }`, plus `sort_by` for a
+real sort and `rule_contexts` when the config has `ruleContexts` (see
+[Query rules](#query-rules-rulecontexts-and-sorting)). The raw search API
 returns facet counts under `facets`; this adapter normalizes that to
 `facet_counts` so both sources feed the UI identically. Use a **search-only**
 key - it is visible in the page source.
@@ -185,6 +187,42 @@ base set (e.g. the `baseFilter` above plus user-selected `status:qualified`)
 narrows results as expected, since the AND of the two is satisfiable; a
 selection outside the base set yields zero results. No merging or
 de-duplication is attempted: plain AND is correct and predictable.
+
+## Query rules (`ruleContexts`) and sorting
+
+The `searchKey` source can tell the engine which page the shopper is on, so the
+index's query rules for that page fire:
+
+```ts
+const config: FacetBrowseConfig = {
+  source: { kind: 'searchKey', indexName: 'my_index', apiKey: 'sk_search_only' },
+  ruleContexts: ['category:Wetsuits'],
+  sorts: [
+    { value: 'relevance', label: 'Best match' },
+    { value: 'asc(price)', label: 'Price: low to high' },
+  ],
+  // Mark the hits a rule pinned.
+  card: { title: 'title', badges: [{ attr: '_promoted', map: { true: { label: 'Featured' } } }] },
+  facets: [{ attr: 'brand', label: 'Brand' }],
+};
+```
+
+- `ruleContexts` takes at most 10 entries, each 1 to 200 UTF-8 bytes, matched
+  byte for byte. Outside those limits the engine answers 400 and the page shows
+  "Search failed". Empty strings are dropped before sending.
+- A change in the content of `ruleContexts` searches again from the first page.
+- The `gateway` and `custom` sources ignore `ruleContexts`.
+- Rules apply only while the selected sort is `relevance` or `''`. The
+  `searchKey` source sends no `sort_by` for either, so the index's
+  `customRanking` still applies. Any other value is sent as `sort_by`, and the
+  engine then skips both rules and `customRanking`.
+- The first entry of `sorts` is the starting sort, so put
+  `{ value: 'relevance', ... }` first. If the first entry is a real sort, it is
+  sent on the first load and no rule applies until the shopper picks
+  `relevance`.
+- Real sorts are written `asc(field)` or `desc(field)`.
+- The engine sets `_promoted: true` on pinned hits only, so the badge above
+  shows on those hits and no others.
 
 ## Filter grammar
 
