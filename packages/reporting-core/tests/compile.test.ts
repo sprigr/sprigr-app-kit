@@ -85,13 +85,38 @@ describe('compileView, period mode', () => {
     const { sql } = compiled(view);
     expect(sql).toContain('CASE WHEN "sale_date" < DATE \'2026-10-01\' THEN 1 WHEN "sale_date" < DATE \'2026-11-01\' THEN 2 WHEN "sale_date" < DATE \'2026-12-01\' THEN 3 END AS "__b"');
     expect(sql).toContain('WHERE "sale_date" >= DATE \'2026-09-01\' AND "sale_date" < DATE \'2026-12-01\'');
-    expect(sql).toContain('CAST(SUM(f."amount") FILTER (WHERE f."__b" = 2) AS DOUBLE) AS "b2__sales"');
+    expect(sql).toContain('CAST(SUM(f."__v0") FILTER (WHERE f."__b" = 2) AS DOUBLE) AS "b2__sales"');
+  });
+
+  it('adds the rows up by code and period once, whatever the number of period columns', () => {
+    const { sql } = compiled({ mode: 'period', measures: ['profit', 'sales', 'lines'], period: { preset: 'rolling_12' }, options: { total_row: true } });
+    expect(sql).toContain('FROM (SELECT f."branch_code" AS "__code", f."__b", SUM(f."amount") AS "__v0", SUM(f."cost") AS "__v1", COUNT(*) AS "__v2"');
+    expect(sql).toContain('GROUP BY f."branch_code", f."__b") AS f\nGROUP BY GROUPING SETS ((f."__code"), ())');
+    expect(sql.split('f."amount"')).toHaveLength(2);
+  });
+
+  it.each([
+    ['a distinct count', { measures: ['sales', 'docs'] }],
+    ['an average', { measures: ['sales', 'mean'] }],
+    ['a level', { measures: ['sales', 'soh'] }],
+    ['a member with no activity', { group_by: 'product', options: { activity: 'all' } }],
+    ['nested rows', { group_by: 'product', levels: ['branch'] }],
+  ])('reads the rows directly for %s, which cannot be added up twice', (_, change) => {
+    const model = fixtureModel();
+    const more = [
+      { key: 'docs', label: 'Docs', agg: 'count_distinct', column: 'doc_no', stream: 'sales', format: 'integer', snapshot: false },
+      { key: 'mean', label: 'Mean', agg: 'avg', column: 'amount', stream: 'sales', format: 'currency', snapshot: false },
+    ] as const;
+    const out = compileView({ ...model, measures: [...model.measures, ...more] }, { ...base, mode: 'period', period: { preset: 'rolling_3' }, ...change } as ViewState, { today: TODAY });
+    if (!out.ok) throw new Error(`refused: ${out.reason}: ${out.detail}`);
+    expect(out.sql).toContain('SUM(f."amount") FILTER (WHERE f."__b" = 2');
+    expect(out.sql).not.toContain('"__v0"');
   });
 
   it('computes a formula measure per period from that period\'s sums, with the division guarded', () => {
     const { sql } = compiled(view);
-    expect(sql).toContain('/ NULLIF((SUM(f."amount") FILTER (WHERE f."__b" = 1)), 0)) AS DOUBLE) AS "b1__gp"');
-    expect(sql).toContain('/ NULLIF((SUM(f."amount")), 0)) AS DOUBLE) AS "m__gp"');
+    expect(sql).toContain('/ NULLIF((SUM(f."__v0") FILTER (WHERE f."__b" = 1)), 0)) AS DOUBLE) AS "b1__gp"');
+    expect(sql).toContain('/ NULLIF((SUM(f."__v0")), 0)) AS DOUBLE) AS "m__gp"');
   });
 
   it('drills through a parent dimension without joining tables it does not need', () => {
@@ -108,7 +133,9 @@ describe('compileView, period mode', () => {
   });
 
   it('blanks properties on the total row', () => {
-    expect(compiled(view).sql).toContain('CASE WHEN GROUPING(f."product_code") = 0 THEN any_value("d_product"."brand") END AS "prop__brand"');
+    const { sql } = compiled(view);
+    expect(sql).toContain('any_value("d_product"."brand") AS "__k1"');
+    expect(sql).toContain('CASE WHEN GROUPING(f."__code") = 0 THEN any_value(f."__k1") END AS "prop__brand"');
   });
 
   it('lists columns in display order, oldest period first unless reversed', () => {
@@ -1427,8 +1454,9 @@ describe('compileRollupView', () => {
 
   it('adds up a count the rollup holds, and keeps it 0 where no row falls', () => {
     const { sql } = rolled({ mode: 'period', measures: ['lines'], period: { preset: 'rolling_3' } });
-    expect(sql).toContain('CAST(COALESCE(SUM(f."line_count") FILTER (WHERE f."__b" = 2), 0) AS DOUBLE) AS "b2__lines"');
-    expect(sql).toContain('CAST(COALESCE(SUM(f."line_count"), 0) AS DOUBLE) AS "m__lines"');
+    expect(sql).toContain('SUM(f."line_count") AS "__v0"');
+    expect(sql).toContain('CAST(COALESCE(SUM(f."__v0") FILTER (WHERE f."__b" = 2), 0) AS DOUBLE) AS "b2__lines"');
+    expect(sql).toContain('CAST(COALESCE(SUM(f."__v0"), 0) AS DOUBLE) AS "m__lines"');
     expect(sql).toContain('CASE WHEN "month" < DATE \'2026-10-01\' THEN 1 WHEN "month" < DATE \'2026-11-01\' THEN 2 WHEN "month" < DATE \'2026-12-01\' THEN 3 END AS "__b"');
   });
 
@@ -1839,8 +1867,9 @@ describe('compileView, period variance mode', () => {
         + `CASE WHEN ${prev} THEN CASE WHEN "sale_date" < DATE '2025-10-01' THEN 1 WHEN "sale_date" < DATE '2025-11-01' THEN 2 WHEN "sale_date" < DATE '2025-12-01' THEN 3 END END AS "__pb", `
         + `(${cur}) AS "__cur", (${prev}) AS "__prev" FROM "sales_lines" WHERE (${cur}) OR (${prev})) AS f`,
     );
-    expect(out.sql).toContain('CAST(SUM(f."amount") FILTER (WHERE f."__b" = 2) AS DOUBLE) AS "b2__sales", CAST(SUM(f."amount") FILTER (WHERE f."__pb" = 2) AS DOUBLE) AS "pb2__sales"');
-    expect(out.sql).toContain('CAST(SUM(f."amount") FILTER (WHERE f."__cur") AS DOUBLE) AS "m__sales", CAST(SUM(f."amount") FILTER (WHERE f."__prev") AS DOUBLE) AS "prev__sales"');
+    expect(out.sql).toContain('GROUP BY f."branch_code", f."__b", f."__pb", f."__cur", f."__prev") AS f');
+    expect(out.sql).toContain('CAST(SUM(f."__v0") FILTER (WHERE f."__b" = 2) AS DOUBLE) AS "b2__sales", CAST(SUM(f."__v0") FILTER (WHERE f."__pb" = 2) AS DOUBLE) AS "pb2__sales"');
+    expect(out.sql).toContain('CAST(SUM(f."__v0") FILTER (WHERE f."__cur") AS DOUBLE) AS "m__sales", CAST(SUM(f."__v0") FILTER (WHERE f."__prev") AS DOUBLE) AS "prev__sales"');
     expect(out.sql).toContain('COALESCE("b3__sales", 0) - COALESCE("pb3__sales", 0) AS "bv3__sales", (COALESCE("b3__sales", 0) - "pb3__sales") / NULLIF(abs("pb3__sales"), 0) AS "bvp3__sales"');
     expect(out.sql).toContain('ORDER BY round(COALESCE("m__sales", 0), 6) DESC, "code" ASC');
     expect(out.columns[1]).toMatchObject({ label: 'Sales Sep 2026', part: 'current', bucket: 1, period: { from: '2026-09-01', to: '2026-10-01' } });
@@ -2296,9 +2325,10 @@ describe('compileView, a measure of two columns', () => {
     expect(sql).toContain('CAST(SUM(f."amount") AS DOUBLE) AS "m__sales"');
   });
 
-  it('keeps the period filter and the snapshot filter outside the product', () => {
-    expect(priced({ mode: 'period', measures: ['value'], period: { preset: 'rolling_3' } }))
-      .toContain('CAST(SUM((f."qty" * f."unit_cost")) FILTER (WHERE f."__b" = 2) AS DOUBLE) AS "b2__value"');
+  it('multiplies row by row before a period filter, and keeps the snapshot filter outside the product', () => {
+    const byPeriod = priced({ mode: 'period', measures: ['value'], period: { preset: 'rolling_3' } });
+    expect(byPeriod).toContain('SUM((f."qty" * f."unit_cost")) AS "__v0"');
+    expect(byPeriod).toContain('CAST(SUM(f."__v0") FILTER (WHERE f."__b" = 2) AS DOUBLE) AS "b2__value"');
     expect(priced({ measures: ['stock_value'] })).toContain('CAST(SUM((f."qty" * f."unit_cost")) FILTER (WHERE f."__lastw") AS DOUBLE) AS "m__stock_value"');
   });
 
