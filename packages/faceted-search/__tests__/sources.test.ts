@@ -117,8 +117,16 @@ describe('searchKeySearch', () => {
   });
 
   it('sends no rule_contexts key when there is no usable context', async () => {
-    for (const ruleContexts of [undefined, [], ['']]) {
-      expect(await sentBody({ ruleContexts })).not.toHaveProperty('rule_contexts');
+    for (const ruleContexts of [undefined, null, '', [], ['']]) {
+      const sent = await sentBody({ ruleContexts: ruleContexts as string[] | undefined });
+      expect(sent).not.toHaveProperty('rule_contexts');
+    }
+  });
+
+  it('sends a value that is not a list as it is, for the engine to refuse', async () => {
+    for (const value of ['category:Wetsuits', 5, 0, true, false, { a: 1 }, { length: 0 }]) {
+      const sent = await sentBody({ ruleContexts: value as unknown as string[] });
+      expect(sent.rule_contexts).toEqual(value);
     }
   });
 

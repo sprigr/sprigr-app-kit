@@ -164,6 +164,31 @@ describe('embed mount() rule contexts', () => {
     host.remove();
   });
 
+  // mount() is untyped, so a hand-written page can pass a value that is not a list.
+  it.each<unknown>(['category:Wetsuits', 0, false, { a: 1 }])(
+    'sends %j to the engine as it is',
+    { timeout: 30000 },
+    async (value) => {
+      const fetchFn = vi.fn(async (_url: string, _init?: RequestInit) => ({
+        ok: true,
+        status: 200,
+        json: async () => RESPONSE,
+        text: async () => '',
+      }));
+      vi.stubGlobal('fetch', fetchFn);
+      const host = document.createElement('div');
+      document.body.appendChild(host);
+
+      mount(host, { ...CONFIG, ruleContexts: value as string[] });
+      await waitForText(host, '6ft Fish');
+      const body = JSON.parse(fetchFn.mock.calls[0]![1]!.body as string) as Record<string, unknown>;
+      expect(body.rule_contexts).toEqual(value);
+
+      unmount(host);
+      host.remove();
+    },
+  );
+
   it('leaves a custom source alone', { timeout: 30000 }, async () => {
     const search = vi.fn(async (_params: SearchParams) => ({
       hits: PAGED.hits,

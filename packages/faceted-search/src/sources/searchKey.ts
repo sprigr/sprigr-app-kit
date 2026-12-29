@@ -71,6 +71,14 @@ export function normalizeSearchKeyResponse(
 }
 
 /**
+ * False when a `ruleContexts` value holds nothing to send. `mount()` is untyped,
+ * so a value that is not a list counts: it is sent, and the engine answers 400.
+ */
+export function hasRuleContexts(value: unknown): boolean {
+  return value != null && value !== '' && !(Array.isArray(value) && value.length === 0);
+}
+
+/**
  * Build a search function for a search-key source. When `host` is omitted the
  * default is resolved per search call via defaultSearchHost() (staging page
  * hostnames route to the staging search API); an explicit `host` always wins.
@@ -79,7 +87,8 @@ export function searchKeySearch(indexName: string, apiKey: string, host?: string
   return async (params: SearchParams): Promise<SearchResult> => {
     const base = (host ?? defaultSearchHost()).replace(/\/+$/, '');
     // The engine refuses the whole query for one empty context.
-    const ruleContexts = params.ruleContexts?.filter((c) => c !== '');
+    const sent: unknown = params.ruleContexts;
+    const ruleContexts = Array.isArray(sent) ? sent.filter((c) => c !== '') : sent;
     const res = await fetch(`${base}/1/indexes/${encodeURIComponent(indexName)}/query`, {
       method: 'POST',
       headers: {
@@ -97,7 +106,7 @@ export function searchKeySearch(indexName: string, apiKey: string, host?: string
         // rules and the index's customRanking, so the default ranking sends
         // none.
         ...(params.sort && params.sort !== 'relevance' ? { sort_by: params.sort } : {}),
-        ...(ruleContexts?.length ? { rule_contexts: ruleContexts } : {}),
+        ...(hasRuleContexts(ruleContexts) ? { rule_contexts: ruleContexts } : {}),
       }),
     });
     if (!res.ok) {

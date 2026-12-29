@@ -10,7 +10,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { FacetBrowseConfig, SearchResult } from '../types';
 import { buildFilterString, combineFilters, type RangeState } from '../utils/filters';
-import { resolveSource, sourceReady } from '../sources';
+import { hasRuleContexts, resolveSource, sourceReady } from '../sources';
 
 const DEBOUNCE_MS = 160;
 const DEFAULT_HITS = 24;
@@ -24,7 +24,7 @@ export function useFacetBrowse(config: FacetBrowseConfig) {
 
   // Keyed on content, so an inline array does not search again on every render.
   const contextsKey =
-    config.source.kind === 'searchKey' && config.ruleContexts?.length
+    config.source.kind === 'searchKey' && hasRuleContexts(config.ruleContexts)
       ? JSON.stringify(config.ruleContexts)
       : '';
   const ruleContexts = useMemo<string[] | undefined>(
@@ -90,7 +90,8 @@ export function useFacetBrowse(config: FacetBrowseConfig) {
         page,
         hitsPerPage,
         sort: sort || undefined,
-        ...(ruleContexts ? { ruleContexts } : {}),
+        // `0` and `false` are values too: the engine refuses them.
+        ...(ruleContexts !== undefined ? { ruleContexts } : {}),
       });
       if (id === reqId.current) setResult(res);
     } catch (e) {
