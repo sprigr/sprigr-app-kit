@@ -67,6 +67,7 @@ export {
   CONTENT_FILL_IMPORT_CHUNK,
   MAX_CONTENT_FILLS_PER_PASS,
   MAX_CONTENT_FILL_ATTEMPTS,
+  FAILED_BINARY_RETRY_WAIT_MS,
   contentFillToken,
   isContentFillToken,
   storeSupportsContentFills,

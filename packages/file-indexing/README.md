@@ -254,7 +254,13 @@ Per row the drain:
 
 A row is dropped (and logged) when the file vanished (`refetchEntry` returned null, or `downloadText` returned `{ missing: true }`), no longer qualifies for text, lost every principal, or its fetch failed `MAX_CONTENT_FILL_ATTEMPTS` (5) times. A walk that imports the file WITH its text drops the row; a deleted file, the reconcile and `purgeActor` drop it as well. A file that already has a platform extraction job or an app's own queue row is never overwritten by a fill.
 
-Binaries (0.2.15): **the main walk does not queue a binary it could not read**, whatever the reason. The file is imported without text and without a row, so an app can try its own reader at once (Dropbox's OCR). A binary that was queued because the pass ran out of time or extractions is retried by the drain like any other file.
+Binaries on the main walk (0.2.16). **Without `readsFailedBinary` on the adapter, a binary that could not be read for a reason that may pass is queued**: a network error, a 408 or 5xx from the platform, a storage fault, a failed download, a 429. A file that is gone (404, 410) and one the platform refused (any other 4xx) are not queued, and are read again when they change.
+
+- **`readsFailedBinary(object)`** returns true for a binary the app reads by itself when the walk got no text from it, such as a PDF that Dropbox's OCR reads. That file is imported without text and never queued for the failure, because a waiting row would keep the app's own reader away from it. Return true only for those files: nothing here reads them again until they change.
+- **What a long failure costs.** One row a file, however long it lasts. The pass that failed on a file does not try it again, and after each failed try from the queue the file waits `FAILED_BINARY_RETRY_WAIT_MS` (10 minutes), doubled each time. So a file is tried at most six times over at least two and a half hours, then let go with a log line. Each try downloads it at most twice. A waiting file costs no source call, and the listing and the cursor go on as usual. While anything waits, a busy pass gives the drain its usual slice.
+- A 429 from the source stops the walk's fetches for that throttle key, and the file waits without spending a try.
+
+A binary that was queued because the pass ran out of time or extractions is retried by the drain in the same way.
 
 An extra scope's files are not read again until they change, so nothing else would come back for them:
 
@@ -345,7 +351,7 @@ It purges nothing, and says why in `purgeSkipped`, when the rows cannot be told 
 - **Reconcile skipped with "walk state moved"**: another invocation finished or restarted the walk; its reconcile covers it.
 - **`content_fill_record_failed: ...`**: the files this pass could not fetch text for could not be queued (a store write failed). The pass keeps its cursor and imports nothing, so the next pass re-walks them rather than importing them without text and forgetting them.
 - **`outcome.contentPending > 0`**: files imported without their text that later passes are filling; see "Content fills" above. Not an error.
-- **`extract failed for <id> (<format>) [stage=... branch=... attempt=... redownload=...]`**: a binary extraction failed and the file keeps empty content. The bracket says where: `stage` (download, put or extract), how the bytes were staged (`branch=stream` when the download declared a length, else `buffered`), the put attempt, and the re-download retry (0.2.6, sprigr-team#13096): a streamed put that fails with a transient R2 fault (10001, 10043, 503) downloads the file once more and retries with the fresh stream, because the bridge cannot replay a spent stream. `redownload` is `not-run`, `ok`, `put-failed`, `download-failed` (with `redownload_status` for a non-ok answer) or `skipped-deadline`. A buffered put is left to the bridge's own retry.
+- **`extract failed for <id> (<format>) [stage=... branch=... attempt=... redownload=...]`**: a binary extraction failed and the file keeps empty content. The bracket says where: `stage` (download, put or extract), how the bytes were staged (`branch=stream` when the download declared a length, else `buffered`), the put attempt, and the re-download retry (0.2.6, sprigr-team#13096): a streamed put that fails with a 408, any 5xx (0.2.16) or R2's 10001 or 10043 downloads the file once more and retries with the fresh stream, because the bridge cannot replay a spent stream. `redownload` is `not-run`, `ok`, `put-failed`, `download-failed` (with `redownload_status` for a non-ok answer) or `skipped-deadline`. A buffered put is left to the bridge's own retry.
 
 ## Upgrading from 0.1.0
 
@@ -416,6 +422,15 @@ It purges nothing, and says why in `purgeSkipped`, when the rows cannot be told 
 6. **A binary whose extraction failed, or whose extraction job did, is queued and retried** up to `MAX_CONTENT_FILL_ATTEMPTS` times (see "Content fills"). The `format` of these files' pending rows starts with `relisted:`; a custom store must keep it as written.
 7. **A binary the content-fill drain fails to read is retried** instead of being dropped as empty. On the main walk itself nothing changes. `extractBinaryFileContent` says why in `failure`, and `fetchObjectContent` can answer `unreadable`.
 
+## Upgrading to 0.2.16
+
+0.2.16 needs no migration.
+
+1. **An app that reads failed binaries by itself must add `readsFailedBinary` with this bump** (dropbox, for PDFs). Without it those files are queued, and the app's own reader does not get them.
+2. **Every other app: bump the pin.** A binary the main walk could not read for a reason that may pass is now queued and read again (see "Content fills"), so `contentPending` can be above zero after a failure that used to show nothing.
+3. **Files that lost their text before the upgrade are not found again by it.** They are read when they change, or on a full walk.
+4. **A streamed staging put is retried on a 408 and any 5xx.** The platform's status was looked for in a form its error message never has, so before only R2's own codes matched.
+
 ## API
 
 Failing batches: `writePastFailures`, `WritePastFailuresDeps`, `WritePastFailuresResult`, `isServerFailure`, `MAX_SET_ASIDE_PER_BATCH`, `MIN_SPLIT_MS`, `MAX_IMPORTS_OWED`, `OWED_IMPORTS_PER_PASS`, `OWED_IMPORT_BUDGET_MS`.
@@ -424,7 +439,7 @@ Grammar: `PUBLIC_PRINCIPAL`, `ACL_PRINCIPALS_ATTR`, `userPrincipal`, `groupPrinc
 
 Content: `MAX_CONTENT_BYTES`, `MAX_CONTENT_CHARS`, `MAX_EXTRACT_INLINE_BYTES`, `MAX_EXTRACTIONS_PER_RUN`, `EXTRACT_STAGING_PREFIX`, `CONTENT_TRUNCATION_MARKER`, `extractFormatForMime`, `isTextLikeMimeType`, `capText`, `buildExtractJobToken`, `extractBinaryFileContent`, `enrichObjectsWithContent`, `contentKindFor`, `fetchObjectContent`.
 
-Content fills: `CONTENT_FILL_TOKEN_PREFIX`, `CONTENT_FILL_BUDGET_MS`, `IDLE_CONTENT_FILL_BUDGET_MS`, `CONTENT_FILL_CONCURRENCY`, `CONTENT_FILL_IMPORT_CHUNK`, `MAX_CONTENT_FILLS_PER_PASS`, `MAX_CONTENT_FILL_ATTEMPTS`, `contentFillToken`, `isContentFillToken`, `storeSupportsContentFills`, `recordContentFills`, `drainContentFills`, `countPendingContentFills`, `describeContentPending`, `syncPendingRecordPrincipals`.
+Content fills: `CONTENT_FILL_TOKEN_PREFIX`, `CONTENT_FILL_BUDGET_MS`, `IDLE_CONTENT_FILL_BUDGET_MS`, `CONTENT_FILL_CONCURRENCY`, `CONTENT_FILL_IMPORT_CHUNK`, `MAX_CONTENT_FILLS_PER_PASS`, `MAX_CONTENT_FILL_ATTEMPTS`, `FAILED_BINARY_RETRY_WAIT_MS`, `contentFillToken`, `isContentFillToken`, `storeSupportsContentFills`, `recordContentFills`, `drainContentFills`, `countPendingContentFills`, `describeContentPending`, `syncPendingRecordPrincipals`.
 
 Pending purges: `PURGE_PENDING_TOKEN`, `MAX_PURGES_PER_DRAIN`, `isPurgePendingToken`, `storeSupportsPurgeQueue`, `drainPendingPurges`, `DrainPendingPurgesResult`, `QueuedPurge`.
 

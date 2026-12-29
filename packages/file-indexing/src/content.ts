@@ -180,24 +180,28 @@ function downloadFailure(status: number): ExtractFailure {
   return status === 404 || status === 410 ? 'missing' : 'failed';
 }
 
+/** The status of a failed platform file call. Its error carries it only in the message. */
+function platformStatus(err: unknown): number | undefined {
+  const said = /files\.(?:extract|putStream) failed: (\d{3})\b/.exec(err instanceof Error ? err.message : '')?.[1];
+  const status = said ? Number(said) : (err as { status?: unknown } | null)?.status;
+  return typeof status === 'number' ? status : undefined;
+}
+
 /** A 4xx is an answer about this file; anything else may pass. */
 function thrownFailure(err: unknown, throttled: boolean): ExtractFailure {
   if (throttled) return 'throttled';
-  // The platform's extract call throws with its status only in the message.
-  const said = /files\.extract failed: (\d{3})\b/.exec(err instanceof Error ? err.message : '')?.[1];
-  const status = said ? Number(said) : (err as { status?: unknown } | null)?.status;
-  const passing = typeof status !== 'number' || status >= 500 || status === 408 || status === 429;
+  const status = platformStatus(err);
+  const passing = status === undefined || status >= 500 || status === 408 || status === 429;
   return passing ? 'failed' : 'unreadable';
 }
 
 /**
- * A staging put failure that is a transient R2 fault: a 503, or an internal
- * error carrying R2 code 10001 or 10043. The same signature the bridge's own
- * put-stream retry matches (sprigr-team#12697), read from the message too
- * because the wrapper's error need not carry a status.
+ * A staging put failure that may pass: a 408, any 5xx (0.2.16), or an internal
+ * error carrying R2 code 10001 or 10043.
  */
 function isTransientStagingPutError(err: unknown): boolean {
-  if ((err as { status?: unknown } | null)?.status === 503) return true;
+  const status = platformStatus(err);
+  if (status !== undefined && (status >= 500 || status === 408)) return true;
   const msg = err instanceof Error ? err.message : String(err);
   return msg.includes('(10001)') || msg.includes('(10043)') || msg.includes('(503)');
 }
@@ -229,7 +233,7 @@ function describeTrace(t: ExtractTrace): string {
  * job token so the caller can record a pending row for the drain.
  *
  * A streamed staging put is spent by its first attempt, so the bridge cannot
- * retry it (sprigr-team#12697). On a transient R2 fault (10001, 10043, 503)
+ * retry it (sprigr-team#12697). On a fault that may pass (a 408, a 5xx, R2's 10001 or 10043)
  * the file is downloaded ONCE more and the put retried with the fresh body;
  * a buffered put is left to the bridge's own retry (sprigr-team#13096).
  */
@@ -359,6 +363,9 @@ export async function extractBinaryFileContent<TEntry>(
 export interface ExtractionBudget {
   extracted: number;
   deferred: number;
+  /** Main-walk binaries that failed this pass: its drain leaves them for a
+   *  later one (0.2.16). */
+  failed?: Set<string>;
 }
 
 export interface EnrichSummary {
@@ -507,8 +514,8 @@ export async function enrichObjectsWithContent<TEntry>(
     binaryStartReserveMs?: number;
     /** 0.2.15: the extra scope that lists these files. Its files are not read
      *  again until they change, so every binary that gave no text is queued,
-     *  whatever the reason. The main walk leaves such a binary without text and
-     *  without a row: Dropbox sends a PDF in that state to its own OCR. */
+     *  whatever the reason. The main walk queues only one whose failure may
+     *  pass, and none that `adapter.readsFailedBinary` claims (0.2.16). */
     relistedScope?: string;
   } = {},
 ): Promise<EnrichSummary> {
@@ -573,7 +580,11 @@ export async function enrichObjectsWithContent<TEntry>(
     }
     obj.content = '';
     const scopeId = opts.relistedScope;
-    if (kind.kind === 'binary' && scopeId === undefined && got.status !== 'job') continue;
+    if (kind.kind === 'binary' && scopeId === undefined && got.status !== 'job') {
+      const mayPass = got.status === 'failed' || got.status === 'throttled';
+      if (!mayPass || adapter.readsFailedBinary?.(obj)) continue;
+      if (got.status === 'failed') (budget.failed ??= new Set()).add(obj.objectID);
+    }
     if (got.status === 'throttled') {
       throttled.add(throttleKey);
       console.warn(`${label} ${throttleKey} is rate-limited (429); skipping content fetches for its remaining items this run`);

@@ -315,6 +315,12 @@ export interface FileSourceAdapter<TEntry = unknown, TEnv extends FileIndexingEn
   /** Raw bytes of a binary (pdf/docx/xlsx/pptx) for the extract bridge. A
    *  non-ok Response leaves the content empty. */
   downloadBinary?(object: IndexedFileObject, ctx: FileIndexingContext<TEnv>): Promise<Response>;
+  /** 0.2.16: true for a binary the app reads by itself when the main walk got
+   *  no text from it (dropbox: a PDF, with Dropbox's OCR). It is then never
+   *  queued for that failure, because a waiting row would keep the app's own
+   *  reader away from it. Default: none, so a failure that may pass is queued
+   *  and the file read again. Extra scopes do not ask. */
+  readsFailedBinary?(object: IndexedFileObject): boolean;
   /** True for a provider-native format that exports to text (Google Docs). */
   isNativeExportable?(mimeType: string): boolean;
   /** Text export of a provider-native document. */

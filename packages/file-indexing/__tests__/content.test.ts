@@ -205,6 +205,22 @@ describe('staging put retry on a transient R2 fault (sprigr-team#13096)', () => 
     expect(t.r.fp.staged.size).toBe(0);
   });
 
+  // The wrapper's error carries no status field, only this message.
+  const putFailed = (status: number) => `env.SPRIGR.files.putStream failed: ${status} unavailable (callRef 0a1b2c)`;
+
+  it.each([408, 500, 502, 503, 504])('re-downloads once on a put the platform answered %i', async (status) => {
+    const t = await setup({ failures: [putFailed(status)] });
+    expect(await t.run()).toEqual({ text: 'pdf text' });
+    expect(t.downloads()).toBe(2);
+    expect(t.puts).toHaveLength(2);
+  });
+
+  it.each([400, 403, 413, 429])('does not re-download on a put the platform answered %i', async (status) => {
+    const t = await setup({ failures: [putFailed(status)] });
+    expect((await t.run()).text).toBe('');
+    expect(t.downloads()).toBe(1);
+  });
+
   it('does not re-download on a non-transient put error', async () => {
     const t = await setup({ failures: ['put: payload_too_large (413)'] });
     expect(await t.run()).toEqual({ text: '', failure: 'failed' });
