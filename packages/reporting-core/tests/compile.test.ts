@@ -113,6 +113,32 @@ describe('compileView, period mode', () => {
     expect(out.sql).not.toContain('"__v0"');
   });
 
+  it('reads the rows directly when only that statement is within the length limit', () => {
+    const view30 = {
+      mode: 'period_variance', compare: { years_back: 6 }, measures: ['sales', 'lines'],
+      period: { custom: { from: '2024-06-01', to: '2026-11-30' }, grain: 'month' }, options: { total_row: true },
+    };
+    const twoStep = unwritten(view30, { maxSqlChars: 100_000 });
+    expect(twoStep.sql).toContain('"__v0"');
+    expect(twoStep.sql.length).toBeGreaterThan(24_000);
+    const out = unwritten(view30);
+    expect(out.sql).not.toContain('"__v0"');
+    expect(out.sql.length).toBeLessThanOrEqual(24_000);
+    expect(out.columns).toEqual(twoStep.columns);
+    expect(refusal(view30, { maxSqlChars: out.sql.length })).toBe('did not refuse');
+    expect(refusal(view30, { maxSqlChars: out.sql.length - 1 })).toBe('sql_too_long');
+  });
+
+  it('keeps one column per period, read from the rows directly, before it goes long', () => {
+    const months = { mode: 'period', measures: ['lines'], period: { preset: 'rolling_12' }, options: { total_row: true } };
+    const twoStep = unwritten(months);
+    expect(twoStep.sql).toContain('"__v0"');
+    const out = unwritten(months, { maxSqlChars: twoStep.sql.length - 1 });
+    expect(out.shape).toBeUndefined();
+    expect(out.sql).not.toContain('"__v0"');
+    expect(out.columns).toEqual(twoStep.columns);
+  });
+
   it('computes a formula measure per period from that period\'s sums, with the division guarded', () => {
     const { sql } = compiled(view);
     expect(sql).toContain('/ NULLIF((SUM(f."__v0") FILTER (WHERE f."__b" = 1)), 0)) AS DOUBLE) AS "b1__gp"');

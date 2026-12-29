@@ -1631,8 +1631,8 @@ function averageColumns(measure: ModelMeasure, count: number, compared: boolean)
   ];
 }
 
-/** Total, period and variance modes: one row per member of the group-by dimension. */
-function compileGrouped(model: ReportingModel, view: ViewState, ctx: CompileContext): Compiled {
+/** Total, period and variance modes: one row per member of the group-by dimension. `addFirst` false reads the fact rows directly. */
+function compileGrouped(model: ReportingModel, view: ViewState, ctx: CompileContext, addFirst = true): Compiled {
   const options: ViewOptions = view.options ?? {};
   const activity = options.activity ?? 'with';
   if (activity !== 'with' && activity !== 'without' && activity !== 'all') fail('option_unsupported', `"${String(activity)}" is not an activity option`);
@@ -1669,7 +1669,7 @@ function compileGrouped(model: ReportingModel, view: ViewState, ctx: CompileCont
   const periodVariance = view.mode === 'period_variance';
   const buckets = view.mode === 'period' || periodVariance ? period.buckets : [];
   // Period columns: the rows are added up by code and period first, so each period's filter tests those sums, not every row.
-  const pre = buckets.length > 0 && !members && !nest && focused === null ? addedUpFirst(stream, measureByKey, [...shown, ...unseen]) : null;
+  const pre = addFirst && buckets.length > 0 && !members && !nest && focused === null ? addedUpFirst(stream, measureByKey, [...shown, ...unseen]) : null;
   // With the member list joined in, a row's code comes from whichever side has it.
   const codeExpr = members ? `COALESCE(${members.code}, ${FACT}."__code")` : pre ? `${FACT}."__code"` : scope.codeExpr;
   const averageColumn = options.average_column === true && buckets.length > 0;
@@ -1874,7 +1874,13 @@ function compileGrouped(model: ReportingModel, view: ViewState, ctx: CompileCont
       ...(nest ? { nest: { levels: nest.count, byMeasure: sortColumn.kind === 'measure' } } : {}),
     }),
   ].join('\n');
-  checkLength(sql, ctx);
+  try {
+    checkLength(sql, ctx);
+  } catch (tooLong) {
+    // Adding up first can be the longer statement of the two, so the direct one is tried before the view is refused.
+    if (!pre || !(tooLong instanceof ReportingError) || tooLong.reason !== 'sql_too_long') throw tooLong;
+    return compileGrouped(model, view, ctx, false);
+  }
 
   // The months read run from the earlier start to the later end of the two windows.
   const read: PeriodWindow = comparison ? {
