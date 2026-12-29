@@ -95,6 +95,46 @@ describe('searchKeySearch', () => {
     expect(res.nb_pages).toBe(2);
   });
 
+  async function sentBody(extra: Partial<SearchParams>): Promise<Record<string, unknown>> {
+    const fetchFn = mockFetch({ hits: [], nb_hits: 0, page: 0, nb_pages: 1 });
+    await searchKeySearch('idx', 'k')({ ...PARAMS, ...extra });
+    return JSON.parse(fetchFn.mock.calls[0]![1]!.body as string) as Record<string, unknown>;
+  }
+
+  it('sends rule_contexts and no sort_by on the default ranking', async () => {
+    const sent = await sentBody({ ruleContexts: ['category:Wetsuits'], sort: 'relevance' });
+    expect(sent.rule_contexts).toEqual(['category:Wetsuits']);
+    expect(sent).not.toHaveProperty('sort_by');
+  });
+
+  it('still sends a real sort as sort_by, with and without rule contexts', async () => {
+    const plain = await sentBody({ sort: 'desc(price)' });
+    expect(plain.sort_by).toBe('desc(price)');
+    expect(plain).not.toHaveProperty('rule_contexts');
+    const withContexts = await sentBody({ sort: 'desc(price)', ruleContexts: ['category:Wetsuits'] });
+    expect(withContexts.sort_by).toBe('desc(price)');
+    expect(withContexts.rule_contexts).toEqual(['category:Wetsuits']);
+  });
+
+  it('sends no rule_contexts key when there is no usable context', async () => {
+    for (const ruleContexts of [undefined, null, '', [], ['']]) {
+      const sent = await sentBody({ ruleContexts: ruleContexts as string[] | undefined });
+      expect(sent).not.toHaveProperty('rule_contexts');
+    }
+  });
+
+  it('sends a value that is not a list as it is, for the engine to refuse', async () => {
+    for (const value of ['category:Wetsuits', 5, 0, true, false, { a: 1 }, { length: 0 }]) {
+      const sent = await sentBody({ ruleContexts: value as unknown as string[] });
+      expect(sent.rule_contexts).toEqual(value);
+    }
+  });
+
+  it('drops empty contexts and passes the rest through byte for byte', async () => {
+    const sent = await sentBody({ ruleContexts: ['', ' Category:Wetsuits '] });
+    expect(sent.rule_contexts).toEqual([' Category:Wetsuits ']);
+  });
+
   it('honours a custom host and trims a trailing slash', async () => {
     const fetchFn = mockFetch({ hits: [], nb_hits: 0, page: 0, nb_pages: 1 });
     await searchKeySearch('idx', 'k', 'https://custom.example.com/')(PARAMS);

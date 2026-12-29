@@ -141,6 +141,23 @@ describe('ResultCard image block', () => {
   });
 });
 
+describe('ResultCard promoted badge', () => {
+  const card: CardConfig = {
+    title: 'address',
+    badges: [{ attr: '_promoted', map: { true: { label: 'Featured' } } }],
+  };
+
+  it('shows one Featured pill on a _promoted hit and none on others', { timeout: 15000 }, async () => {
+    const promoted = await renderCard(card, { ...HIT, _promoted: true });
+    expect([...promoted.querySelectorAll('.fb-pill')].map((p) => p.textContent)).toEqual(['Featured']);
+    promoted.remove();
+
+    const plain = await renderCard(card);
+    expect(plain.querySelectorAll('.fb-pill')).toHaveLength(0);
+    plain.remove();
+  });
+});
+
 const ACTIONS: CardConfig['actions'] = [
   { value: 'approve', label: 'Approve', tone: 'ok' },
   { value: 'reject', label: 'Reject', tone: 'warn' },

@@ -4,13 +4,13 @@
  * Owns: debounced query, selected facet values, numeric ranges, sort, per-facet
  * sub-search text, collapsed groups, current page, and the request lifecycle
  * (loading/error/result with a stale-response guard). Pagination is real: the
- * page resets to 0 whenever the query, filters, or sort change, and the source
- * is re-queried on every page move.
+ * page resets to 0 whenever the query, filters, sort, or rule contexts change,
+ * and the source is re-queried on every page move.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { FacetBrowseConfig, SearchResult } from '../types';
 import { buildFilterString, combineFilters, type RangeState } from '../utils/filters';
-import { resolveSource, sourceReady } from '../sources';
+import { hasRuleContexts, resolveSource, sourceReady } from '../sources';
 
 const DEBOUNCE_MS = 160;
 const DEFAULT_HITS = 24;
@@ -21,6 +21,16 @@ export function useFacetBrowse(config: FacetBrowseConfig) {
   const facetAttrs = useMemo(() => config.facets.map((f) => f.attr), [config.facets]);
   const rangeAttrs = useMemo(() => (config.ranges ?? []).map((r) => r.attr), [config.ranges]);
   const hitsPerPage = config.hitsPerPage ?? DEFAULT_HITS;
+
+  // Keyed on content, so an inline array does not search again on every render.
+  const contextsKey =
+    config.source.kind === 'searchKey' && hasRuleContexts(config.ruleContexts)
+      ? JSON.stringify(config.ruleContexts)
+      : '';
+  const ruleContexts = useMemo<string[] | undefined>(
+    () => (contextsKey ? (JSON.parse(contextsKey) as string[]) : undefined),
+    [contextsKey],
+  );
 
   const searchFn = useMemo(() => resolveSource(config.source), [config.source]);
   const [ready, setReady] = useState<boolean | null>(null);
@@ -61,10 +71,10 @@ export function useFacetBrowse(config: FacetBrowseConfig) {
     [config.baseFilter, selected, ranges],
   );
 
-  // Any change to the query/filters/sort resets pagination to the first page.
+  // Any change to the query/filters/sort/contexts resets to the first page.
   useEffect(() => {
     setPage(0);
-  }, [debouncedQ, filterString, sort]);
+  }, [debouncedQ, filterString, sort, contextsKey]);
 
   const reqId = useRef(0);
   const runSearch = useCallback(async () => {
@@ -80,6 +90,8 @@ export function useFacetBrowse(config: FacetBrowseConfig) {
         page,
         hitsPerPage,
         sort: sort || undefined,
+        // `0` and `false` are values too: the engine refuses them.
+        ...(ruleContexts !== undefined ? { ruleContexts } : {}),
       });
       if (id === reqId.current) setResult(res);
     } catch (e) {
@@ -87,7 +99,17 @@ export function useFacetBrowse(config: FacetBrowseConfig) {
     } finally {
       if (id === reqId.current) setLoading(false);
     }
-  }, [config.source, searchFn, debouncedQ, filterString, facetAttrs, page, hitsPerPage, sort]);
+  }, [
+    config.source,
+    searchFn,
+    debouncedQ,
+    filterString,
+    facetAttrs,
+    page,
+    hitsPerPage,
+    sort,
+    ruleContexts,
+  ]);
 
   useEffect(() => {
     if (ready) void runSearch();

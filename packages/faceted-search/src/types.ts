@@ -14,11 +14,14 @@ export type SearchParams = {
   hitsPerPage: number;
   /**
    * The currently-selected sort option's `value` (from SortConfig), or
-   * undefined for the default. The searchKey source forwards this as the
-   * engine's `sort_by`; the gateway source forwards it as `sort`; a custom
-   * source may interpret it however it likes (e.g. client-side sorting).
+   * undefined for an empty value. The searchKey source forwards it as the
+   * engine's `sort_by`, except `relevance`, which it does not send; the
+   * gateway source forwards it as `sort`; a custom source may interpret it
+   * however it likes (e.g. client-side sorting).
    */
   sort?: string;
+  /** Query rule contexts of the page. Set for a `searchKey` source only. */
+  ruleContexts?: string[];
 };
 
 /**
@@ -158,6 +161,12 @@ export type FacetBrowseConfig = {
    * merging is attempted: plain AND is correct and predictable.
    */
   baseFilter?: string;
+  /**
+   * Query rule contexts of the page, e.g. `['category:Wetsuits']`. Only the
+   * `searchKey` source uses them. A change in content searches again from the
+   * first page. Rules apply only while the sort is `relevance` or `''`.
+   */
+  ruleContexts?: string[];
   /** CSS custom property overrides, e.g. { '--fb-accent': '#B9D94B' }. */
   theme?: Record<string, string>;
   /**
