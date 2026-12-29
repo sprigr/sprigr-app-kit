@@ -33,7 +33,7 @@ export type {
   UndoCaptureSpec,
 } from './require-approval';
 export { runUndoApply } from './undo-apply';
-export type { JournalRowLike, RestoreResult, RestoreSpec, UndoApplyOptions, UndoApplyResult } from './undo-apply';
+export type { JournalRowLike, PartialRestore, RestoreResult, RestoreSpec, UndoApplyOptions, UndoApplyResult, UnrestoredPart } from './undo-apply';
 export {
   DEFAULT_MONEY_FIELDS,
   DEFAULT_WRITE_PREFIXES,

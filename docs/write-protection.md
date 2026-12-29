@@ -272,6 +272,34 @@ The platform dispatches the reversal with **no memory of which connection the or
 
 The journal migration is a literal `.sql` file; generate the DDL once with `undoJournalSchemaSql('acme_undo_journal')` from `@sprigr/apps-undo-journal` and paste it.
 
+### An undo that stops part way
+
+An undo of several parts (ten tasks, three memberships) can put some back and be refused on the rest. Try every part, then report the count (app-sdk 0.77.0):
+
+```ts
+restore: async (env, before) => {
+  const tally = await putBackEach(env, before.tasks);   // your own loop; one refusal must not stop the rest
+  return {
+    ok: true,
+    partial: {
+      restoredCount: tally.done.length,
+      total: before.tasks.length,
+      notRestored: [
+        ...tally.refused.map((t) => ({ name: t.name, reason: t.reason })),
+        ...tally.lost.map((t) => ({ name: t.name, reason: t.reason, mayBeDone: true })),
+      ],
+      remaining: { ...before, tasks: tally.refused.map((t) => t.saved) },
+    },
+  };
+},
+```
+
+- Some parts back: the answer is `partially_restored` with `restored_count`, `total` and `not_restored`. No part back: it is `restore_failed`, or `write_outcome_unknown` when an answer was lost.
+- `remaining` is a before-image in the same shape, holding **only the parts that are certainly not back**. The runner saves it as a new copy on the same connection and returns `remaining_ref`. The platform then keeps the undo open, until its original expiry, for one more run on that copy, which can again leave a rest.
+- **Never put a `mayBeDone` part in `remaining`.** Its write may have landed, so a second run would do it twice.
+- Leave `remaining` out when the parts depend on each other. The runner ignores it for `'recreated'`, where a second run would build a second object, and when the copy cannot be saved.
+- A platform that does not read `remaining_ref` treats the undo as spent. Do not tell the person in your own note that it can be run again: the platform says so when it can.
+
 ## Idempotent writes: answering the agent's retry
 
 A write dispatch has 25 s and the platform never retries it. When one times out, the agent is told to check whether it landed and retry only if it did not. A slow upstream often finishes after the 25 s, so a create the agent retries can land twice. Platform decision: sprigr-team 0260.

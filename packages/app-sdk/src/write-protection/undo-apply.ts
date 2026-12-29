@@ -28,6 +28,7 @@
  * byte-similar apart from their restore call and their pin.
  */
 
+import type { CaptureJournal } from './require-approval';
 import type { ToolArgs, UndoFidelity } from './types';
 
 export interface RestoreSpec<P, T = Record<string, unknown>> {
@@ -76,6 +77,31 @@ export interface RestoreResult {
    * undo" before the detail.
    */
   note?: string;
+  /** A restore of several parts reports its count here; the runner then answers for it, whatever `ok` says. */
+  partial?: PartialRestore;
+}
+
+/** One part a restore did not confirm. */
+export interface UnrestoredPart {
+  /** What a person calls it. */
+  name: string;
+  reason?: string;
+  /** Its write got no answer, so it may be back: check it, never send it again. */
+  mayBeDone?: boolean;
+}
+
+export interface PartialRestore {
+  restoredCount: number;
+  total: number;
+  /** Every part not confirmed back. */
+  notRestored: UnrestoredPart[];
+  /**
+   * A before-image in this spec's own shape holding ONLY the parts that are
+   * certainly not back. The runner saves it as a new copy and returns its ref,
+   * so the same undo can run again for the rest. Never include a `mayBeDone`
+   * part: a second run would repeat its write. Ignored on `'recreated'`.
+   */
+  remaining?: Record<string, unknown>;
 }
 
 export interface JournalRowLike<T = unknown> {
@@ -90,6 +116,8 @@ export interface UndoApplyOptions<E, P = E> {
   journal: {
     loadBefore<T = unknown>(ref: string): Promise<JournalRowLike<T> | null>;
     dropBefore(ref: string): Promise<void>;
+    /** Needed only for `PartialRestore.remaining`; `createUndoJournal()` has it. */
+    captureBefore?: CaptureJournal['captureBefore'];
   };
   specs: Record<string, RestoreSpec<P>>;
   /**
@@ -112,13 +140,46 @@ export type UndoApplyResult =
       nothing_written?: true;
       reason?: string;
       hint?: string;
+      /** With `partially_restored`: some parts are back and the listed ones are not confirmed. */
+      partially_restored?: true;
+      restored_count?: number;
+      total?: number;
+      not_restored?: Array<{ name: string; reason?: string; may_be_done?: true }>;
+      /** The copy of what is left, for a second run of the same undo. */
+      remaining_ref?: string;
+      new_id?: string;
+      extra?: Record<string, unknown>;
     };
 
 const nonEmpty = (v: unknown): string | undefined => (typeof v === 'string' && v.trim() ? v.trim() : undefined);
 
+/** Save the copy of what is left. Null means the rest is done by hand. */
+async function saveRemaining(
+  journal: UndoApplyOptions<unknown>['journal'],
+  spec: { fidelity: UndoFidelity },
+  row: JournalRowLike,
+  partial: PartialRestore,
+): Promise<string | null> {
+  const certain = partial.notRestored.some((p) => p.mayBeDone !== true);
+  if (!partial.remaining || !certain || spec.fidelity !== 'full' || !journal.captureBefore) return null;
+  try {
+    const saved = await journal.captureBefore({
+      entity: row.entity,
+      originalId: row.original_id,
+      before: partial.remaining,
+      connection: row.connection,
+    });
+    return saved?.ref ?? null;
+  } catch (err) {
+    console.warn(`[undo-apply] could not save what is left of ${row.entity} ${row.original_id}: ${String(err)}`);
+    return null;
+  }
+}
+
 /**
  * Run the reversal. Every failure names what it was and states that nothing
- * changed, except `write_outcome_unknown`, which says the restore may have applied.
+ * changed, except `write_outcome_unknown`, which says the restore may have
+ * applied, and `partially_restored`, which says what is back and what is not.
  */
 export async function runUndoApply<E, P = E>(args: ToolArgs, opts: UndoApplyOptions<E, P>): Promise<UndoApplyResult> {
   const ref = typeof args.ref === 'string' ? args.ref.trim() : '';
@@ -185,6 +246,41 @@ export async function runUndoApply<E, P = E>(args: ToolArgs, opts: UndoApplyOpti
       nothingWritten: marks.nothingWritten,
       reason: marks.reason,
       hint: marks.hint,
+    };
+  }
+  const partial = result.partial;
+  if (partial && (partial.restoredCount < partial.total || partial.notRestored.length > 0)) {
+    if (partial.restoredCount > 0) {
+      const remainingRef = await saveRemaining(opts.journal, spec, row, partial);
+      const never = result.notRestored ?? spec.notRestored;
+      const detail = nonEmpty(result.note);
+      // The old copy stays: it still holds the parts a person has to check.
+      return {
+        ok: false,
+        error: 'partially_restored',
+        partially_restored: true,
+        restored_count: partial.restoredCount,
+        total: partial.total,
+        not_restored: partial.notRestored.map((p) => ({
+          name: p.name,
+          ...(p.reason ? { reason: p.reason } : {}),
+          ...(p.mayBeDone === true ? { may_be_done: true as const } : {}),
+        })),
+        ...(remainingRef ? { remaining_ref: remainingRef } : {}),
+        ...(result.newId ? { new_id: result.newId } : {}),
+        ...(result.extra ? { extra: result.extra } : {}),
+        note:
+          `${partial.restoredCount} of ${partial.total} parts of the ${spec.resource} ${row.original_id} are confirmed restored.` +
+          `${never ? ` Not restored by any undo: ${never}.` : ''}${detail ? ` ${detail}` : ''}`,
+      };
+    }
+    // Nothing is confirmed back, so this is a refusal or an unknown, never a success.
+    const parts = partial.notRestored.map((p) => (p.reason ? `${p.name} (${p.reason})` : p.name)).join('; ');
+    result = {
+      ...result,
+      ok: false,
+      error: result.error ?? (parts || 'no part was restored'),
+      writeMayHaveApplied: result.writeMayHaveApplied === true || partial.notRestored.some((p) => p.mayBeDone === true),
     };
   }
   if (!result.ok) {
